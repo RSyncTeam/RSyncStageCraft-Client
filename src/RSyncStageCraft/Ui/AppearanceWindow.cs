@@ -42,6 +42,9 @@ internal sealed class AppearanceWindow
     private readonly PluginConnection connection;
     private readonly Func<AppearanceGate> gate;
     private readonly Action<string>? log;
+#if RSC_DEVELOPMENT
+    private readonly AppearanceDebugPanel humanDebug = new();
+#endif
     private AppearanceGate allowed = new(true, true, []);
     // The message the current capture set (its review or refusal text), so
     // closing can clear exactly that one when it discards the capture.
@@ -102,6 +105,9 @@ internal sealed class AppearanceWindow
     {
         ProcessCompletions();
         allowed = gate();
+#if RSC_DEVELOPMENT
+        humanDebug.Draw(connection);
+#endif
         if (connection.Appearance is not { } authoring)
         {
             ImGui.TextColored(Bad, "Appearances are unavailable: the appearance cache folder could not be prepared.");

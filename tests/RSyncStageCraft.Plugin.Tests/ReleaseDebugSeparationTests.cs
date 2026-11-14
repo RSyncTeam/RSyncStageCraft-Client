@@ -9,11 +9,11 @@ using RSyncStageCraft.Ui;
 namespace RSyncStageCraft.Tests;
 
 /// <summary>
-/// The plugin holds no user-reachable development tooling in any build: no
-/// Debug Tools window type, no self-test controller instance or registration,
-/// no spike UI and no button, even when Dalamud loads it as a dev plugin. A
+/// Release holds no user-reachable development tooling. No build holds a
+/// Debug Tools window, self-test controller, registration or spike UI. The
+/// owner's Debug appearance controls exist only with a dev-plugin runner. A
 /// Debug build (RSC_DEVELOPMENT) loaded as a dev plugin differs from a Release
-/// build only in the development diagnostics the actor host logs, in capturing
+/// build also exposes the guarded human appearance buttons, actor diagnostics, and capturing
 /// skeleton groups for preview (never uploaded), and in T3-1's one invocation
 /// path (R-1): a command used only from the Dalamud log window's console, which
 /// composes the human puppet host through its runner and nothing else (R-1b).
@@ -831,6 +831,35 @@ public sealed class ReleaseDebugSeparationTests
             target.Type == HumanPuppetNamespace + "HumanCatalogueProfileReader" || target.Type == HumanPuppetNamespace + "HumanCatalogueCapture");
         // It never uses the W1 receiver's hold (it holds through the appearance cache).
         Assert.DoesNotContain(Plugin.CalledBy(InHv6Run), target => target.Name == "HoldBundleAsync");
+    }
+
+    [Fact]
+    public void TheAppearanceDebugPanelAndItsStateAreAbsentFromRelease()
+    {
+        foreach (var type in new[] { "AppearanceDebugPanel", "AppearanceDebugState", "AppearanceDebugSnapshot", "AppearanceDebugEntry", "AppearanceDebugLine" })
+            Assert.Equal(Debug, Plugin.HasType("RSyncStageCraft.Ui." + type));
+        Assert.Equal(Debug, Plugin.HasField("RSyncStageCraft.Ui.AppearanceWindow", "humanDebug"));
+        Assert.Equal(Debug, Plugin.HasMethod("RSyncStageCraft.PluginConnection", "get_HumanAppearanceDebug"));
+        Assert.Equal(Debug, Plugin.UserStrings.Contains("Human appearance test (Debug)"));
+        Assert.Equal(Debug, Plugin.UserStrings.Contains("Copy test report"));
+    }
+
+    [Fact]
+    public void AppearanceButtonsUseTheConsoleQueueAndNeverCallProvidersOrNativeSpawns()
+    {
+        if (!DebugBuild()) return;
+        const string panel = "RSyncStageCraft.Ui.AppearanceDebugPanel";
+        var callers = Plugin.Callers(target => target.Type == Hv5RunType && target.Name == "RequestStep").ToArray();
+        Assert.Contains(callers, caller => caller.Type == Hv5RunType && caller.Name == "OnCommand");
+        Assert.Contains(callers, caller => caller.Type == panel);
+        Assert.All(callers, caller => Assert.True(caller.Type == panel || caller.Type == Hv5RunType && caller.Name == "OnCommand"));
+        Assert.Contains(Plugin.Callers(target => target.Type == panel && target.Name == "Draw"),
+            caller => caller.Type == "RSyncStageCraft.Ui.AppearanceWindow" && caller.Name == "Draw");
+        var calls = Plugin.CalledBy(caller => caller.Type == panel).ToArray();
+        Assert.DoesNotContain(calls, target => target.Type == Hv1NativeType || target.Type.StartsWith("Penumbra.", StringComparison.Ordinal) ||
+            target.Type.StartsWith("Glamourer.", StringComparison.Ordinal) || target.Type.StartsWith("CustomizePlus", StringComparison.Ordinal) ||
+            target.Name is "CaptureAsync" or "PlaceHumanAsync" or "SetHumanTransformAsync" or "DeleteAsync" or
+                "ActiveProfile" or "SkeletonBoneNames" or "GetStateJson" or "StateJson" or "ReadNow");
     }
 
     [Theory]

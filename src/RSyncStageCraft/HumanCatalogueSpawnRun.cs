@@ -108,6 +108,9 @@ internal sealed class HumanCatalogueSpawnRun
     /// <summary>1 while the baseline holds an actor; read by the other runners' scene checks.</summary>
     internal int LiveCount => baseline.LiveCount;
 
+    internal string? StopReason => baseline.Stop;
+    internal string StatusText => baseline.Status() + $" Holds: {holds.Active} active, {holds.Retained} retained.";
+
     /// <summary>True while a spawn is being prepared, an actor exists, or any hold is active or retained (a capture is then refused).</summary>
     internal bool Busy
     {
@@ -135,7 +138,7 @@ internal sealed class HumanCatalogueSpawnRun
         }
         if (step == "status")
         {
-            log(baseline.Status() + $" Holds: {holds.Active} active, {holds.Retained} retained.");
+            log(StatusText);
             return;
         }
         if (HumanCatalogueSpawnCommand.TryParse(step, out var label, out var testScale))

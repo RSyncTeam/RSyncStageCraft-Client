@@ -53,6 +53,8 @@ internal sealed class PluginConnection
     private readonly HumanActorCustomizePlusRun? hv4;
     // HV-5 M1 only (capture and list; no actor): null unless a Debug build is loaded as a dev plugin.
     private readonly HumanCatalogueRun? hv5;
+
+    internal HumanCatalogueRun? HumanAppearanceDebug => hv5;
 #endif
 
     internal PluginConnection(

@@ -150,6 +150,9 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     /// <summary>1 while the baseline holds a shared human (any phase); read by the other runners' scene checks.</summary>
     public int LiveCount => baseline.LiveCount;
 
+    internal string? StopReason => baseline.Stop;
+    internal bool CommandRunning { get { lock (gate) return command is { IsCompleted: false }; } }
+
     /// <summary>True while a shared human is followed, prepared or drawn, or any hold is active or retained (a capture or an HV-5 spawn is then refused).</summary>
     internal bool Busy
     {
@@ -557,14 +560,19 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             log(LogPrefix + $"shared human {ShortId(objectId)} is not drawn: {why}. Nothing was created.");
     }
 
-    private void Status()
+    internal string StatusText
     {
-        string followed;
-        lock (gate)
-            followed = current is { } tracked ? $"{tracked.Short} ({(tracked.Started ? "spawned" : "preparing")})" : "none";
-        log(baseline.Status() + $" Shared humans desired: {latest.Humans.Count}; followed: {followed}; not drawn: {refused.Count}. " +
-            $"Holds: {holds.Active} active, {holds.Retained} retained.");
+        get
+        {
+            string followed;
+            lock (gate)
+                followed = current is { } tracked ? $"{tracked.Short} ({(tracked.Started ? "spawned" : "preparing")})" : "none";
+            return baseline.Status() + $" Shared humans desired: {latest.Humans.Count}; followed: {followed}; not drawn: {refused.Count}. " +
+                $"Holds: {holds.Active} active, {holds.Retained} retained.";
+        }
     }
+
+    private void Status() => log(StatusText);
 
     /// <summary>The caller's own shared human in the player's current scene (from the latest desired view), or null.</summary>
     private HumanActorState? OwnHuman(RscUserId self)

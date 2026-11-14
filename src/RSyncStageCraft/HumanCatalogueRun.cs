@@ -9,13 +9,14 @@ using RSyncStageCraft.Adapters;
 using RSyncStageCraft.Core.Actors;
 using RSyncStageCraft.Core.Actors.Humans;
 using RSyncStageCraft.Core.Appearance;
+using RSyncStageCraft.Ui;
 
 namespace RSyncStageCraft;
 
 /// <summary>
 /// HV-5 M1 only: the local human catalogue's capture and listing. It exists
 /// only in a Debug build (RSC_DEVELOPMENT) loaded as a dev plugin, and its
-/// only trigger is one command typed in the Dalamud log window's console.
+/// triggers are the command console and the Debug controls in Appearances.
 /// <list type="bullet">
 /// <item><c>capture &lt;label&gt;</c>: reads the owner's own character, read
 /// only (capture reads C1 to C7 and C9), stores its files and one immutable
@@ -84,6 +85,8 @@ internal sealed class HumanCatalogueRun
     private HumanCatalogueStore? store;
     private volatile bool shutDown;
 
+    internal AppearanceDebugState Debug { get; } = new();
+
     internal HumanCatalogueRun(
         IDalamudPluginInterface pluginInterface,
         ICommandManager commands,
@@ -107,7 +110,8 @@ internal sealed class HumanCatalogueRun
         this.objects = objects ?? throw new ArgumentNullException(nameof(objects));
         this.serverSessionPossible = serverSessionPossible ?? throw new ArgumentNullException(nameof(serverSessionPossible));
         this.otherRscActors = otherRscActors ?? throw new ArgumentNullException(nameof(otherRscActors));
-        this.log = log ?? throw new ArgumentNullException(nameof(log));
+        ArgumentNullException.ThrowIfNull(log);
+        this.log = line => { Debug.Record(line); log(line); };
         ArgumentException.ThrowIfNullOrWhiteSpace(configDirectory);
         catalogueRoot = Path.Combine(configDirectory, CatalogueFolder);
         var process = CurrentProcess();
@@ -133,7 +137,7 @@ internal sealed class HumanCatalogueRun
         // HV-5 M3: the capture's Customize+ reads only (the gate, the active profile and its content, the fingerprint); the generation is unused here.
         customizePlus = new HumanActorCustomizePlusIpc(pluginInterface, () => 0);
         spawn = new HumanCatalogueSpawnRun(pluginInterface, framework, data, playerState, SpawnSceneExit, Store, CurrentVersions, catalogueRoot,
-            process, log);
+            process, this.log);
         if (sharedServices is not null)
         {
             // HV-6's holds keep their own journal beside the catalogue; one kept by an earlier load of this process refuses HV-6's drawing too.
@@ -146,21 +150,21 @@ internal sealed class HumanCatalogueRun
                 _ => null,
             };
             shared = new HumanSharedActorRun(pluginInterface, framework, data, playerState, SharedSceneExit, Store, CurrentVersions, sharedRoot, process,
-                sharedServices, log, sharedRefusal ?? journalRefusal);
+                sharedServices, this.log, sharedRefusal ?? journalRefusal);
         }
         commandAdded = commands.AddHandler(Command, new CommandInfo(OnCommand)
         {
-            HelpMessage = "HV-5 step, from the Dalamud log window's console only.",
+            HelpMessage = "Human appearance test step; also available in Appearances (Debug).",
             ShowInHelp = false,
         });
         log(commandAdded
-            ? $"RSC HV-5 runner loaded. Steps, typed only in the Dalamud log window's console: {Command} capture <label>, " +
+            ? $"RSC HV-5 runner loaded. Human test controls: Appearances (Debug). Console steps: {Command} capture <label>, " +
                 $"{Command} capture <label> with-customize+, {Command} list, " +
                 $"{Command} spawn <label>, {Command} spawn-test-scale <label>, {Command} remove, {Command} status." +
                 (shared is null ? string.Empty
                     : $" HV-6: {Command} share <label>, {Command} unshare <label>, {Command} place-shared <label> (each with an optional with-customize+), " +
                       $"{Command} move-shared, {Command} remove-shared, {Command} shared-status.")
-            : "RSC HV-5 runner loaded without its command; no step can run.");
+            : "RSC HV-5 runner loaded without its console command; human test controls remain available in Appearances (Debug).");
         if (journalRefusal is not null)
             log("RSC HV-5: " + journalRefusal + ".");
         // Last: the spawn runners' plugin-list subscriptions, so a constructor that throws leaves none behind.
@@ -190,6 +194,13 @@ internal sealed class HumanCatalogueRun
         if (step is not null)
             Run(step, stepRunning);
         spawn.Tick();
+        if (!Debug.TakeStatusRequest())
+            return;
+        bool pendingAction;
+        lock (gate)
+            pendingAction = pending is not null || running is { IsCompleted: false };
+        Debug.Publish(spawn.StatusText, shared?.StatusText ?? "Shared host unavailable.", spawn.StopReason, shared?.StopReason,
+            pendingAction || shared?.CommandRunning == true, spawn.Busy, shared?.Busy == true, shared is not null);
     }
 
     /// <summary>Game thread: one step. <c>remove</c> and <c>status</c> always run; the others are refused while anything blocks them.</summary>
@@ -286,6 +297,10 @@ internal sealed class HumanCatalogueRun
     }
 
     private void OnCommand(string command, string arguments)
+        => RequestStep(arguments);
+
+    /// <summary>Both UI and console queue one operation for the existing framework-thread dispatcher.</summary>
+    internal void RequestStep(string arguments)
     {
         if (shutDown)
             return;
@@ -332,6 +347,7 @@ internal sealed class HumanCatalogueRun
         try
         {
             var list = Store().List();
+            Debug.Catalogue(list.Entries.Select(entry => new AppearanceDebugEntry(entry.Label, entry.Files, entry.ProfileBones is not null)));
             Say($"RSC HV-5 catalogue: {list.Entries.Count} entr{(list.Entries.Count == 1 ? "y" : "ies")}, {list.UnreadableEntries} unreadable, " +
                 $"{list.OrphanFiles} unreferenced file(s), {list.UsedBytes} of {list.LimitBytes} byte(s) used.");
             foreach (var entry in list.Entries)
