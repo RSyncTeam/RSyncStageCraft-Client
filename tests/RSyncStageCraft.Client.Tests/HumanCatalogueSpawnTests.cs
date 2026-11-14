@@ -202,20 +202,188 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         Assert.Empty(penumbra.Live);
     }
 
+    // ---------- HV-6 G8: the identity from the entry, whatever the receiving player is ----------
+
+    /// <summary>A synthetic Au Ra / Raen / female receiver (race 6, clan 11, gender 1, body 1), with other bytes of its own.</summary>
+    private static readonly byte[] AuRaRaenFemale = [6, 1, 1, 50, 11, 2, 7, 0, 3, 4, .. new byte[14], 2, 50];
+
+    private const string HyurMidlanderMale = "race 1 clan 1 gender 0 body 1";
+    private const string AuRaRaenFemaleBytes = "race 6 clan 11 gender 1 body 1";
+
+    /// <summary>The actor's identity bytes as the fake holds them, in the log's form.</summary>
+    private string ActorIdentity()
+    {
+        var customize = scene.At(200).Customize!;
+        return $"race {customize[0]} clan {customize[4]} gender {customize[1]} body {customize[2]}";
+    }
+
+    /// <summary>
+    /// The receiver is the Au Ra; the default plan is the saved Hyur / Midlander / male. The skeleton reads model the
+    /// game: the entry's skeleton is seen only on an actor whose identity is the entry's.
+    /// </summary>
+    private void AuRaReceiver()
+    {
+        scene.Player.Customize = (byte[])AuRaRaenFemale.Clone();
+        baseSkeleton = _ => scene.Exists(200) && ActorIdentity() == HyurMidlanderMale ? null : "the base skeleton is another race's";
+        skeleton = baseSkeleton;
+    }
+
+    [Fact]
+    public void AMatchingReceiverWritesNoIdentity()
+    {
+        // The existing matching-character regression: the copies already carry the entry's identity.
+        var baseline = Visible();
+        Assert.DoesNotContain(scene.Calls, call => call.StartsWith("identity", StringComparison.Ordinal));
+        Assert.Contains(Prefix + $"identity: the copies already carry the entry's ({HyurMidlanderMale}); nothing written.", lines);
+        Assert.Contains(Prefix + "match: the actor's race, clan, gender and body type are the entry's.", lines);
+        Assert.Null(baseline.Stop);
+    }
+
+    [Fact]
+    public void AnAuRaRaenFemaleReceiverInitializesTheSavedHyurMidlanderMaleHiddenBeforeAnyDrawAndShowsIt()
+    {
+        AuRaReceiver();
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(Plan()), string.Join(" | ", lines));
+
+        // 1. Created hidden; 2. the identity after the copies, before the world, the placement, any draw and any provider call.
+        var identity = IndexOf("identity 200 1 1 0 1");
+        Assert.True(IndexOf("alpha 200 0") < IndexOf("copy 200<-0"));
+        Assert.True(IndexOf("copy 200<-200") < identity);
+        Assert.True(identity < IndexOf($"world 200 {HumanActorW3.WorldId}"));
+        Assert.True(identity < IndexOf("place 200"));
+        Assert.DoesNotContain(scene.Calls.Take(identity), call => call.StartsWith("draw on", StringComparison.Ordinal) ||
+            call.StartsWith("penumbra", StringComparison.Ordinal) || call.StartsWith("glamourer", StringComparison.Ordinal) ||
+            call.StartsWith("customize+", StringComparison.Ordinal));
+        Assert.Single(scene.Calls, call => call.StartsWith("identity", StringComparison.Ordinal));
+        Assert.Equal(HyurMidlanderMale, ActorIdentity());
+        // Only the four identity bytes were written; every other byte is what the copies left.
+        var actor = scene.At(200).Customize!;
+        Assert.All(Enumerable.Range(0, HumanPuppetFacts.CustomizeLength).Where(index => index is not (0 or 1 or 2 or 4)),
+            index => Assert.Equal(AuRaRaenFemale[index], actor[index]));
+        Assert.Contains(lines, line => line.StartsWith(Prefix + "after the copies: ", StringComparison.Ordinal) &&
+            line.EndsWith($"; player {AuRaRaenFemaleBytes}, actor {AuRaRaenFemaleBytes}, entry {HyurMidlanderMale}.", StringComparison.Ordinal));
+        Assert.Contains(Prefix + $"identity: written to the hidden, undrawn actor ({AuRaRaenFemaleBytes} after the copies; " +
+            $"written {HyurMidlanderMale}; read back {HyurMidlanderMale}); the player was only read.", lines);
+
+        // 3.–5. Penumbra and the rebuild, phase 1 on the entry's skeleton, Glamourer, phase 2, the show last.
+        RunUntil(baseline, HumanActorPhase.Visible);
+        Assert.Null(baseline.Stop);
+        Assert.Equal(HumanActorPhase.Visible, baseline.Phase);
+        Assert.True(identity < IndexOf("draw on 200"));
+        Assert.True(IndexOf("glamourer apply 200") < IndexOf("alpha 200 1"));
+        Assert.Single(scene.Calls, call => call == "alpha 200 1");
+        Assert.Equal(HyurMidlanderMale, ActorIdentity());
+        // Player isolation: the receiver was only read.
+        Assert.Equal(AuRaRaenFemale, scene.Player.Customize);
+        Assert.DoesNotContain(scene.Calls, call => call.StartsWith("identity 0", StringComparison.Ordinal) || call == "alpha 0 0" ||
+            call.StartsWith("world 0", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void AnIdentityWriteThatDoesNotReadBackStopsHiddenBeforeAnyDrawAndDeletesTheActor()
+    {
+        AuRaReceiver();
+        scene.IdentityWriteIgnored = true;
+        var baseline = Baseline();
+        Assert.False(baseline.Spawn(Plan()));
+        Assert.Equal($"identity: the actor's race is not the entry's (the actor {AuRaRaenFemaleBytes}; entry {HyurMidlanderMale})", baseline.Stop);
+        Assert.False(scene.Exists(200));
+        Assert.Contains("delete 200", scene.Calls);
+        Assert.DoesNotContain(scene.Calls, call => call.StartsWith("draw on", StringComparison.Ordinal) || call == "alpha 200 1" ||
+            call.StartsWith("penumbra", StringComparison.Ordinal) || call.StartsWith("glamourer", StringComparison.Ordinal) ||
+            call.StartsWith("customize+", StringComparison.Ordinal) || call.StartsWith("world", StringComparison.Ordinal) ||
+            call.StartsWith("place", StringComparison.Ordinal));
+        Assert.Contains(Prefix + $"STOP at identity: the actor's race is not the entry's (the actor {AuRaRaenFemaleBytes}; entry {HyurMidlanderMale}); " +
+            "deleted, slot empty yes.", lines);
+        // Latched: nothing is retried until unload.
+        Assert.False(baseline.Spawn(Plan()));
+        Assert.Single(scene.Calls, call => call == "create");
+    }
+
+    [Fact]
+    public void AnIdentityWriteThatChangesAnotherByteStopsHidden()
+    {
+        AuRaReceiver();
+        scene.IdentityWriteAlsoChanges = 5;
+        var baseline = Baseline();
+        Assert.False(baseline.Spawn(Plan()));
+        Assert.Equal("identity: customize byte 5 changed, which the identity write never writes", baseline.Stop);
+        Assert.False(scene.Exists(200));
+        Assert.DoesNotContain(scene.Calls, call => call.StartsWith("draw on", StringComparison.Ordinal) || call == "alpha 200 1");
+    }
+
+    [Fact]
+    public void AGameThatKeepsTheReceiversSkeletonStopsAtPhaseOneHiddenAndCleansUp()
+    {
+        // The initialization reads back but the draw is still the receiver's race: phase 1's skeleton never matches.
+        AuRaReceiver();
+        baseSkeleton = _ => "the base skeleton is another race's";
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(Plan()));
+        RunUntil(baseline, HumanActorPhase.Visible);
+        Assert.StartsWith("skeleton: ", baseline.Stop, StringComparison.Ordinal);
+        Assert.False(scene.Exists(200));
+        Assert.DoesNotContain("alpha 200 1", scene.Calls);
+        Assert.DoesNotContain(glamourer.Log, entry => entry.Call == "apply");
+        Assert.Empty(penumbra.Live);
+        Assert.Equal(AuRaRaenFemale, scene.Player.Customize);
+    }
+
+    [Fact]
+    public void ACrossRaceActorRemovedWhileHiddenFollowsTheCleanupOrder()
+    {
+        AuRaReceiver();
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(Plan()));
+        RunUntil(baseline, HumanActorPhase.Settling);
+        Assert.Equal(HumanActorPhase.Settling, baseline.Phase);
+        var from = scene.Calls.Count;
+        Assert.True(baseline.Remove());
+        Assert.Equal(new[] { "alpha 200 0", "glamourer revert 200", "glamourer canunlock 200", "penumbra delete", "draw off 200", "delete 200" },
+            scene.Calls.Skip(from).ToArray());
+        Assert.DoesNotContain("alpha 200 1", scene.Calls);
+        Assert.Null(baseline.Stop);
+        Assert.False(scene.Exists(200));
+        Assert.Empty(penumbra.Live);
+        Assert.Equal(AuRaRaenFemale, scene.Player.Customize);
+    }
+
+    [Fact]
+    public void AnIdentityChangedBeforeTheShowStopsHidden()
+    {
+        // Glamourer applies the race together with the clan; an identity that is no longer the entry's is never shown.
+        AuRaReceiver();
+        skeleton = baseSkeleton = _ => null;
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(Plan()));
+        RunUntil(baseline, HumanActorPhase.Settling);
+        scene.At(200).Customize![0] = 6;
+        RunUntil(baseline, HumanActorPhase.Visible);
+        Assert.Equal($"identity: the actor's race is not the entry's (the actor race 6 clan 1 gender 0 body 1; entry {HyurMidlanderMale})", baseline.Stop);
+        Assert.DoesNotContain("alpha 200 1", scene.Calls);
+        Assert.False(scene.Exists(200));
+    }
+
     [Theory]
-    [InlineData(2, 1, 0, 1, "the actor's race is not the entry's")]
-    [InlineData(1, 2, 0, 1, "the actor's clan is not the entry's")]
-    [InlineData(1, 1, 1, 1, "the actor's gender is not the entry's")]
-    [InlineData(1, 1, 0, 3, "the actor's body type is not the entry's")]
-    public void TheMatchHaltsBeforeAnyProviderCallOrWorldWrite(byte race, byte tribe, byte sex, byte body, string why)
+    [InlineData(9, 17, 0, 1)]
+    [InlineData(1, 3, 0, 1)]
+    [InlineData(1, 1, 2, 1)]
+    [InlineData(1, 1, 0, 3)]
+    [InlineData(0, 0, 0, 0)]
+    public void AnEntryIdentityThatIsNotPlayableIsRefusedBeforeCreationWithoutAStop(byte race, byte tribe, byte sex, byte body)
     {
         var baseline = Baseline();
         Assert.False(baseline.Spawn(Plan(race: race, tribe: tribe, sex: sex, body: body)));
-        Assert.Equal("match: " + why, baseline.Stop);
-        Assert.False(scene.Exists(200));
-        Assert.DoesNotContain(scene.Calls, call => call.StartsWith("penumbra", StringComparison.Ordinal) ||
-            call.StartsWith("glamourer", StringComparison.Ordinal) || call.StartsWith("customize+", StringComparison.Ordinal) ||
-            call.StartsWith("world", StringComparison.Ordinal));
+        Assert.Null(baseline.Stop);
+        Assert.DoesNotContain("create", scene.Calls);
+        Assert.DoesNotContain(scene.Calls, call => call.StartsWith("glamourer", StringComparison.Ordinal));
+        var why = $"the entry's identity (race {race} clan {tribe} gender {sex} body {body}) is not a playable race, clan, gender and adult body type";
+        Assert.Contains(Prefix + "refused: " + why + ".", lines);
+        Assert.Equal(why, baseline.LastSpawnRefusal);
+        // Not latched: a playable entry spawns afterwards.
+        Assert.True(baseline.Spawn(Plan()), string.Join(" | ", lines));
+        Assert.Null(baseline.LastSpawnRefusal);
     }
 
     [Fact]
@@ -758,11 +926,20 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         Assert.Equal(ready.Holds.Count, holds.Retained);
     }
 
-    [Fact]
-    public void AHaltBeforePenumbraReleasesTheHolds()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ARefusalOrHaltBeforePenumbraReleasesTheHolds(bool atTheIdentity)
     {
+        // G8: an entry that is not playable is refused before creation; an identity that does not read back halts.
+        if (atTheIdentity)
+        {
+            AuRaReceiver();
+            scene.IdentityWriteIgnored = true;
+        }
         var (spawn, holds, ready, journal) = Session();
-        Assert.False(spawn.Start(ready, Plan(race: 2)));
+        Assert.False(spawn.Start(ready, atTheIdentity ? Plan() : Plan(race: 2)));
+        Assert.Equal(atTheIdentity, BaselineOf(spawn).Stop is not null);
         Assert.Equal(0, holds.Active + holds.Retained);
         Assert.Empty(journal);
         Assert.All(ready.Holds, hold => Assert.False(hold.Stream.CanRead));
@@ -979,6 +1156,7 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         public HumanPuppetScanEntry? ScanEntry(int globalIndex) => scene.ScanEntry(globalIndex);
         public void WriteName(nint actor, string name) => scene.WriteName(actor, name);
         public void WriteHomeWorld(nint actor, ushort homeWorld) => scene.WriteHomeWorld(actor, homeWorld);
+        public void WriteIdentity(nint actor, byte race, byte tribe, byte sex, byte bodyType) => scene.WriteIdentity(actor, race, tribe, sex, bodyType);
         public void CopyCharacter(nint actor, nint source) => scene.CopyCharacter(actor, source);
         public HumanActorPlacement? ReadPlacement(nint address) => scene.ReadPlacement(address);
         public void Place(nint actor, HumanActorPlacement placement) => scene.Place(actor, placement);

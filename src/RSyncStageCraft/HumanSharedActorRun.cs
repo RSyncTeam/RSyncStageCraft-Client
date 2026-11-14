@@ -548,7 +548,8 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     {
         current = null;
         session.Settle();
-        Refuse(followed.State.ObjectId, baseline.Stop is { } stop ? "stopped at " + stop : "the spawn was refused");
+        Refuse(followed.State.ObjectId, baseline.Stop is { } stop ? "stopped at " + stop
+            : baseline.LastSpawnRefusal is { } refusal ? "the spawn was refused: " + refusal : "the spawn was refused");
     }
 
     /// <summary>Latches a refusal for one object (logged once) while it stays the drawable target.</summary>

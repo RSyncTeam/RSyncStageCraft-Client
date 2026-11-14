@@ -294,6 +294,10 @@ internal sealed class FakeHumanActorScene : IHumanActorBackend
     /// <summary>The COM index the allocator reports instead of the first free one.</summary>
     public int? CreateReturnsIndex { get; set; }
     public bool CopyCopiesKind { get; set; } = true;
+    /// <summary>G8: the identity write is recorded and not applied.</summary>
+    public bool IdentityWriteIgnored { get; set; }
+    /// <summary>G8: the identity write also changes this customize index (a write outside the identity).</summary>
+    public int? IdentityWriteAlsoChanges { get; set; }
     public bool CopyCopiesName { get; set; }
     public bool NameWriteFails { get; set; }
     /// <summary>
@@ -370,7 +374,7 @@ internal sealed class FakeHumanActorScene : IHumanActorBackend
         if (!byAddress.TryGetValue(address, out var obj))
             return new(-1, 0, 0, -1, null, false, 0, 0, 0, false, null, true);
         return new(obj.GlobalIndex, (ulong)obj.EntityId, obj.EntityId, obj.Kind, obj.Name, obj.Name is not null, obj.World, 0,
-            HumanPuppetFacts.NoOwner, obj.DrawEnabled && (DrawAppears || obj == Player), obj.Customize, obj.Targetable);
+            HumanPuppetFacts.NoOwner, obj.DrawEnabled && (DrawAppears || obj == Player), (byte[]?)obj.Customize?.Clone(), obj.Targetable);
     }
 
     public void WriteName(nint actor, string name)
@@ -388,6 +392,21 @@ internal sealed class FakeHumanActorScene : IHumanActorBackend
         DuringWorldWrite?.Invoke();
         if (!WorldWriteIgnored)
             obj.World = homeWorld;
+    }
+
+    /// <summary>G8: the identity write is recorded, and ignored (never applied) when <see cref="IdentityWriteIgnored"/> is set.</summary>
+    public void WriteIdentity(nint actor, byte race, byte tribe, byte sex, byte bodyType)
+    {
+        var obj = byAddress[actor];
+        Calls.Add($"identity {obj.GlobalIndex} {race} {tribe} {sex} {bodyType}");
+        if (IdentityWriteIgnored || obj.Customize is not { } customize)
+            return;
+        customize[0] = race;
+        customize[1] = sex;
+        customize[2] = bodyType;
+        customize[4] = tribe;
+        if (IdentityWriteAlsoChanges is { } index)
+            customize[index]++;
     }
 
     public void CopyCharacter(nint actor, nint source)

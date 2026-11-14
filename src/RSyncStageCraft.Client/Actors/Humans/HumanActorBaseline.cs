@@ -1,5 +1,6 @@
 #if RSC_DEVELOPMENT
 using System.Numerics;
+using RSyncStageCraft.Core.Appearance;
 
 namespace RSyncStageCraft.Core.Actors.Humans;
 
@@ -45,6 +46,14 @@ public interface IHumanActorBackend
 
     /// <summary>HV-4 only: <c>Character.HomeWorld</c> and nothing else, on RSC's own proven actor.</summary>
     void WriteHomeWorld(nint actor, ushort homeWorld);
+
+    /// <summary>
+    /// HV-6 G8 only: the identity bytes of <c>DrawData.CustomizeData</c> (race
+    /// 0, gender 1, body type 2, clan 4) and nothing else, on RSC's own proven
+    /// actor, after the copies and before its first draw. No other customize
+    /// byte, no draw-object call and no redraw.
+    /// </summary>
+    void WriteIdentity(nint actor, byte race, byte tribe, byte sex, byte bodyType);
 
     /// <summary>
     /// <c>CharacterSetup.CopyFromCharacter</c>: the position flag (which
@@ -246,6 +255,18 @@ public interface IHumanActorShowCheck
 /// at alpha 0, the entry's Glamourer state; then phase 2 (every packaged
 /// redirect) and the skeleton again within the settle bound; then the
 /// optional test scale; and the show last (BC-7). Cleanup is HV-4's.</para>
+/// <para>HV-6 G8: the receiving player need not share the entry's identity.
+/// Before creation the entry's race, clan, gender and body type must be a
+/// playable adult identity. After the copies, on the hidden actor that has no
+/// draw object yet, the four identity bytes (race 0, gender 1, body type 2,
+/// clan 4) are written from the plan when the copies left others, with checks
+/// 1–5 before the write and after it; the whole customize array is read back
+/// (no other byte may change) and HV-5's match then holds on the read-back,
+/// or the actor stops hidden and is deleted. The first draw, the Penumbra
+/// rebuild and phase 1 therefore build the entry's skeleton group. Every
+/// other customize byte stays as the copies left it until the entry's
+/// Glamourer state applies (design exception E1). The identity is read again
+/// before every show. The player is only read.</para>
 /// <para>HV-5 M2 r2 (U-4): while the actor is visible, each framework update
 /// compares its human draw object with the one the confirmations held on.
 /// When it is lost or replaced the actor is hidden on that update (after the
@@ -387,6 +408,7 @@ public sealed class HumanActorBaseline
     /// </summary>
     public bool Spawn(HumanActorSpawnPlan? plan)
     {
+        LastSpawnRefusal = null;
         if (plan is not null && (penumbra is null || glamourer is null || customizePlus is null || world is null))
             return Refuse("a spawn from an entry needs the Penumbra, Glamourer and Customize+ stages and W-3");
         if (plan is not null && plan.DrawObject is null)
@@ -409,6 +431,10 @@ public sealed class HumanActorBaseline
         // HV-4 only: W-3's row, in English and in the client's language, and the player's worlds, read only, before anything is created.
         if (world is not null && WorldRefusal(world, player) is { } worldRefusal)
             return Refuse(worldRefusal);
+        // HV-6 G8: the entry's race, clan, gender and body type must be a playable identity before anything
+        // is created; the receiving player's own identity may differ (the actor is initialized from the entry).
+        if (plan is not null && IdentityRefusal(plan) is { } notPlayable)
+            return Refuse(notPlayable);
         // HV-5 only: the entry's Glamourer state, flags and reference, set while nothing is applied.
         if (plan is not null && glamourer!.UseEntry(plan.Glamourer) is { } notReady)
             return Refuse(notReady);
@@ -463,18 +489,47 @@ public sealed class HumanActorBaseline
         var customizeFilled = copied.Customize is { Length: HumanPuppetFacts.CustomizeLength } bytes && bytes[0] != 0;
         log(prefix + $"after the copies: kind {ActorObjectKinds.Describe(copied.RawKind)} (created {ActorObjectKinds.Describe(created.RawKind)}), " +
             $"name kept {(string.Equals(copied.Name, name, StringComparison.Ordinal) && copied.NameTerminated ? "yes" : "no")}, " +
-            $"customize filled {customizeFilled}, human model {copied.HasHumanModel} (no draw object before the draw).");
+            $"customize filled {customizeFilled}, human model {copied.HasHumanModel} (no draw object before the draw)" +
+            (plan is null ? "." : $"; player {Bytes(backend.ReadFacts(player).Customize)}, actor {Bytes(copied.Customize)}, entry {Bytes(plan)}."));
         if (copied.RawKind != PlayerKind)
             return Halt("copy", $"the copies left kind {ActorObjectKinds.Describe(copied.RawKind)}, not the player's kind; the kind is never written", candidate);
         if (!string.Equals(copied.Name, name, StringComparison.Ordinal) || !copied.NameTerminated)
             return Halt("copy", "the copies changed the name", candidate);
         if (!customizeFilled)
             return Halt("copy", "the copies left no appearance", candidate);
-        // HV-5 only: the match, before any provider call (the entry's race, clan, gender and body type).
+        // HV-6 G8: the identity from the entry, still hidden, never drawn, before any provider call. Only the
+        // four identity bytes are written, and only when the copies left others; ownership is checked again
+        // and the whole customize array read back. HV-5's match then holds on the read-back (never removed).
         if (plan is not null)
         {
-            if (MatchRefusal(copied.Customize!, plan) is { } mismatch)
-                return Halt("match", mismatch, candidate);
+            var initialized = copied;
+            if (MatchRefusal(copied.Customize!, plan) is not null)
+            {
+                // A copy of what the copies left, so the read-back is compared with it whatever the backend returns.
+                var afterCopies = (byte[])copied.Customize!.Clone();
+                if (copied.HasHumanModel)
+                    return Halt("identity", "the actor already has a draw object before its identity is written", candidate);
+                if (Write(candidate, "identity", owned => backend.WriteIdentity(owned, plan.Race, plan.Tribe, plan.Sex, plan.BodyType)) is { } lostAtIdentity)
+                    return Lost(lostAtIdentity);
+                if (OwnershipMismatch(candidate) is { } lostAfterIdentity)
+                    return Lost("after the identity: " + lostAfterIdentity);
+                initialized = backend.ReadFacts(address);
+                if (initialized.Customize is not { Length: HumanPuppetFacts.CustomizeLength } read)
+                    return Halt("identity", "the actor's appearance did not read back after the identity", candidate);
+                if (OtherBytesChanged(afterCopies, read) is { } changed)
+                    return Halt("identity", $"customize byte {changed} changed, which the identity write never writes", candidate);
+                if (!string.Equals(initialized.Name, name, StringComparison.Ordinal) || !initialized.NameTerminated ||
+                    initialized.RawKind != PlayerKind || initialized.HasHumanModel)
+                    return Halt("identity", "the name, the kind or the undrawn state did not read back after the identity", candidate);
+                log(prefix + $"identity: written to the hidden, undrawn actor ({Bytes(afterCopies)} after the copies; " +
+                    $"written {Bytes(plan)}; read back {Bytes(read)}); the player was only read.");
+            }
+            else
+            {
+                log(prefix + $"identity: the copies already carry the entry's ({Bytes(plan)}); nothing written.");
+            }
+            if (MatchRefusal(initialized.Customize!, plan) is { } mismatch)
+                return Halt("identity", mismatch, candidate);
             candidate.Plan = plan;
             // No Customize+ apply unless the test scale (D14) or the entry's profile (M3) was asked for; the detach still runs.
             candidate.CustomizePlusTried = !plan.AppliesProfile;
@@ -536,10 +591,10 @@ public sealed class HumanActorBaseline
     public bool Move(HumanActorPlacement placement)
     {
         if (actor is not { } current)
-            return Refuse("no actor exists to move");
+            return Decline("no actor exists to move");
         if (!float.IsFinite(placement.Position.X) || !float.IsFinite(placement.Position.Y) || !float.IsFinite(placement.Position.Z) ||
             !float.IsFinite(placement.Rotation))
-            return Refuse("the placement is not finite");
+            return Decline("the placement is not finite");
         if (Write(current, "move", owned => backend.Place(owned, placement)) is { } lost)
             return Lost(lost);
         if (backend.ReadPlacement(current.Address) is not { } placed ||
@@ -747,7 +802,7 @@ public sealed class HumanActorBaseline
     public bool Remove()
     {
         if (actor is not { } current)
-            return Refuse("there is no actor to remove");
+            return Decline("there is no actor to remove");
         if (OwnershipMismatch(current) is { } lost)
             return Lost(lost);
         var empty = Delete(current);
@@ -793,8 +848,9 @@ public sealed class HumanActorBaseline
     /// HV-5, on the rebuilt draw object: phase 1 (the base skeleton's and the
     /// deformer's redirects reported, nothing packaged resolved elsewhere),
     /// then the actor's base partial skeleton, each re-read within the settle
-    /// bound; then Glamourer next. The copy still wears the player's current
-    /// look here, so its face, hair and gear are checked only in phase 2.
+    /// bound; then Glamourer next. The actor has the entry's identity (G8) but
+    /// otherwise still wears the copied player's look here, so its face, hair
+    /// and gear are checked only in phase 2.
     /// </summary>
     private void PhaseOne(Actor current, HumanActorPenumbraStage stage, HumanActorSpawnPlan plan)
     {
@@ -904,6 +960,11 @@ public sealed class HumanActorBaseline
         if (glamourer!.State != HumanGlamourerState.Applied)
         {
             Halt(show, $"the Glamourer state is {glamourer.State}, not applied", current);
+            return;
+        }
+        if (IdentityDrift(current) is { } drifted)
+        {
+            Halt(again ? "reconfirm identity" : "identity", drifted, current);
             return;
         }
         // U-4: after a redraw, the entry's state is read back again; nothing is applied again.
@@ -1051,18 +1112,61 @@ public sealed class HumanActorBaseline
     }
 
     /// <summary>HV-5: the copied customize bytes against the entry's (race 0, gender 1, body type 2, clan 4). Null when all match.</summary>
-    private static string? MatchRefusal(byte[] customize, HumanActorSpawnPlan plan)
+    private static string? MatchRefusal(byte[] customize, HumanActorSpawnPlan plan) => Mismatch("the actor", customize, plan);
+
+    /// <summary>The customize indices of the identity: race 0, gender 1, body type 2, clan 4.</summary>
+    private static readonly int[] IdentityIndices = [0, 1, 2, 4];
+
+    /// <summary>
+    /// G8, before creation: the entry's identity must be a playable race, clan
+    /// and gender (<see cref="AppearanceRaceCodes"/>) with the adult body type
+    /// 1, the only one a player character has. Null when it is.
+    /// </summary>
+    internal static string? IdentityRefusal(HumanActorSpawnPlan plan) =>
+        AppearanceRaceCodes.TryFromCustomize(plan.Race, plan.Tribe, plan.Sex, out _) && plan.BodyType == 1
+            ? null
+            : $"the entry's identity ({Bytes(plan)}) is not a playable race, clan, gender and adult body type";
+
+    /// <summary>G8: the first customize index outside the identity whose byte differs, or null.</summary>
+    private static int? OtherBytesChanged(byte[] before, byte[] after)
     {
-        if (customize[0] != plan.Race)
-            return "the actor's race is not the entry's";
-        if (customize[4] != plan.Tribe)
-            return "the actor's clan is not the entry's";
-        if (customize[1] != plan.Sex)
-            return "the actor's gender is not the entry's";
-        if (customize[2] != plan.BodyType)
-            return "the actor's body type is not the entry's";
+        for (var index = 0; index < HumanPuppetFacts.CustomizeLength; index++)
+        {
+            if (Array.IndexOf(IdentityIndices, index) < 0 && before[index] != after[index])
+                return index;
+        }
         return null;
     }
+
+    /// <summary>G8, before the show: the actor's identity is still the entry's (Glamourer applies the race with the clan). Null when it is.</summary>
+    private string? IdentityDrift(Actor owned) =>
+        backend.ReadFacts(owned.Address).Customize is { Length: HumanPuppetFacts.CustomizeLength } customize
+            ? MatchRefusal(customize, owned.Plan!)
+            : "the actor's appearance cannot be read";
+
+    /// <summary>The first differing field, with both values (race, clan, gender, body type, as the customize bytes).</summary>
+    private static string? Mismatch(string subject, byte[] customize, HumanActorSpawnPlan plan)
+    {
+        var values = $" ({subject} {Bytes(customize)}; entry {Bytes(plan)})";
+        if (customize[0] != plan.Race)
+            return subject + "'s race is not the entry's" + values;
+        if (customize[4] != plan.Tribe)
+            return subject + "'s clan is not the entry's" + values;
+        if (customize[1] != plan.Sex)
+            return subject + "'s gender is not the entry's" + values;
+        if (customize[2] != plan.BodyType)
+            return subject + "'s body type is not the entry's" + values;
+        return null;
+    }
+
+    /// <summary>Race/clan/gender/body as four small integers, the only customize bytes ever printed.</summary>
+    private static string Bytes(byte[]? customize) =>
+        customize is { Length: HumanPuppetFacts.CustomizeLength }
+            ? FormattableString.Invariant($"race {customize[0]} clan {customize[4]} gender {customize[1]} body {customize[2]}")
+            : "unreadable";
+
+    private static string Bytes(HumanActorSpawnPlan plan) =>
+        FormattableString.Invariant($"race {plan.Race} clan {plan.Tribe} gender {plan.Sex} body {plan.BodyType}");
 
     /// <summary>Two yalms along the player's facing, turned to face the player.</summary>
     public static HumanActorPlacement InFrontOf(HumanActorPlacement player)
@@ -1224,7 +1328,18 @@ public sealed class HumanActorBaseline
         return empty;
     }
 
+    /// <summary>G8: why the latest <see cref="Spawn(HumanActorSpawnPlan?)"/> was refused before creation, or null.</summary>
+    public string? LastSpawnRefusal { get; private set; }
+
+    /// <summary>A refusal of the spawn: nothing was created. Recorded for <see cref="LastSpawnRefusal"/>.</summary>
     private bool Refuse(string why)
+    {
+        LastSpawnRefusal = why;
+        return Decline(why);
+    }
+
+    /// <summary>A refusal of a later step (a move or a removal), which never changes <see cref="LastSpawnRefusal"/>.</summary>
+    private bool Decline(string why)
     {
         log(prefix + "refused: " + why + ".");
         return false;

@@ -180,6 +180,20 @@ internal sealed unsafe class HumanActorNativeBackend : IHumanActorBackend
         ((GameCharacter*)gameObject)->HomeWorld = homeWorld;
     }
 
+    public void WriteIdentity(nint actor, byte race, byte tribe, byte sex, byte bodyType)
+    {
+        // HV-6 G8 only, on RSC's own proven actor before its first draw: these four bytes. A non-character, or one
+        // that already has a draw object (the game would not rebuild it from them), is not written, so the read-back stops.
+        var gameObject = (GameObjectStruct*)actor;
+        if (gameObject == null || !gameObject->IsCharacter() || gameObject->DrawObject != null)
+            return;
+        var customize = (byte*)&((GameCharacter*)gameObject)->DrawData.CustomizeData;
+        customize[0] = race;
+        customize[1] = sex;
+        customize[2] = bodyType;
+        customize[4] = tribe;
+    }
+
     public void CopyCharacter(nint actor, nint source)
     {
         var target = (GameCharacter*)actor;

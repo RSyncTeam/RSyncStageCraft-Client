@@ -537,6 +537,8 @@ public static class HumanCatalogueSpawnPreparation
             return (null, "the test scale needs Customize+ loaded");
         if (!HumanCatalogueSkeletonSummary.Comparable(entry.SkeletonSummary))
             return (null, "the entry's skeleton summary cannot be compared");
+        if (IdentityRefusal(entry) is { } identity)
+            return (null, identity);
         if (await DeformerMismatchAsync(entry, current, cancellationToken).ConfigureAwait(false) is { } deformer)
             return (null, deformer);
 
@@ -608,7 +610,8 @@ public static class HumanCatalogueSpawnPreparation
 
     /// <summary>
     /// U-1: phase 1's required redirects, the stored skeleton-group members
-    /// the copy loads before Glamourer whatever it wears: the base partial
+    /// the actor loads before Glamourer whatever it wears, once its identity is
+    /// the entry's (G8, checked by <see cref="IdentityRefusal"/>): the base partial
     /// skeleton's files and the deformer. Face, hair and gear skeletons are
     /// the saved look's, confirmed in phase 2.
     /// </summary>
@@ -623,6 +626,24 @@ public static class HumanCatalogueSpawnPreparation
                 required.Add(member);
         }
         return required;
+    }
+
+    /// <summary>
+    /// HV-6 G8, before any hold: the entry's race, clan and gender must map to
+    /// a playable race code with the adult body type 1, and a stored skeleton
+    /// group must be for exactly that code. The actor is initialized from this
+    /// identity, so phase 1 waits for this group's base skeleton whatever the
+    /// receiving player's own race is. Null when it holds; values are small integers only.
+    /// </summary>
+    public static string? IdentityRefusal(HumanCatalogueEntry entry)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+        var identity = FormattableString.Invariant($"race {entry.Race} clan {entry.Tribe} gender {entry.Sex} body {entry.BodyType}");
+        if (!AppearanceRaceCodes.TryFromCustomize(entry.Race, entry.Tribe, entry.Sex, out var code) || entry.BodyType != 1)
+            return $"the entry's identity ({identity}) is not a playable race, clan, gender and adult body type";
+        if (entry.Skeleton is { } group && group.RaceCode != code)
+            return FormattableString.Invariant($"the entry's skeleton group is for c{group.RaceCode:D4}, not its identity's c{code:D4} ({identity})");
+        return null;
     }
 
     /// <summary>D7: null when every recorded version equals the running one (none recorded equals none running); otherwise the refusal.</summary>

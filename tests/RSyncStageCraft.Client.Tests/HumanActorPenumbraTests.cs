@@ -789,6 +789,7 @@ internal sealed class StickyModelBackend(FakeHumanActorScene scene) : IHumanActo
     public void WriteName(nint actor, string name) => scene.WriteName(actor, name);
 
     public void WriteHomeWorld(nint actor, ushort homeWorld) => scene.WriteHomeWorld(actor, homeWorld);
+    public void WriteIdentity(nint actor, byte race, byte tribe, byte sex, byte bodyType) => scene.WriteIdentity(actor, race, tribe, sex, bodyType);
     public void CopyCharacter(nint actor, nint source) => scene.CopyCharacter(actor, source);
     public HumanActorPlacement? ReadPlacement(nint address) => scene.ReadPlacement(address);
     public void Place(nint actor, HumanActorPlacement placement) => scene.Place(actor, placement);

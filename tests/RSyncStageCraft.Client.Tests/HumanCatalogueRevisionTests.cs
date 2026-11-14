@@ -204,6 +204,37 @@ public sealed class HumanCatalogueRevisionTests : IDisposable
     private static string DeformerFile(HumanCatalogueFixture fixture) =>
         fixture.Resources.Single(resource => resource.GamePaths.Contains(FakeHumanActorPenumbra.Deformer)).ActualPath;
 
+    // ---------- HV-6 G8: the entry's identity, which the actor is initialized from ----------
+
+    [Fact]
+    public void ThePlayableEntryIdentityWithItsOwnSkeletonGroupPasses()
+    {
+        var entry = EntryOf(Fixture());
+        Assert.Equal((ushort)101, entry.Skeleton!.RaceCode);
+        Assert.Null(HumanCatalogueSpawnPreparation.IdentityRefusal(entry));
+    }
+
+    [Theory]
+    [InlineData(9, 17, 0, 1)]
+    [InlineData(1, 3, 0, 1)]
+    [InlineData(1, 1, 2, 1)]
+    [InlineData(1, 1, 0, 4)]
+    public void AnEntryIdentityThatIsNotPlayableIsRefused(byte race, byte tribe, byte sex, byte body)
+    {
+        var entry = EntryOf(Fixture()) with { Race = race, Tribe = tribe, Sex = sex, BodyType = body };
+        Assert.Equal($"the entry's identity (race {race} clan {tribe} gender {sex} body {body}) is not a playable race, clan, gender and adult body type",
+            HumanCatalogueSpawnPreparation.IdentityRefusal(entry));
+    }
+
+    [Fact]
+    public void AnEntryWhoseSkeletonGroupIsForAnotherRaceIsRefused()
+    {
+        // A playable Au Ra / Raen / female identity over the fixture's c0101 group: phase 1 could never see that group.
+        var entry = EntryOf(Fixture()) with { Race = 6, Tribe = 11, Sex = 1, BodyType = 1 };
+        Assert.Equal("the entry's skeleton group is for c0101, not its identity's c1401 (race 6 clan 11 gender 1 body 1)",
+            HumanCatalogueSpawnPreparation.IdentityRefusal(entry));
+    }
+
     [Fact]
     public void AnUnchangedDeformerPassesTheReCheck()
     {

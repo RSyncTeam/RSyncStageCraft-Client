@@ -766,6 +766,27 @@ public sealed class ReleaseDebugSeparationTests
                 .ToArray());
     }
 
+    [Fact]
+    public void TheIdentityWriteExistsOnlyInDebugAndOnlyTheSpawnWrites()
+    {
+        // HV-6 G8: positive absence in Release. In Debug, only the baseline's spawn calls the identity write, no plugin
+        // method calls it and only the native adapter implements it. That it runs only with a plan, after the copies and
+        // before the first draw, is a runtime branch, proved by the synthetic tests, not here.
+        const string backend = HumanPuppetNamespace + "IHumanActorBackend";
+        var client = typeof(RSyncStageCraft.Core.RSyncStageCraftRuntime).Assembly;
+        Assert.Equal(Debug, client.GetType(backend)?.GetMethod("WriteIdentity") is not null);
+        Assert.Equal(Debug, Plugin.HasMethod(Hv1NativeType, "WriteIdentity"));
+        Assert.Empty(Plugin.ReferenceCallers(target => target.Name == "WriteIdentity"));
+        if (!DebugBuild())
+        {
+            Assert.Empty(Client.Callers(target => target.Name == "WriteIdentity"));
+            return;
+        }
+        var writer = Assert.Single(Client.Callers(target => target.Name == "WriteIdentity"));
+        Assert.StartsWith(Hv1BaselineType, writer.Type, StringComparison.Ordinal);
+        Assert.StartsWith("<Spawn>", writer.Name, StringComparison.Ordinal);
+    }
+
     private const string Hv6RunType = "RSyncStageCraft.HumanSharedActorRun";
 
     /// <summary>HV-6's Client types: the facts, the package and its builder, the received entry, the preparation and the steps.</summary>

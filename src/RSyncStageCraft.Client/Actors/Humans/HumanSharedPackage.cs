@@ -425,6 +425,8 @@ public static class HumanSharedSpawnPreparation
                 return (null, "the shared human's Customize+ profile needs Customize+ loaded");
             if (!HumanCatalogueSkeletonSummary.Comparable(entry.SkeletonSummary))
                 return (null, "the shared human's skeleton summary cannot be compared");
+            if (HumanCatalogueSpawnPreparation.IdentityRefusal(entry) is { } identity)
+                return (null, identity);
             if (await HumanCatalogueSpawnPreparation.DeformerMismatchAsync(entry, current, cancellationToken).ConfigureAwait(false) is { } deformer)
                 return (null, deformer);
 
