@@ -1112,27 +1112,113 @@ public sealed class ActorLocalObjectHostTests
         Assert.Equal(ActorCapacityPolicy.ActiveMaximumActorsPerScene, host.OwnedCount);
     }
 
-    [Fact]
-    public void AbandonedRecordsCountOnNeitherSideOfTheSharedLimit()
+    /// <summary>Draws an actor, then loses its proof (its tag is gone), so the host abandons it untouched; returns the object.</summary>
+    private static LiveObject Abandon(ActorLocalObjectHost host, FakeBackend backend)
     {
-        // The human's admission counts the creature host's OwnedCount, the same count this host admits against;
-        // a current abandoned record (kept, never reclaimed) takes no place on either side, so arrival order
-        // cannot change the outcome.
+        var actor = Actor();
+        var handle = Draw(host, backend, actor);
+        var live = backend.Objects.Values.Single(item => item.ObjectHandle == handle.OwnershipId);
+        live.Name = null;
+        Assert.Throws<InvalidOperationException>(() => host.ApplyOwned(handle, actor with { Revision = new(2), Yaw = 1f }));
+        Assert.Contains(host.Abandoned, record => record.ObjectId == actor.ObjectId);
+        return live;
+    }
+
+    [Fact]
+    public void AnUnresolvedCreatureKeepsItsPlaceUntilThePruneObservesItGone()
+    {
+        // Coexistence (a human holds one place): an abandoned object may still exist, so it keeps its place.
+        // No extra allocation is made while blocked, the object is never written or deleted, and the place
+        // returns only when the existing prune observes the object gone, which retries the refused actor.
         var backend = new FakeBackend();
         var host = Host(backend, otherActors: () => 1);
-        var lost = Actor();
-        var lostHandle = Draw(host, backend, lost);
-        backend.Objects.Values.Single(item => item.ObjectHandle == lostHandle.OwnershipId).Name = null;
-        Assert.Throws<InvalidOperationException>(() => host.ApplyOwned(lostHandle, lost with { Revision = new(2), Yaw = 1f }));
-        host.DestroyAll();
-        Assert.Equal(lost.ObjectId, Assert.Single(host.Abandoned).ObjectId);
+        var lost = Abandon(host, backend);
+        Assert.Equal(1, host.UnresolvedPlaces);
         Assert.Equal(0, host.OwnedCount);
-
-        for (var index = 0; index < ActorCapacityPolicy.ActiveMaximumActorsPerScene - 1; index++)
+        for (var index = 0; index < ActorCapacityPolicy.ActiveMaximumActorsPerScene - 2; index++)
             Draw(host, backend, Actor());
+
+        var mark = backend.Calls.Count;
+        var touched = backend.Touched.Count;
+        var refused = Actor();
+        Assert.Equal(ActorLocalObjectHost.LimitReason, host.SpawnOwned(Request(refused)).Error);
+        Assert.DoesNotContain("Create", backend.Calls.Skip(mark));
+        var freed = 0;
+        host.CapacityFreed += () => freed++;
+        Assert.Equal(0, host.PruneAbandoned());
+        Assert.Equal(0, freed);
+        Assert.DoesNotContain(backend.Touched.Skip(touched), item => item.Address == lost.Address);
+        Assert.DoesNotContain($"Delete:{lost.ComIndex}", backend.Calls.Skip(mark));
+
+        // The game clears it: the prune forgets the record, the place frees and the refused actor is tried again.
+        backend.DeleteExternally(lost);
+        Assert.Equal(1, host.PruneAbandoned());
+        Assert.Equal(1, freed);
+        Assert.Equal(0, host.UnresolvedPlaces);
+        Assert.Equal(ApplyPortStatus.AwaitingPayload, host.SpawnOwned(Request(refused)).Status);
         Assert.Equal(ActorCapacityPolicy.ActiveMaximumActorsPerScene - 1, host.OwnedCount);
+    }
+
+    [Fact]
+    public void EitherArrivalOrderReachesTheSameEightWithAnUnresolvedCreature()
+    {
+        // Creatures first: one unresolved and seven owned fill the places the human is admitted against.
+        var first = new FakeBackend();
+        var others = 0;
+        var creaturesFirst = Host(first, otherActors: () => others);
+        Abandon(creaturesFirst, first);
+        for (var index = 0; index < ActorCapacityPolicy.ActiveMaximumActorsPerScene - 1; index++)
+            Draw(creaturesFirst, first, Actor());
+        Assert.Equal(ActorCapacityPolicy.ActiveMaximumActorsPerScene, creaturesFirst.OwnedCount + creaturesFirst.UnresolvedPlaces);
+#if RSC_DEVELOPMENT
+        // The plugin's human admission reads exactly this sum (PluginConnection's creature-places count).
+        Assert.Equal(RSyncStageCraft.Core.Actors.Humans.HumanCoexistence.SceneFull,
+            RSyncStageCraft.Core.Actors.Humans.HumanCoexistence.HumanAdmissionRefusal(
+                creaturesFirst.OwnedCount + creaturesFirst.UnresolvedPlaces));
+#endif
+
+        // Human first: its place and the unresolved one leave six for creatures.
+        var second = new FakeBackend();
+        var humanFirst = Host(second, otherActors: () => 1);
+        Abandon(humanFirst, second);
+        for (var index = 0; index < ActorCapacityPolicy.ActiveMaximumActorsPerScene - 2; index++)
+            Draw(humanFirst, second, Actor());
+        Assert.Equal(ActorLocalObjectHost.LimitReason, humanFirst.SpawnOwned(Request(Actor())).Error);
+        Assert.Equal(ActorCapacityPolicy.ActiveMaximumActorsPerScene, 1 + humanFirst.UnresolvedPlaces + humanFirst.OwnedCount);
+    }
+
+    [Fact]
+    public void RecordsDroppedAtTheRecordLimitStayUnresolved()
+    {
+        // A record dropped at MaximumAbandoned can never be observed again, so its place is never cleared.
+        var backend = new FakeBackend();
+        var host = Host(backend, activeLimit: ActorCapacityPolicy.AbsoluteMaximumActorsPerScene);
+        var lost = Enumerable.Range(0, ActorLocalObjectHost.MaximumAbandoned + 1).Select(_ => Abandon(host, backend)).ToArray();
+        Assert.Equal(ActorLocalObjectHost.MaximumAbandoned, host.Abandoned.Count);
+        Assert.Equal(1, host.DroppedAbandonedRecords);
+        Assert.Equal(ActorLocalObjectHost.MaximumAbandoned + 1, host.UnresolvedPlaces);
+        foreach (var live in lost)
+            backend.DeleteExternally(live);
+        Assert.Equal(ActorLocalObjectHost.MaximumAbandoned, host.PruneAbandoned());
+        Assert.Equal(1, host.UnresolvedPlaces);
+    }
+
+    [Fact]
+    public void WithoutAnotherHostAnUnresolvedObjectChangesNothing()
+    {
+        // The Release composition passes no count: admission and the prune behave exactly as before.
+        var backend = new FakeBackend();
+        var host = Host(backend);
+        var lost = Abandon(host, backend);
+        for (var index = 0; index < ActorCapacityPolicy.ActiveMaximumActorsPerScene; index++)
+            Draw(host, backend, Actor());
+        Assert.Equal(ActorCapacityPolicy.ActiveMaximumActorsPerScene, host.OwnedCount);
         Assert.Equal(ActorLocalObjectHost.LimitReason, host.SpawnOwned(Request(Actor())).Error);
-        Assert.Single(host.Abandoned);
+        var freed = 0;
+        host.CapacityFreed += () => freed++;
+        backend.DeleteExternally(lost);
+        Assert.Equal(1, host.PruneAbandoned());
+        Assert.Equal(0, freed);
     }
 
     [Theory]
@@ -1347,21 +1433,21 @@ public sealed class ActorLocalObjectHostTests
         Assert.Equal(ApplyPortStatus.PermanentFailure, withoutActors.SpawnOwned(Request(Actor())).Status);
     }
 
-    private static ActorLocalObjectHost Host(FakeBackend backend, int? activeLimit = 8, Func<int>? otherActors = null) =>
+    internal static ActorLocalObjectHost Host(FakeBackend backend, int? activeLimit = 8, Func<int>? otherActors = null) =>
         new(backend, id => new ActorDrawPlanResult(
             new ActorDrawPlan(id, ActorModelKind.Monster, 7, 24, 1, 1, 1.5f, 0, null), null), activeLimit: activeLimit,
             otherActors: otherActors);
 
-    private static ActorState Actor(float scale = 1) => new(new(Guid.NewGuid()), new(1), new("owner"), null, 100,
+    internal static ActorState Actor(float scale = 1) => new(new(Guid.NewGuid()), new(1), new("owner"), null, 100,
         new(1, 2, 3), 0.25f, scale, ActorControlState.Default);
 
-    private static LocalObjectSpawnRequest Request(ActorState actor) => new(
+    internal static LocalObjectSpawnRequest Request(ActorState actor) => new(
         new LocalObjectApplyToken(Session, actor.ObjectId, new ApplyGeneration(1)),
         LocalObjectSpawnIdentity.FromState(actor),
         1,
         actor);
 
-    private static LocalObjectInstanceHandle Draw(ActorLocalObjectHost host, FakeBackend backend, ActorState actor)
+    internal static LocalObjectInstanceHandle Draw(ActorLocalObjectHost host, FakeBackend backend, ActorState actor)
     {
         var handle = host.SpawnOwned(Request(actor)).Value;
         var live = backend.Objects.Values.Single(item => item.ObjectHandle == Guid.Empty && !item.Foreign);

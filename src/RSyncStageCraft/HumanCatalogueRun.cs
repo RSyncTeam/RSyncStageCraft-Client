@@ -76,7 +76,7 @@ internal sealed class HumanCatalogueRun
     private readonly Func<int> otherRscActors;
     // Coexistence (HV-6 only): RSC's other Debug puppets (T3-1, HV-1 to HV-4), which a shared human still never shares a scene with.
     private readonly Func<int> otherPuppets;
-    // Coexistence (HV-6 only): the creature host's current places, counted as that host admits against them (its owned actors).
+    // Coexistence (HV-6 only): the creature host's current places, counted as that host admits against them (owned plus unresolved).
     private readonly Func<int> creaturePlaces;
     private readonly HumanCatalogueSpawnRun spawn;
     private readonly HumanSharedActorRun? shared;
@@ -158,7 +158,7 @@ internal sealed class HumanCatalogueRun
                 _ => null,
             };
             shared = new HumanSharedActorRun(pluginInterface, framework, data, playerState, SharedSceneExit, Store, CurrentVersions, sharedRoot, process,
-                sharedServices, this.log, sharedRefusal ?? journalRefusal, SharedAdmissionExit);
+                sharedServices, this.log, sharedRefusal ?? journalRefusal, creaturePlaces);
         }
         commandAdded = commands.AddHandler(Command, new CommandInfo(OnCommand)
         {
@@ -558,8 +558,8 @@ internal sealed class HumanCatalogueRun
     /// screen) and no other RSC Debug puppet, HV-5's included. Unlike
     /// <see cref="SceneExit"/>, a server session is required rather than refused.
     /// Coexistence: creatures are not counted here, so a drawn human is never
-    /// dropped for one; they share the actor limit through
-    /// <see cref="SharedAdmissionExit"/>, which only a new human is checked against.
+    /// dropped for one; they share the actor limit through the creature
+    /// places given to the HV-6 run, which only a new human is checked against.
     /// </summary>
     private string? SharedSceneExit()
     {
@@ -568,23 +568,6 @@ internal sealed class HumanCatalogueRun
         try
         {
             return otherPuppets() + spawn.LiveCount != 0 ? "another RSC actor or puppet is in the scene" : null;
-        }
-        catch (Exception exception)
-        {
-            return $"the scene could not be read ({exception.GetType().Name})";
-        }
-    }
-
-    /// <summary>
-    /// Coexistence (HV-6): why a new shared human may not take a place now:
-    /// the creatures already hold every place of the shared actor limit on
-    /// this client. Read only before a human is admitted. Total.
-    /// </summary>
-    private string? SharedAdmissionExit()
-    {
-        try
-        {
-            return HumanCoexistence.HumanAdmissionRefusal(creaturePlaces());
         }
         catch (Exception exception)
         {

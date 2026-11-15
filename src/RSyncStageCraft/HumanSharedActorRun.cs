@@ -73,8 +73,8 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     private readonly IFramework framework;
     private readonly IDalamudPluginInterface pluginInterface;
     private readonly Func<string?> sceneExit;
-    // Coexistence: why a new shared human may not take a place now (the shared actor limit); read only before one is admitted.
-    private readonly Func<string?>? admissionExit;
+    // Coexistence: the creature host's current places (owned plus unresolved); read only before a new shared human is admitted.
+    private readonly Func<int>? creaturePlaces;
     private readonly Func<HumanCatalogueStore> store;
     private readonly Func<HumanCatalogueVersions> versions;
     private readonly HumanSharedServices services;
@@ -126,9 +126,9 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         HumanSharedServices services,
         Action<string> log,
         string? loadRefusal = null,
-        Func<string?>? admissionExit = null)
+        Func<int>? creaturePlaces = null)
     {
-        this.admissionExit = admissionExit;
+        this.creaturePlaces = creaturePlaces;
         this.pluginInterface = pluginInterface ?? throw new ArgumentNullException(nameof(pluginInterface));
         this.framework = framework ?? throw new ArgumentNullException(nameof(framework));
         ArgumentNullException.ThrowIfNull(data);
@@ -188,7 +188,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
                 followed = current is not null;
                 isPrepared = prepared is not null;
             }
-            return HumanCoexistence.HumanPlaces(followed, isPrepared, baseline.LiveCount);
+            return HumanCoexistence.HumanPlaces(followed, isPrepared, baseline.LiveCount, Unresolved);
         }
     }
 
@@ -916,13 +916,20 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     private static string Describe(ServerCommandResult result) =>
         result.RejectReason is { } reason ? $"{result.Status}, {reason}" : result.Detail is { Length: > 0 } detail ? $"{result.Status}, {detail.TrimEnd('.')}" : result.Status.ToString();
 
+    /// <summary>
+    /// Coexistence: human objects whose native occupancy is unresolved: the
+    /// baseline's unconfirmed deletions and residue. Retained holds are not
+    /// counted (they may be a collection-only failure).
+    /// </summary>
+    private int Unresolved => (int)Math.Min((long)baseline.UnconfirmedDeletions + baseline.Residue, int.MaxValue);
+
     private string? SafeAdmissionExit()
     {
-        if (admissionExit is null)
+        if (creaturePlaces is null)
             return null;
         try
         {
-            return admissionExit();
+            return HumanCoexistence.HumanAdmissionRefusal(creaturePlaces(), Unresolved);
         }
         catch (Exception exception)
         {

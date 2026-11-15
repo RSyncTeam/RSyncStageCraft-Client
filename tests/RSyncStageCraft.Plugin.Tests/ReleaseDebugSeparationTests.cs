@@ -830,16 +830,22 @@ public sealed class ReleaseDebugSeparationTests
         Assert.NotNull(client.GetType(host)?.GetMethod("OtherActorReleased"));
         var released = Plugin.ReferenceCallers(target => target.Type == host && target.Name == "OtherActorReleased").ToArray();
         var occupied = Plugin.Callers(target => target.Type == Hv6RunType && target.Name == "get_Occupied").ToArray();
+        // C1 r1: the creature host's unresolved places are read by the plugin only for the Debug human admission.
+        Assert.NotNull(client.GetType(host)?.GetProperty("UnresolvedPlaces"));
+        var unresolved = Plugin.ReferenceCallers(target => target.Type == host && target.Name == "get_UnresolvedPlaces").ToArray();
         Assert.Equal(Debug, Plugin.HasMethod(Hv6RunType, "get_Occupied"));
         if (!DebugBuild())
         {
             Assert.Empty(released);
             Assert.Empty(occupied);
+            Assert.Empty(unresolved);
             return;
         }
         Assert.Equal(new[] { new MethodName("RSyncStageCraft.PluginConnection", "OnFrameworkUpdate") }, released);
         Assert.NotEmpty(occupied);
         Assert.All(occupied, caller => Assert.StartsWith("RSyncStageCraft.PluginConnection", caller.Type, StringComparison.Ordinal));
+        Assert.NotEmpty(unresolved);
+        Assert.All(unresolved, caller => Assert.StartsWith("RSyncStageCraft.PluginConnection", caller.Type, StringComparison.Ordinal));
     }
 
     private const string Hv6RunType = "RSyncStageCraft.HumanSharedActorRun";

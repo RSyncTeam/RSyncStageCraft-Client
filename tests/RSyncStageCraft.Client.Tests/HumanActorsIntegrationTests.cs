@@ -334,14 +334,30 @@ public sealed class HumanActorsIntegrationTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false, false, 0, 0)]
-    [InlineData(true, false, 0, 1)] // followed: fetching or preparing, its allocation pending
-    [InlineData(false, true, 0, 1)] // prepared, not yet spawned
-    [InlineData(false, false, 1, 1)] // held by the baseline in any phase
-    [InlineData(true, true, 1, 1)]
-    public void AHumanHoldsOnePlaceFromTheMomentItIsFollowed(bool followed, bool prepared, int baselineLive, int expected)
+    [InlineData(false, false, 0, 0, 0)] // confirmed cleanup: the place is free
+    [InlineData(true, false, 0, 0, 1)] // followed: fetching or preparing, its allocation pending
+    [InlineData(false, true, 0, 0, 1)] // prepared, not yet spawned
+    [InlineData(false, false, 1, 0, 1)] // held by the baseline in any phase
+    [InlineData(true, true, 1, 0, 1)]
+    [InlineData(false, false, 0, 1, 1)] // gone, but its deletion was not confirmed (or it is residue): still reserved
+    [InlineData(true, false, 0, 1, 2)] // a new human followed beside an unresolved object
+    [InlineData(false, false, 0, -1, 0)]
+    [InlineData(false, false, 0, int.MaxValue, 8)]
+    public void AHumanHoldsOnePlaceFromTheMomentItIsFollowedAndUnresolvedObjectsKeepTheirs(
+        bool followed, bool prepared, int baselineLive, int unresolved, int expected)
     {
-        Assert.Equal(expected, HumanCoexistence.HumanPlaces(followed, prepared, baselineLive));
+        Assert.Equal(expected, HumanCoexistence.HumanPlaces(followed, prepared, baselineLive, unresolved));
+    }
+
+    [Theory]
+    [InlineData(1, 0, true)] // confirmed removal
+    [InlineData(2, 1, true)]
+    [InlineData(1, 1, false)] // drawn -> unconfirmed deletion: nothing is announced
+    [InlineData(0, 1, false)]
+    [InlineData(0, 0, false)]
+    public void ACreatureIsRetriedOnlyWhenTheHumanPlacesActuallyDrop(int before, int now, bool expected)
+    {
+        Assert.Equal(expected, HumanCoexistence.PlacesFreed(before, now));
     }
 
     [Theory]
@@ -363,6 +379,18 @@ public sealed class HumanActorsIntegrationTests : IDisposable
     public void ANewHumanWaitsOnlyWhileCreaturesHoldEveryPlace(int creaturePlaces, string? expected)
     {
         Assert.Equal(expected, HumanCoexistence.HumanAdmissionRefusal(creaturePlaces));
+    }
+
+    [Theory]
+    [InlineData(7, 0, null)]
+    [InlineData(7, 1, HumanCoexistence.SceneFull)] // the human host's own unresolved object holds the eighth place
+    [InlineData(6, 1, null)]
+    [InlineData(0, 8, HumanCoexistence.SceneFull)]
+    [InlineData(0, -1, HumanCoexistence.SceneFull)]
+    [InlineData(int.MaxValue, int.MaxValue, HumanCoexistence.SceneFull)]
+    public void ANewHumanCountsItsHostsUnresolvedObjects(int creaturePlaces, int humanUnresolved, string? expected)
+    {
+        Assert.Equal(expected, HumanCoexistence.HumanAdmissionRefusal(creaturePlaces, humanUnresolved));
     }
 
     [Fact]

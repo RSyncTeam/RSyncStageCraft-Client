@@ -147,7 +147,7 @@ internal sealed class PluginConnection
             new TimelineActorControlBackend(), actorData, GameVersion,
 #if RSC_DEVELOPMENT
             developmentTools: DevelopmentBuild.ToolsEnabled(pluginInterface.IsDev),
-            // Coexistence: a shared human (drawn or pending) holds one of the actor places a new creature is admitted against.
+            // Coexistence: a shared human (drawn, pending or unresolved) holds actor places a new creature is admitted against.
             otherActors: () => hv5?.Shared?.Occupied ?? 0);
 #else
             developmentTools: DevelopmentBuild.ToolsEnabled(pluginInterface.IsDev));
@@ -331,8 +331,8 @@ internal sealed class PluginConnection
                     // Coexistence: the shared human still never shares a scene with these Debug puppets...
                     () => (t31?.OccupiedSlots ?? 0) + (hv1?.LiveCount ?? 0) + (hv2?.LiveCount ?? 0) + (hv3?.LiveCount ?? 0) + (hv4?.LiveCount ?? 0),
                     // ...but shares the actor limit with creatures, counted exactly as the creature host admits against it: its owned
-                    // actors (neither side counts abandoned records, and never the lifetime AbandonedCount).
-                    () => actors.OwnedCount,
+                    // actors plus its unresolved objects (current and dropped abandoned records; never the lifetime AbandonedCount).
+                    () => actors.OwnedCount + actors.UnresolvedPlaces,
                     () => Service.Status.State is not (ServerConnectionState.Disabled or ServerConnectionState.NotConfigured
                         or ServerConnectionState.SignInRefused or ServerConnectionState.Stopped),
                     log,
@@ -570,9 +570,10 @@ internal sealed class PluginConnection
 #if RSC_DEVELOPMENT
         try
         {
-            // Coexistence: the shared human gave up its place; a creature refused for the actor limit gets its turn (the existing path).
+            // Coexistence: the shared human gave up a place (never on an unconfirmed deletion, which keeps it); a creature
+            // refused for the actor limit gets its turn (the existing path).
             var places = hv5?.Shared?.Occupied ?? 0;
-            var freed = places < humanPlaces;
+            var freed = HumanCoexistence.PlacesFreed(humanPlaces, places);
             humanPlaces = places;
             if (freed)
                 Objects.Actors?.OtherActorReleased();

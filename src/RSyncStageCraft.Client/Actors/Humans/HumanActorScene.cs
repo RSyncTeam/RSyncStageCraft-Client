@@ -42,12 +42,24 @@ public static class HumanCoexistence
         humansHere > 0 && Full(humansHere, creaturesHere) ? SceneFull : null;
 
     /// <summary>
-    /// Coexistence: the actor places a shared human host holds now: 1 while a
-    /// human is followed (fetching or preparing, its allocation pending),
-    /// prepared, or held by the baseline in any phase; else 0.
+    /// Coexistence: the actor places a shared human host holds now. One while
+    /// a human is followed (fetching or preparing, its allocation pending),
+    /// prepared, or held by the baseline in any phase; plus one for each human
+    /// object whose native occupancy is unresolved (<paramref name="unresolved"/>:
+    /// the baseline's unconfirmed deletions and residue, the existing
+    /// actor-deletion evidence). Those are never cleared before unload, so their
+    /// places stay reserved. A confirmed deletion frees the place.
     /// </summary>
-    public static int HumanPlaces(bool followed, bool prepared, int baselineLive) =>
-        followed || prepared || baselineLive != 0 ? 1 : 0;
+    public static int HumanPlaces(bool followed, bool prepared, int baselineLive, int unresolved = 0) =>
+        (followed || prepared || baselineLive != 0 ? 1 : 0) +
+        Math.Clamp(unresolved, 0, ActorCapacityPolicy.ActiveMaximumActorsPerScene);
+
+    /// <summary>
+    /// Coexistence: whether the human host's places dropped, so a creature
+    /// refused for the limit may be tried again. Only an actual drop is: an
+    /// unconfirmed deletion keeps its place and announces nothing.
+    /// </summary>
+    public static bool PlacesFreed(int before, int now) => now < before;
 
     /// <summary>
     /// Coexistence: whether the desired human is checked against the shared
@@ -58,11 +70,13 @@ public static class HumanCoexistence
 
     /// <summary>
     /// Coexistence: why a new human waits, given the creature host's current
-    /// places (the same count that host admits against: its owned actors);
-    /// null when a place is free. An unusable count waits.
+    /// places (its owned actors plus its unresolved objects, the same count it
+    /// admits against) and the human host's own unresolved objects; null when
+    /// a place is free. An unusable count waits.
     /// </summary>
-    public static string? HumanAdmissionRefusal(int creaturePlaces) =>
-        creaturePlaces < 0 || creaturePlaces >= ActorCapacityPolicy.ActiveMaximumActorsPerScene ? SceneFull : null;
+    public static string? HumanAdmissionRefusal(int creaturePlaces, int humanUnresolved = 0) =>
+        creaturePlaces < 0 || humanUnresolved < 0 ||
+        (long)creaturePlaces + humanUnresolved >= ActorCapacityPolicy.ActiveMaximumActorsPerScene ? SceneFull : null;
 
     private static bool Full(int humansHere, int creaturesHere) =>
         (long)Math.Max(0, humansHere) + Math.Max(0, creaturesHere) >= ActorCapacityPolicy.ActiveMaximumActorsPerScene;

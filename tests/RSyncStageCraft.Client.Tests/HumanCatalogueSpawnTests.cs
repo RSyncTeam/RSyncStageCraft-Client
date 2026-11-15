@@ -1,5 +1,7 @@
 #if RSC_DEVELOPMENT
 using RSyncStageCraft.Core.Actors.Humans;
+using RSyncStageCraft.Core.Actors;
+using RSyncStageCraft.Core.Receiver.Ports;
 
 namespace RSyncStageCraft.Tests;
 
@@ -1490,6 +1492,102 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         spawn.Settle();
         Assert.Equal(1, baseline.UnconfirmedDeletions);
         Assert.Equal(ready.Holds.Count, holds.Retained);
+    }
+
+    // ---- Coexistence C1 r1: the human's unresolved objects and the shared actor limit ----
+
+    /// <summary>
+    /// The human host's places as the HV-6 run counts them once its human is no
+    /// longer followed (HumanSharedActorRun.Occupied): the baseline's live actor
+    /// plus its unresolved objects (unconfirmed deletions and residue).
+    /// </summary>
+    private static int HumanPlaces(HumanActorBaseline baseline) =>
+        HumanCoexistence.HumanPlaces(false, false, baseline.LiveCount, baseline.UnconfirmedDeletions + baseline.Residue);
+
+    [Theory]
+    [InlineData("unconfirmed deletion")]
+    [InlineData("ownership lost")]
+    public void AnUnresolvedHumanKeepsItsPlaceSoNoCreatureIsAdmittedAndNothingIsAnnounced(string how)
+    {
+        var (spawn, _, ready, _) = Session(how == "unconfirmed deletion" ? new UndeletableBackend(scene) : null);
+        var baseline = BaselineOf(spawn);
+        Assert.True(spawn.Start(ready, Plan()));
+        Tick(baseline, spawn, 100);
+        Assert.Equal(HumanActorPhase.Visible, baseline.Phase);
+
+        // Human first: it and seven creatures fill the eight places; the next creature is refused before any allocation.
+        var creatureScene = new ActorLocalObjectHostTests.FakeBackend();
+        var creatures = ActorLocalObjectHostTests.Host(creatureScene, otherActors: () => HumanPlaces(baseline));
+        for (var index = 0; index < 7; index++)
+            ActorLocalObjectHostTests.Draw(creatures, creatureScene, ActorLocalObjectHostTests.Actor());
+        var waiting = ActorLocalObjectHostTests.Actor();
+        Assert.Equal(ActorLocalObjectHost.LimitReason, creatures.SpawnOwned(ActorLocalObjectHostTests.Request(waiting)).Error);
+        var freed = 0;
+        creatures.CapacityFreed += () => freed++;
+        var last = HumanPlaces(baseline);
+
+        // The human goes, but its object's occupancy is not resolved.
+        if (how == "unconfirmed deletion")
+        {
+            Assert.False(baseline.Remove());
+            spawn.Settle();
+            Assert.Equal(1, baseline.UnconfirmedDeletions);
+        }
+        else
+        {
+            scene.Replace(200);
+            Tick(baseline, spawn, 1);
+            Assert.Equal(1, baseline.Residue);
+        }
+        Assert.Equal(0, baseline.LiveCount);
+
+        // The plugin's frame check (PluginConnection): announced only when the places actually drop.
+        var creates = creatureScene.Calls.Count(call => call.StartsWith("Create", StringComparison.Ordinal));
+        var humanCalls = scene.Calls.Count;
+        var now = HumanPlaces(baseline);
+        Assert.Equal(1, now);
+        Assert.False(HumanCoexistence.PlacesFreed(last, now));
+        Assert.Equal(0, freed);
+        Assert.Equal(ActorLocalObjectHost.LimitReason, creatures.SpawnOwned(ActorLocalObjectHostTests.Request(waiting)).Error);
+        Assert.Equal(creates, creatureScene.Calls.Count(call => call.StartsWith("Create", StringComparison.Ordinal)));
+        Assert.Equal(7, creatures.OwnedCount);
+
+        // Creatures first: seven creatures and the unresolved human object leave no place for a new human either.
+        Assert.Equal(HumanCoexistence.SceneFull,
+            HumanCoexistence.HumanAdmissionRefusal(creatures.OwnedCount + creatures.UnresolvedPlaces, baseline.UnconfirmedDeletions + baseline.Residue));
+        Assert.Null(HumanCoexistence.HumanAdmissionRefusal(6, baseline.UnconfirmedDeletions + baseline.Residue));
+
+        // The uncertain object is never written or deleted again.
+        Tick(baseline, spawn, 10);
+        Assert.Equal(humanCalls, scene.Calls.Count);
+    }
+
+    [Fact]
+    public void AConfirmedHumanRemovalFreesItsPlaceAndRetriesTheRefusedCreature()
+    {
+        var (spawn, _, ready, _) = Session();
+        var baseline = BaselineOf(spawn);
+        Assert.True(spawn.Start(ready, Plan()));
+        Tick(baseline, spawn, 100);
+        var creatureScene = new ActorLocalObjectHostTests.FakeBackend();
+        var creatures = ActorLocalObjectHostTests.Host(creatureScene, otherActors: () => HumanPlaces(baseline));
+        for (var index = 0; index < 7; index++)
+            ActorLocalObjectHostTests.Draw(creatures, creatureScene, ActorLocalObjectHostTests.Actor());
+        var waiting = ActorLocalObjectHostTests.Actor();
+        Assert.Equal(ActorLocalObjectHost.LimitReason, creatures.SpawnOwned(ActorLocalObjectHostTests.Request(waiting)).Error);
+        var freed = 0;
+        creatures.CapacityFreed += () => freed++;
+        var last = HumanPlaces(baseline);
+
+        Assert.True(baseline.Remove());
+        spawn.Settle();
+        Assert.Equal((0, 0), (baseline.UnconfirmedDeletions, baseline.Residue));
+        var now = HumanPlaces(baseline);
+        Assert.True(HumanCoexistence.PlacesFreed(last, now));
+        creatures.OtherActorReleased();
+        Assert.Equal(1, freed);
+        Assert.Equal(ApplyPortStatus.AwaitingPayload, creatures.SpawnOwned(ActorLocalObjectHostTests.Request(waiting)).Status);
+        Assert.Equal(8, creatures.OwnedCount);
     }
 
     [Theory]
