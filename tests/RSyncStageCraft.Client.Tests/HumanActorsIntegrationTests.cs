@@ -424,6 +424,188 @@ public sealed class HumanActorsIntegrationTests : IDisposable
         Assert.Empty(HumanHostStatusSnapshot.Empty.Objects);
     }
 
+    // ---- I1 r1: the place block (no create while the host cannot draw a human) --
+
+    public static TheoryData<string?, string?, int, string> LastingConditions() => new()
+    {
+        { "the retention journal could not be read", null, 0, HumanPlaceGuard.AfterLoadRefusal },
+        { null, "stopped at phase 1: a resource was not confirmed", 0, HumanPlaceGuard.AfterStop },
+        { null, null, 2, HumanPlaceGuard.WhileHeld },
+    };
+
+    [Theory]
+    [MemberData(nameof(LastingConditions))]
+    public async Task APlaceIsRefusedBeforeAnyCreateWhileTheHostCannotDrawAHuman(string? loadRefusal, string? stop, int retained, string prefix)
+    {
+        var snapshot = HumanHostStatus.Build(Inputs(stop: stop) with { LoadRefusal = loadRefusal, RetainedHolds = retained });
+        var block = HumanPlaceGuard.Block(loadRefusal, snapshot);
+        Assert.NotNull(block);
+        Assert.StartsWith(prefix, block, StringComparison.Ordinal);
+        Assert.EndsWith(HumanPlaceGuard.UntilUnload, block, StringComparison.Ordinal);
+        Assert.Equal(snapshot.PlaceBlock, block);
+        var creates = 0;
+        var result = await HumanPlaceGuard.PlaceAsync(block, () =>
+        {
+            creates++;
+            return Task.FromResult(new ServerCommandResult(ServerCommandStatus.Completed));
+        });
+        // No create was sent; the cached reason is what the player sees.
+        Assert.Equal(0, creates);
+        Assert.False(result.Completed);
+        Assert.Equal(ServerCommandStatus.Invalid, result.Status);
+        Assert.Equal(block, result.Describe());
+    }
+
+    [Fact]
+    public async Task APlaceWithNoLastingConditionSendsExactlyOneCreate()
+    {
+        var snapshot = HumanHostStatus.Build(Inputs(target: First));
+        Assert.Null(snapshot.PlaceBlock);
+        Assert.Null(HumanPlaceGuard.Block(null, snapshot));
+        var creates = 0;
+        var result = await HumanPlaceGuard.PlaceAsync(HumanPlaceGuard.Block(null, snapshot), () =>
+        {
+            creates++;
+            return Task.FromResult(new ServerCommandResult(ServerCommandStatus.Rejected));
+        });
+        Assert.Equal(1, creates);
+        Assert.Equal(ServerCommandStatus.Rejected, result.Status);
+    }
+
+    [Fact]
+    public void ALoadRefusalBlocksBeforeTheFirstSnapshotAndComesFirst()
+    {
+        Assert.StartsWith(HumanPlaceGuard.AfterLoadRefusal, HumanPlaceGuard.Block("journal", HumanHostStatusSnapshot.Empty), StringComparison.Ordinal);
+        Assert.StartsWith(HumanPlaceGuard.AfterLoadRefusal, HumanPlaceGuard.Block("journal", null), StringComparison.Ordinal);
+        Assert.Null(HumanPlaceGuard.Block(null, HumanHostStatusSnapshot.Empty));
+        Assert.Null(HumanPlaceGuard.Block(null, null));
+        // All three at once: the load refusal is named (it never clears), then the STOP, then the holds.
+        Assert.StartsWith(HumanPlaceGuard.AfterLoadRefusal, HumanPlaceGuard.Reason("journal", "stopped", 1), StringComparison.Ordinal);
+        Assert.StartsWith(HumanPlaceGuard.AfterStop, HumanPlaceGuard.Reason(null, "stopped", 1), StringComparison.Ordinal);
+        Assert.Null(HumanPlaceGuard.Reason(string.Empty, string.Empty, 0));
+    }
+
+    [Fact]
+    public void TheSnapshotCarriesTheBlockAndTheScenesLooksAndChangesWithThem()
+    {
+        var lookId = ContentHash.Of(Encoding.UTF8.GetBytes("look"));
+        var look = lookId.Value;
+        var other = ContentHash.Of(Encoding.UTF8.GetBytes("other")).Value;
+        var plain = HumanHostStatus.Build(Inputs(target: First));
+        var withLooks = HumanHostStatus.Build(Inputs(target: First) with { BundlesHere = [other, look, look.ToUpperInvariant()] });
+        Assert.Equal(new[] { look, other }.Order(StringComparer.Ordinal), withLooks.Looks);
+        Assert.True(withLooks.UsedHere(lookId));
+        Assert.False(plain.UsedHere(lookId));
+        Assert.Empty(HumanHostStatusSnapshot.Empty.Looks);
+        Assert.False(plain.Same(withLooks));
+        Assert.False(plain.Same(HumanHostStatus.Build(Inputs(target: First) with { RetainedHolds = 1 })));
+        Assert.True(withLooks.Same(HumanHostStatus.Build(Inputs(target: First) with { BundlesHere = [look, other] })));
+    }
+
+    // ---- I1 r1: ownership by the current signed-in id, newest load only -------
+
+    // A format-3 row as a classification left it: marked own whatever the current account is.
+    private static HumanLookRow LookOf(RscUserId owner, string seed, bool published = true) =>
+        new(new AppearanceBundleSummary(ContentHash.Of(Encoding.UTF8.GetBytes(seed)), owner.Value, 1, 1, DateTimeOffset.UnixEpoch,
+            published, seed, string.Empty, string.Empty), AppearanceLimits.HumanPackageFormatVersion, IsOwn: true);
+
+    [Fact]
+    public void RowsLoadedForAnotherAccountAreNeverOfferedAsOwn()
+    {
+        var selection = new HumanLookSelection();
+        var aLook = LookOf(PlayerA, "a-look");
+        Assert.True(selection.CompleteLoad(selection.BeginLoad(), PlayerA, [aLook]));
+        selection.Choose(aLook.Bundle.BundleId);
+        Assert.Equal(new[] { aLook }, selection.Usable(PlayerA));
+        Assert.Equal(aLook, selection.Chosen(PlayerA));
+        // The account changed (or signed out): A's look is not B's, and nothing is offered until B's own load.
+        Assert.False(selection.IsLoadedFor(PlayerB));
+        Assert.Empty(selection.Usable(PlayerB));
+        Assert.Null(selection.Chosen(PlayerB));
+        Assert.Empty(selection.Usable(null));
+        Assert.Null(selection.Chosen(null));
+    }
+
+    [Fact]
+    public void AnOlderPendingLoadFinishingLateIsDropped()
+    {
+        var selection = new HumanLookSelection();
+        var older = selection.BeginLoad();
+        var newer = selection.BeginLoad();
+        var bLook = LookOf(PlayerB, "b-look");
+        Assert.True(selection.CompleteLoad(newer, PlayerB, [bLook]));
+        // A's load started first and finishes last: it never replaces B's rows.
+        Assert.False(selection.CompleteLoad(older, PlayerA, [LookOf(PlayerA, "a-look")]));
+        Assert.Equal(new[] { bLook }, selection.Usable(PlayerB));
+        Assert.True(selection.IsLoadedFor(PlayerB));
+        // A ticket never issued is refused too.
+        Assert.False(selection.CompleteLoad(newer + 5, PlayerB, []));
+    }
+
+    [Fact]
+    public void OwnershipIsCheckedAgainstTheCurrentIdNotTheClassification()
+    {
+        // Marked own by its classification, but the bundle is B's.
+        var stale = LookOf(PlayerB, "b-look");
+        Assert.False(HumanLookSelection.CanUseInActors(stale, PlayerA));
+        Assert.True(HumanLookSelection.CanUseInActors(stale, PlayerB));
+        Assert.False(HumanLookSelection.CanUseInActors(LookOf(PlayerB, "private", published: false), PlayerB));
+        Assert.False(HumanLookSelection.IsOwnedBy(stale, new RscUserId(string.Empty)));
+        var selection = new HumanLookSelection();
+        Assert.True(selection.CompleteLoad(selection.BeginLoad(), PlayerA, [stale]));
+        Assert.Empty(selection.Usable(PlayerA));
+    }
+
+    // ---- I1 r1: an upload whose commit answer was lost --------------------------
+
+    [Theory]
+    [InlineData(null, AppearanceTransferStatus.ConnectionInterrupted, false)]
+    [InlineData(AppearanceUploadPhase.UploadingFiles, AppearanceTransferStatus.ConnectionInterrupted, false)]
+    [InlineData(AppearanceUploadPhase.CheckingServer, AppearanceTransferStatus.ConnectionInterrupted, true)]
+    [InlineData(AppearanceUploadPhase.Finishing, AppearanceTransferStatus.TimedOut, true)]
+    [InlineData(AppearanceUploadPhase.Finishing, AppearanceTransferStatus.InvalidResponse, true)]
+    [InlineData(AppearanceUploadPhase.Finishing, AppearanceTransferStatus.ServerError, true)]
+    [InlineData(AppearanceUploadPhase.CheckingServer, AppearanceTransferStatus.StorageQuota, false)]
+    [InlineData(AppearanceUploadPhase.Finishing, AppearanceTransferStatus.Refused, false)]
+    [InlineData(AppearanceUploadPhase.Finishing, AppearanceTransferStatus.Succeeded, false)]
+    public void ACommitMayHaveHappenedOnlyWhileOneWasInFlightWithoutADefiniteRefusal(AppearanceUploadPhase? phase, AppearanceTransferStatus status, bool uncertain)
+    {
+        Assert.Equal(uncertain, HumanLookCatalogue.CommitMayHaveHappened(phase, status));
+        if (status == AppearanceTransferStatus.Succeeded)
+            return;
+        var line = HumanLookCatalogue.UploadFailed(phase, status, "abcdef12");
+        Assert.Equal(uncertain, line.Contains("may or may not", StringComparison.Ordinal));
+        Assert.Equal(!uncertain, line.Contains("Nothing was committed", StringComparison.Ordinal));
+        if (uncertain)
+            Assert.Contains("No publication edit was sent; nothing is retried or deleted", line, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task ALostCommitAnswerIsReportedAsUncertainWithNoEditRetryOrDelete(int lostCommit)
+    {
+        var service = new FakeAppearanceService { AcceptHumanPackages = true };
+        using var owner = NewOwner(service);
+        var commits = 0;
+        service.Intercept = (request, _) =>
+            request.Method == HttpMethod.Post && FakeAppearanceService.Relative(request) == "bundles" && Interlocked.Increment(ref commits) == lostCommit
+                ? Task.FromException<HttpResponseMessage>(new HttpRequestException("the answer was lost"))
+                : null;
+
+        var outcome = await Upload(owner);
+
+        Assert.Equal(HumanLookUploadStatus.CommitUncertain, outcome.Status);
+        Assert.Equal(owner.Package.Manifest.BundleId, outcome.BundleId);
+        Assert.Contains("may or may not", outcome.Line, StringComparison.Ordinal);
+        Assert.DoesNotContain("Nothing was committed", outcome.Line, StringComparison.Ordinal);
+        // No edit (no name, no publication), no delete, and the lost commit is not sent again.
+        Assert.Empty(service.Edits);
+        Assert.DoesNotContain(service.RequestsOf(PlayerA.Value), IsDelete);
+        Assert.Equal(lostCommit, commits);
+        Assert.Equal(0, owner.Cache.Usage.InUseEntries);
+    }
+
     // ---- The human gizmo and the typed draft -----------------------------------
 
     private sealed class GizmoFixture

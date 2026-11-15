@@ -89,6 +89,8 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     private readonly Dictionary<RscObjectId, string> removed = [];
     private HumanHostStatusSnapshot hostStatus = HumanHostStatusSnapshot.Empty;
     private bool statusFailed;
+    private int uploadsEnded;
+    private string? lastUpload;
     private HumanActorDesiredView latest = HumanActorDesiredView.Empty;
     private Tracked? current;
     private (RscObjectId ObjectId, HumanCatalogueSpawnReady Ready)? prepared;
@@ -169,6 +171,19 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
 
     /// <summary>I1: the last published per-object status (any thread; an immutable snapshot, never a native or provider read).</summary>
     internal HumanHostStatusSnapshot HostStatus => Volatile.Read(ref hostStatus);
+
+    /// <summary>
+    /// I1 r1 (any thread): why no human may be placed from this client now (a
+    /// load-time journal refusal, a latched STOP or retained holds), from the
+    /// load refusal and the last published snapshot only; null when none holds.
+    /// </summary>
+    internal string? PlaceBlock => HumanPlaceGuard.Block(loadRefusal, HostStatus);
+
+    /// <summary>I1 r1 (any thread): counts each Upload entry that ended (any outcome), so Appearances refreshes once after it.</summary>
+    internal int UploadsEnded => Volatile.Read(ref uploadsEnded);
+
+    /// <summary>I1 r1 (any thread): the last Upload entry's outcome line, without the log prefix.</summary>
+    internal string? LastUpload => Volatile.Read(ref lastUpload);
     internal bool CommandRunning { get { lock (gate) return command is { IsCompleted: false }; } }
 
     /// <summary>True while a shared human is followed, prepared or drawn, or any hold is active or retained (a capture or an HV-5 spawn is then refused).</summary>
@@ -272,7 +287,8 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         var built = HumanHostStatus.Build(new HumanHostStatusInputs(
             here.Select(human => human.ObjectId).ToArray(), exit, target?.ObjectId, followed?.State.ObjectId, followed?.Started == true,
             baseline.Phase, refused, removed, baseline.Stop,
-            holds.Active > 0 || baseline.LiveCount != 0));
+            holds.Active > 0 || baseline.LiveCount != 0,
+            loadRefusal, holds.Retained, here.Select(human => human.AppearanceBundleId).ToArray()));
         if (!built.Same(Volatile.Read(ref hostStatus)))
             Volatile.Write(ref hostStatus, built);
     }
@@ -302,7 +318,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         if (step == HumanSharedStep.Upload &&
             HumanUploadGate.Refusal(services.State?.Invoke() ?? ServerConnectionState.Disabled, services.Self()) is { } gateRefusal)
         {
-            log(LogPrefix + $"upload refused: {gateRefusal}. Nothing was uploaded.");
+            Uploaded($"upload refused: {gateRefusal}. Nothing was uploaded.");
             return;
         }
         if (services.Self() is not { } self)
@@ -727,21 +743,31 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         {
             if (Package(label, withProfile, self, running, out var refusal) is not { } package)
             {
-                Say($"upload refused: {refusal}. Nothing was uploaded.");
+                Uploaded($"upload refused: {refusal}. Nothing was uploaded.");
                 return;
             }
             var name = HumanCatalogueLabel.Normalize(label, out _) ?? label.Trim();
-            Say((await HumanLookCatalogue.UploadAsync(package, name, self, store(), services.Cache, services.Transfer, cancellationToken)
+            Uploaded((await HumanLookCatalogue.UploadAsync(package, name, self, store(), services.Cache, services.Transfer, cancellationToken)
                 .ConfigureAwait(false)).Line);
         }
         catch (OperationCanceledException)
         {
-            Say("upload cancelled; nothing was published.");
+            Uploaded("upload cancelled; no publication edit was sent.");
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
-            Say($"upload failed ({exception.GetType().Name}); nothing was published.");
+            // I1 r1: the failure could follow a sent commit, so it is never reported as "nothing was committed".
+            Uploaded($"upload failed ({exception.GetType().Name}); if a commit request was already sent, the bundle may have been committed, private. " +
+                "No publication edit was sent; nothing is retried or deleted. Press Refresh in My appearances to see.");
         }
+    }
+
+    /// <summary>I1 r1: logs an Upload entry's outcome and publishes it for Appearances (which then refreshes once).</summary>
+    private void Uploaded(string line)
+    {
+        Say(line);
+        Volatile.Write(ref lastUpload, line);
+        Interlocked.Increment(ref uploadsEnded);
     }
 
     /// <summary>
@@ -753,7 +779,15 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     {
         if (shutDown)
             return new ServerCommandResult(ServerCommandStatus.Invalid, Detail: "The plugin is unloading.");
-        var result = await services.Editor.PlaceHumanAsync(here, bundleId, position, yaw, stopping.Token).ConfigureAwait(false);
+        // I1 r1: no create is sent while the host could not draw any human here (load refusal, latched STOP, retained holds).
+        var block = PlaceBlock;
+        var result = await HumanPlaceGuard.PlaceAsync(block, () => services.Editor.PlaceHumanAsync(here, bundleId, position, yaw, stopping.Token))
+            .ConfigureAwait(false);
+        if (block is not null)
+        {
+            Say($"place (Actors) refused before sending: {block}");
+            return result;
+        }
         var bundle = bundleId is { Length: >= 8 } ? bundleId[..8] : "?";
         Say(result.Completed ? $"place (Actors): placed a shared human from bundle {bundle}." : $"place (Actors) refused: {Describe(result)}.");
         return result;

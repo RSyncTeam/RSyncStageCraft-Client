@@ -43,6 +43,12 @@ public enum HumanLookUploadStatus
     AlreadyExisted,
     /// <summary>The identical bundle already existed, owned and unnamed: only its name was set.</summary>
     AlreadyExistedNamed,
+    /// <summary>
+    /// I1 r1: a commit request was in flight when the upload ended without a
+    /// definite answer, so the bundle may or may not have been committed
+    /// (private if so). No publication edit was sent; nothing is retried or deleted.
+    /// </summary>
+    CommitUncertain,
 }
 
 public sealed record HumanLookUploadOutcome(HumanLookUploadStatus Status, ContentHash? BundleId, string Line);
@@ -53,7 +59,11 @@ public sealed record HumanLookRow(AppearanceBundleSummary Bundle, int? FormatVer
     /// <summary>A format-3 bundle (a human package): a human look.</summary>
     public bool IsHumanLook => FormatVersion == AppearanceLimits.HumanPackageFormatVersion;
 
-    /// <summary>Only an own, published human look may be placed in Actors (the server checks again).</summary>
+    /// <summary>
+    /// An own (as classified), published human look. I1 r1: the UI decides with
+    /// <see cref="HumanLookSelection.CanUseInActors"/> and the current signed-in
+    /// id instead, never this classification-time value (the server checks again).
+    /// </summary>
     public bool CanUseInActors => IsHumanLook && IsOwn && Bundle.Published;
 
     /// <summary>Why "Make a Copy" is not offered for this row; null when the normal rules decide.</summary>
@@ -68,6 +78,34 @@ public static class HumanLookCatalogue
     public const string CopyUnclassified = "This entry's format could not be read yet, so Make a Copy is not offered; press Refresh.";
     public const string StillReferenced =
         "A human actor placed from this look still uses it. Delete that actor in Actors first; nothing was changed.";
+
+    /// <summary>I1 r1 (A6): the client's courtesy guard; the server's 409 stays authoritative for other scenes and races.</summary>
+    public const string UsedHere =
+        "A human actor in this scene uses this look. Delete that actor in Actors first; nothing was sent. " +
+        "The server also refuses while a human elsewhere uses it.";
+
+    /// <summary>
+    /// I1 r1: whether a commit may have happened when an upload ended without
+    /// success. A commit request (the first or the final one) was in flight at
+    /// <paramref name="lastPhase"/>, and only a definite refusal from the
+    /// server proves it did not commit; a lost or unreadable answer does not.
+    /// </summary>
+    public static bool CommitMayHaveHappened(AppearanceUploadPhase? lastPhase, AppearanceTransferStatus status) =>
+        status != AppearanceTransferStatus.Succeeded &&
+        lastPhase is AppearanceUploadPhase.CheckingServer or AppearanceUploadPhase.Finishing &&
+        status is not (AppearanceTransferStatus.InvalidCredentials or AppearanceTransferStatus.Forbidden or
+            AppearanceTransferStatus.StorageQuota or AppearanceTransferStatus.EntryLimit or AppearanceTransferStatus.MissingBlobs or
+            AppearanceTransferStatus.RevisionTargetExists or AppearanceTransferStatus.ReplacedNotFound or AppearanceTransferStatus.Refused or
+            AppearanceTransferStatus.InvalidMetadata or AppearanceTransferStatus.BlobCorrupt or AppearanceTransferStatus.BlobUnavailable);
+
+    /// <summary>The text after an upload that ended without success (never "nothing was committed" when that is not known).</summary>
+    public static string UploadFailed(AppearanceUploadPhase? lastPhase, AppearanceTransferStatus status, string shortId) =>
+        CommitMayHaveHappened(lastPhase, status)
+            ? $"upload unconfirmed: the upload ended {status} while a commit request was in flight, so bundle {shortId} may or may not " +
+              "have been committed (private if it was). No publication edit was sent; nothing is retried or deleted. Press Refresh in My appearances to see."
+            : lastPhase is null
+                ? $"upload failed: the upload ended {status} before any request was sent. Nothing was committed or published."
+                : $"upload failed: the upload ended {status}; the server did not commit it. Nothing was committed or published.";
 
     /// <summary>
     /// Uploads a built package as an own bundle and never publishes it. The
@@ -91,6 +129,7 @@ public static class HumanLookCatalogue
         var stored = new List<HumanCatalogueHold>();
         AppearanceTransferResult upload;
         var missing = -1;
+        AppearanceUploadPhase? reached = null;
         try
         {
             var sources = new Dictionary<ContentHash, string>();
@@ -112,7 +151,7 @@ public static class HumanLookCatalogue
                     sources[hash] = hold.FilePath;
             }
             upload = await transfer.UploadBundleAsync(package.Manifest, sources, cancellationToken: cancellationToken,
-                missing: count => missing = count).ConfigureAwait(false);
+                phase: phase => reached = phase, missing: count => missing = count).ConfigureAwait(false);
         }
         finally
         {
@@ -132,7 +171,9 @@ public static class HumanLookCatalogue
         }
         var shortId = package.ShortId;
         if (upload.Status != AppearanceTransferStatus.Succeeded)
-            return new(HumanLookUploadStatus.NotUploaded, null, $"upload failed: the upload ended {upload.Status}. Nothing was committed or published.");
+            return CommitMayHaveHappened(reached, upload.Status)
+                ? new(HumanLookUploadStatus.CommitUncertain, id, UploadFailed(reached, upload.Status, shortId))
+                : new(HumanLookUploadStatus.NotUploaded, null, UploadFailed(reached, upload.Status, shortId));
         var counts = $"format 3, {package.Manifest.Blobs.Count} blob(s), {Math.Max(missing, 0)} uploaded, " +
             $"Customize+ {(package.ProfileIncluded ? "included" : "none")}";
         if (upload.AlreadyExisted)
@@ -152,7 +193,8 @@ public static class HumanLookCatalogue
             (await transfer.UpdateBundleAsync(id, new AppearanceBundleEdit(Name: name), CancellationToken.None).ConfigureAwait(false)).Succeeded;
         return named
             ? new(HumanLookUploadStatus.Uploaded, id, $"uploaded as bundle {shortId} ({counts}); private until you publish it.")
-            : new(HumanLookUploadStatus.UploadedUnnamed, id, $"uploaded as bundle {shortId} ({counts}), but the name could not be set; it is private and unnamed.");
+            : new(HumanLookUploadStatus.UploadedUnnamed, id,
+                $"uploaded as bundle {shortId} ({counts}), but setting the name was not confirmed; it is private and may be unnamed.");
     }
 
     /// <summary>Publish: only <c>Published: true</c> is sent.</summary>
@@ -217,6 +259,112 @@ public static class HumanLookCatalogue
             rows.Add(Classify(bundle, read.Manifest, self));
         }
         return (list.Result, rows);
+    }
+}
+/// <summary>
+/// I1 r1: the last classified catalogue rows and the look chosen for Actors.
+/// Ownership is checked against the signed-in id given at each read, never
+/// the id a row was classified with, and only the newest load is kept: an
+/// older load finishing late, or rows loaded for another account, never
+/// offer a look as the current account's own. State only: it reads and
+/// sends nothing.
+/// </summary>
+public class HumanLookSelection
+{
+    public const string LoadedForAnother = "The human looks were loaded for another account. Press Load my human looks.";
+
+    private readonly object gate = new();
+    private IReadOnlyList<HumanLookRow> rows = [];
+    private RscUserId? loadedFor;
+    private ContentHash? chosen;
+    private long issued;
+    private long applied;
+
+    /// <summary>Every row of the newest applied load, unfiltered.</summary>
+    public IReadOnlyList<HumanLookRow> Rows
+    {
+        get
+        {
+            lock (gate)
+                return rows;
+        }
+    }
+
+    /// <summary>A ticket for one load, taken when it starts; a later ticket supersedes it.</summary>
+    public long BeginLoad()
+    {
+        lock (gate)
+            return ++issued;
+    }
+
+    /// <summary>Applies a load's rows unless a newer load was already applied; true when applied.</summary>
+    public bool CompleteLoad(long ticket, RscUserId? account, IReadOnlyList<HumanLookRow> latest)
+    {
+        ArgumentNullException.ThrowIfNull(latest);
+        lock (gate)
+        {
+            if (ticket <= applied || ticket > issued)
+                return false;
+            applied = ticket;
+            rows = latest.ToArray();
+            loadedFor = account;
+            return true;
+        }
+    }
+
+    /// <summary>True when the applied rows were loaded for <paramref name="self"/> (a valid signed-in id).</summary>
+    public bool IsLoadedFor(RscUserId? self)
+    {
+        lock (gate)
+            return self is { IsValid: true } me && loadedFor == me;
+    }
+
+    /// <summary>Owned strictly by the current signed-in id.</summary>
+    public static bool IsOwnedBy(HumanLookRow row, RscUserId? self) =>
+        row is not null && self is { IsValid: true } me && row.Bundle.Owner == me.Value;
+
+    /// <summary>Only an own (by the current id), published human look may be placed in Actors; the server checks again.</summary>
+    public static bool CanUseInActors(HumanLookRow row, RscUserId? self) =>
+        row is not null && row.IsHumanLook && row.Bundle.Published && IsOwnedBy(row, self);
+
+    /// <summary>The looks offered in Actors for <paramref name="self"/> now: none when the rows were loaded for another account.</summary>
+    public IReadOnlyList<HumanLookRow> Usable(RscUserId? self)
+    {
+        lock (gate)
+            return self is { IsValid: true } me && loadedFor == me ? rows.Where(row => CanUseInActors(row, me)).ToArray() : [];
+    }
+
+    /// <summary>The chosen look while it is still offered for <paramref name="self"/>; otherwise null.</summary>
+    public HumanLookRow? Chosen(RscUserId? self)
+    {
+        lock (gate)
+            return chosen is { } id && self is { IsValid: true } me && loadedFor == me
+                ? rows.FirstOrDefault(row => row.Bundle.BundleId == id && CanUseInActors(row, me))
+                : null;
+    }
+
+    public void Choose(ContentHash? bundleId)
+    {
+        lock (gate)
+            chosen = bundleId;
+    }
+
+    /// <summary>The row's display name: its catalogue name, or "(unnamed)" and the start of its id.</summary>
+    public static string Name(HumanLookRow row)
+    {
+        ArgumentNullException.ThrowIfNull(row);
+        return row.Bundle.Name.Length > 0 ? row.Bundle.Name : "(unnamed) " + row.Bundle.BundleId.Value[..12];
+    }
+
+    /// <summary>A human row's name in Actors: the look's name when this client knows it, otherwise the bundle's short id.</summary>
+    public string NameOf(string bundleId)
+    {
+        ArgumentNullException.ThrowIfNull(bundleId);
+        lock (gate)
+        {
+            var row = rows.FirstOrDefault(candidate => candidate.Bundle.BundleId.Value == bundleId);
+            return row is not null ? Name(row) : "Human look " + (bundleId.Length >= 8 ? bundleId[..8] : bundleId);
+        }
     }
 }
 #endif

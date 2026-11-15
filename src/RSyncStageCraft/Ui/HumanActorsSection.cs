@@ -67,8 +67,10 @@ internal sealed class HumanActorsSection
 
     private void DrawPlace(HumanSharedActorRun run, HumanGizmoView gizmo, bool connected, SceneLocation? here, int humansHere, int creaturesHere)
     {
-        var looks = connection.HumanLooks.Rows.Where(row => row.CanUseInActors).ToArray();
-        var chosen = connection.HumanLooks.Chosen;
+        // I1 r1: ownership by the signed-in id now, never the id the rows were classified with.
+        var self = connection.Service.SelfUserId;
+        var looks = connection.HumanLooks.Usable(self);
+        var chosen = connection.HumanLooks.Chosen(self);
         ImGui.SetNextItemWidth(240);
         if (ImGui.BeginCombo("Human look", chosen is null ? "Choose a published human look" : HumanLookChoice.Name(chosen)))
         {
@@ -86,10 +88,14 @@ internal sealed class HumanActorsSection
             if (ImGui.Button("Load my human looks"))
                 Load();
         }
-        if (looks.Length == 0)
+        if (connection.HumanLooks.Rows.Count > 0 && !connection.HumanLooks.IsLoadedFor(self))
+            ImGui.TextDisabled(HumanLookSelection.LoadedForAnother);
+        else if (looks.Count == 0)
             ImGui.TextDisabled("Only your own published human looks are listed. Upload and publish one in Appearances first.");
 
-        var blocked = PlaceBlock.Reason(connected, here is not null && pose() is not null, null, gizmo.CanEdit && connection.Gizmo.View.CanEdit)
+        // I1 r1: the host's lasting conditions (load refusal, latched STOP, retained holds) come first, from its cached snapshot.
+        var blocked = run.PlaceBlock
+            ?? PlaceBlock.Reason(connected, here is not null && pose() is not null, null, gizmo.CanEdit && connection.Gizmo.View.CanEdit)
             ?? (chosen is null ? "Choose one of your published human looks." : null)
             ?? HumanCoexistence.HumanPlaceRefusal(humansHere, creaturesHere);
         using (ImRaii.Disabled(blocked is not null || Volatile.Read(ref pending) > 0))
@@ -245,6 +251,7 @@ internal sealed class HumanActorsSection
         if (connection.Appearance is not { } authoring || Interlocked.Exchange(ref loading, 1) != 0)
             return;
         var self = connection.Service.SelfUserId;
+        var ticket = connection.HumanLooks.BeginLoad();
         _ = Task.Run(async () =>
         {
             try
@@ -252,7 +259,8 @@ internal sealed class HumanActorsSection
                 var (result, rows) = await HumanLookCatalogue.LoadAsync(authoring.Client, self, CancellationToken.None).ConfigureAwait(false);
                 if (result.Succeeded)
                 {
-                    connection.HumanLooks.Update(rows);
+                    // A newer load (from here or Appearances) already applied wins; this one is dropped.
+                    connection.HumanLooks.CompleteLoad(ticket, self, rows);
                     message = null;
                 }
                 else

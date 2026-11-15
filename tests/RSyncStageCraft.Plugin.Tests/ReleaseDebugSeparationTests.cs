@@ -868,6 +868,7 @@ public sealed class ReleaseDebugSeparationTests
         HumanPuppetNamespace + "HumanHostStatusSnapshot", HumanPuppetNamespace + "HumanHostStatusInputs", HumanPuppetNamespace + "HumanHostStatus",
         HumanPuppetNamespace + "HumanGizmoPhase", HumanPuppetNamespace + "HumanGizmoView", HumanPuppetNamespace + "HumanGizmoController",
         HumanPuppetNamespace + "HumanActorDraft", HumanPuppetNamespace + "HumanActorDraftApply",
+        HumanPuppetNamespace + "HumanPlaceGuard", HumanPuppetNamespace + "HumanLookSelection",
     ];
 
     private static readonly string[] I1UiTypes =
@@ -892,7 +893,8 @@ public sealed class ReleaseDebugSeparationTests
         Assert.Equal(Debug, Plugin.HasField("RSyncStageCraft.Ui.PluginUi", "humanGizmoOverlay"));
         Assert.Equal(Debug, Plugin.HasMethod(Hv6RunType, "PlaceLookAsync"));
         Assert.Equal(Debug, Plugin.HasMethod(Hv6RunType, "get_HostStatus"));
-        foreach (var text in new[] { "Human actors (Debug)", "Place human here", "Upload entry", "Use in Actors", "Load my human looks" })
+        foreach (var text in new[] { "Human actors (Debug)", "Place human here", "Upload entry", "Use in Actors", "Load my human looks",
+                     "Save as human look", "Load saved looks" })
             Assert.Equal(Debug, Plugin.UserStrings.Contains(text));
         // Release keeps its upload path's default manifest read (format 1 only) and its unavailable human host.
         if (!DebugBuild())
@@ -929,8 +931,51 @@ public sealed class ReleaseDebugSeparationTests
             target.Type.StartsWith(HumanPuppetNamespace + "HumanActorGlamourer", StringComparison.Ordinal) ||
             target.Type.StartsWith(HumanPuppetNamespace + "HumanActorCustomizePlus", StringComparison.Ordinal) ||
             (target.Type == Hv1BaselineType && target.Name is not ("get_Phase" or "get_Stop" or "get_LiveCount")) ||
-            (target.Type == HumanPuppetNamespace + "HumanCatalogueHoldSet" && target.Name != "get_Active") ||
+            (target.Type == HumanPuppetNamespace + "HumanCatalogueHoldSet" && target.Name is not ("get_Active" or "get_Retained")) ||
             (target.Type == HumanPuppetNamespace + "HumanCatalogueSpawnSession") || target.Name == "ReadNow");
+    }
+
+    [Fact]
+    public void TheActorsPlaceIsGuardedBeforeItsCreateByTheHostsCachedState()
+    {
+        // I1 r1: the Actors tab's create is sent only through the guard, which refuses with the cached reason first.
+        if (!DebugBuild()) return;
+        const string guard = HumanPuppetNamespace + "HumanPlaceGuard";
+        static bool InPlaceLook(MethodName caller) =>
+            caller.Type.StartsWith(Hv6RunType + "+<PlaceLookAsync>", StringComparison.Ordinal) ||
+            caller.Type.StartsWith(Hv6RunType, StringComparison.Ordinal) && caller.Name.StartsWith("<PlaceLookAsync>", StringComparison.Ordinal);
+        Assert.Contains(Plugin.ReferenceCallers(target => target.Type == guard && target.Name == "PlaceAsync"), InPlaceLook);
+        Assert.Contains(Plugin.Callers(target => target.Type == Hv6RunType && target.Name == "get_PlaceBlock"), InPlaceLook);
+        Assert.Contains(Plugin.ReferenceCallers(target => target.Type == guard && target.Name == "Block"),
+            caller => caller.Type == Hv6RunType && caller.Name == "get_PlaceBlock");
+        // The place's state machine never sends the create itself: only the lambda handed to the guard does.
+        var direct = Plugin.ReferenceCallers(target => target.Name == "PlaceHumanAsync").Where(InPlaceLook).ToArray();
+        Assert.NotEmpty(direct);
+        Assert.All(direct, caller => Assert.True(caller.Name.StartsWith("<PlaceLookAsync>", StringComparison.Ordinal), caller.ToString()));
+        // The Actors tab shows the same cached reason; it reads no host field of its own.
+        Assert.Contains(Plugin.Callers(target => target.Type == Hv6RunType && target.Name == "get_PlaceBlock"),
+            caller => caller.Type.StartsWith("RSyncStageCraft.Ui.HumanActorsSection", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void TheAppearancesHumanLooksQueueTheExistingStepsAndRefreshAfterAnUpload()
+    {
+        // I1 r1: Save as human look and Upload entry are the panel's queued capture and upload steps (their own checks run again there).
+        if (!DebugBuild()) return;
+        const string panel = "RSyncStageCraft.Ui.AppearanceDebugPanel";
+        const string window = "RSyncStageCraft.Ui.AppearanceWindow";
+        Assert.Contains(Plugin.Callers(target => target.Type == panel && target.Name == "DrawHumanLooks"),
+            caller => caller.Type == window && caller.Name == "Draw");
+        Assert.Contains(Plugin.Callers(target => target.Type == Hv5RunType && target.Name == "RequestStep"),
+            caller => caller.Type == panel && caller.Name == "DrawHumanLooks");
+        // After an upload ends, Appearances reloads its list (no other request): the ended-upload count is read there only.
+        Assert.Equal(new[] { new MethodName(window, "RefreshAfterHumanUpload") },
+            Plugin.Callers(target => target.Type == Hv6RunType && target.Name == "get_UploadsEnded").ToArray());
+        Assert.Contains(Plugin.Callers(target => target.Type == window && target.Name == "Refresh"),
+            caller => caller.Type == window && caller.Name == "RefreshAfterHumanUpload");
+        // A6: Unpublish and Delete read the host's published snapshot only.
+        Assert.Contains(Plugin.ReferenceCallers(target => target.Type == HumanPuppetNamespace + "HumanHostStatusSnapshot" && target.Name == "UsedHere"),
+            caller => caller.Type == window && caller.Name == "DrawHumanLookOperations");
     }
 
     [Fact]

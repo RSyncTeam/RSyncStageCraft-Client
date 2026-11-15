@@ -49,6 +49,8 @@ internal sealed class AppearanceWindow
     private readonly AppearanceDebugPanel humanDebug = new();
     // I1: each listed bundle's manifest format (immutable per bundle id), read with AllowHumanPackages.
     private readonly Dictionary<ContentHash, int> formats = [];
+    // I1 r1: the HV-6 run's count of ended uploads last seen (null until first seen).
+    private int? uploadsSeen;
 #endif
     private AppearanceGate allowed = new(true, true, []);
     // The message the current capture set (its review or refusal text), so
@@ -151,8 +153,40 @@ internal sealed class AppearanceWindow
         DrawCapture(authoring);
         ImGui.Spacing();
         ImGui.Separator();
+#if RSC_DEVELOPMENT
+        humanDebug.DrawHumanLooks(connection);
+        RefreshAfterHumanUpload();
+#endif
         DrawEntries(authoring, self);
     }
+
+#if RSC_DEVELOPMENT
+    /// <summary>
+    /// I1 r1: once each time an Upload entry ends, its outcome is shown and the
+    /// list is reloaded (after the running operation, if any), so the new
+    /// private entry and its Publish button appear. Nothing else is sent.
+    /// </summary>
+    private void RefreshAfterHumanUpload()
+    {
+        if (connection.HumanShared is not { } run)
+            return;
+        var ended = run.UploadsEnded;
+        if (uploadsSeen is not { } seen)
+        {
+            uploadsSeen = ended;
+            return;
+        }
+        if (ended == seen)
+            return;
+        uploadsSeen = ended;
+        if (run.LastUpload is { } line)
+            message = "Upload entry: " + line;
+        if (Busy)
+            refreshAfter = true;
+        else
+            Refresh();
+    }
+#endif
 
     /// <summary>The main window closed: what closing the Appearances window did.</summary>
     internal void MainWindowClosed()
@@ -519,18 +553,26 @@ internal sealed class AppearanceWindow
     private void DrawHumanLookOperations(AppearanceAuthoring authoring, HumanLookRow human)
     {
         var bundle = human.Bundle;
+        // I1 r1 (A6): a courtesy guard from the human host's last snapshot of this scene; the server's 409 decides elsewhere and in a race.
+        var usedHere = connection.HumanShared?.HostStatus.UsedHere(bundle.BundleId) == true;
         if (!bundle.Published)
         {
             if (ImGui.Button("Publish"))
                 Run("Publishing...", token => HumanLookCatalogue.PublishAsync(authoring.Client, bundle.BundleId, token),
                     result => HumanLookDone(result, "Published to the group. It can now be placed from Actors."));
         }
-        else if (ImGui.Button("Unpublish"))
+        else
         {
-            Run("Unpublishing...", token => HumanLookCatalogue.UnpublishAsync(authoring.Client, bundle.BundleId, token),
-                result => HumanLookDone(result, "Unpublished. The look stays in your catalogue, private."));
+            using (ImRaii.Disabled(usedHere))
+            {
+                if (ImGui.Button("Unpublish") && !usedHere)
+                    Run("Unpublishing...", token => HumanLookCatalogue.UnpublishAsync(authoring.Client, bundle.BundleId, token),
+                        result => HumanLookDone(result, "Unpublished. The look stays in your catalogue, private."));
+            }
         }
         ImGui.SameLine();
+        if (usedHere && confirmDelete == bundle.BundleId)
+            confirmDelete = null;
         if (confirmDelete == bundle.BundleId)
         {
             if (ImGui.Button("Really delete"))
@@ -543,18 +585,25 @@ internal sealed class AppearanceWindow
             if (ImGui.Button("Keep"))
                 confirmDelete = null;
         }
-        else if (ImGui.Button("Delete"))
+        else
         {
-            confirmDelete = bundle.BundleId;
+            using (ImRaii.Disabled(usedHere))
+            {
+                if (ImGui.Button("Delete") && !usedHere)
+                    confirmDelete = bundle.BundleId;
+            }
         }
-        if (!human.CanUseInActors)
-            return;
-        ImGui.SameLine();
-        if (ImGui.Button("Use in Actors"))
+        if (HumanLookSelection.CanUseInActors(human, connection.Service.SelfUserId))
         {
-            connection.HumanLooks.Choose(bundle.BundleId);
-            message = $"\"{HumanLookChoice.Name(human)}\" is chosen for Actors: open Actors, Human actors, and press Place human here.";
+            ImGui.SameLine();
+            if (ImGui.Button("Use in Actors"))
+            {
+                connection.HumanLooks.Choose(bundle.BundleId);
+                message = $"\"{HumanLookChoice.Name(human)}\" is chosen for Actors: open Actors, Human actors, and press Place human here.";
+            }
         }
+        if (usedHere)
+            ImGui.TextColored(Waiting, HumanLookCatalogue.UsedHere);
     }
 
     private void HumanLookDone(AppearanceTransferResult result, string success)
@@ -658,6 +707,11 @@ internal sealed class AppearanceWindow
         if (Busy || connection.Appearance is not { } authoring)
             return;
         var known = fileCounts.Keys.ToHashSet();
+#if RSC_DEVELOPMENT
+        // I1 r1: the rows are applied for the account this load ran as, and only if no newer load was applied first.
+        var lookTicket = connection.HumanLooks.BeginLoad();
+        var loadedAs = connection.Service.SelfUserId;
+#endif
         Run("Loading appearances...", async token =>
         {
             var usageRead = await authoring.Client.GetUsageAsync(token).ConfigureAwait(false);
@@ -713,8 +767,7 @@ internal sealed class AppearanceWindow
                 formats.Remove(stale);
             foreach (var (id, format) in loaded.read)
                 formats[id] = format;
-            var self = connection.Service.SelfUserId;
-            connection.HumanLooks.Update(bundles.Select(bundle => HumanRow(bundle, self)).ToArray());
+            connection.HumanLooks.CompleteLoad(lookTicket, loadedAs, bundles.Select(bundle => HumanRow(bundle, loadedAs)).ToArray());
 #endif
         }, keepMessage: true);
     }

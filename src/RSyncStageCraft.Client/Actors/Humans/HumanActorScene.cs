@@ -1,4 +1,6 @@
 #if RSC_DEVELOPMENT
+using RSyncStageCraft.Core.Appearance;
+using RSyncStageCraft.Core.Connection;
 using RSyncStageCraft.Core.Location;
 using RSyncStageCraft.Core.Protocol;
 using RSyncStageCraft.Core.Receiver;
@@ -77,13 +79,26 @@ public sealed record HumanHostObjectStatus(RscObjectId ObjectId, HumanHostStatus
 /// I1: one immutable observation of the human host, published whole by the
 /// host on its tick and read by the UI (never a native or provider read).
 /// </summary>
-public sealed record HumanHostStatusSnapshot(IReadOnlyList<HumanHostObjectStatus> Objects)
+public sealed record HumanHostStatusSnapshot(
+    IReadOnlyList<HumanHostObjectStatus> Objects,
+    string? PlaceBlock = null,
+    IReadOnlyList<string>? LooksHere = null)
 {
     public static readonly HumanHostStatusSnapshot Empty = new([]);
 
+    /// <summary>
+    /// I1 r1: the bundle ids the current scene's desired humans name, as the
+    /// host saw them on its tick (ordinal order, no duplicates).
+    /// </summary>
+    public IReadOnlyList<string> Looks => LooksHere ?? [];
+
     public HumanHostObjectStatus? Find(RscObjectId objectId) => Objects.FirstOrDefault(status => status.ObjectId == objectId);
 
-    public bool Same(HumanHostStatusSnapshot other) => other is not null && Objects.SequenceEqual(other.Objects);
+    /// <summary>I1 r1: true when a human in the current scene names <paramref name="bundleId"/>.</summary>
+    public bool UsedHere(ContentHash bundleId) => Looks.Contains(bundleId.Value, StringComparer.OrdinalIgnoreCase);
+
+    public bool Same(HumanHostStatusSnapshot other) =>
+        other is not null && Objects.SequenceEqual(other.Objects) && PlaceBlock == other.PlaceBlock && Looks.SequenceEqual(other.Looks);
 }
 
 /// <summary>
@@ -100,7 +115,54 @@ public sealed record HumanHostStatusInputs(
     IReadOnlyDictionary<RscObjectId, string> Refused,
     IReadOnlyDictionary<RscObjectId, string> Removed,
     string? Stop,
-    bool CleanupPending);
+    bool CleanupPending,
+    string? LoadRefusal = null,
+    int RetainedHolds = 0,
+    IReadOnlyList<string>? BundlesHere = null);
+
+/// <summary>
+/// I1 r1: the host's lasting conditions under which no human can be drawn on
+/// this client (a load-time journal refusal, a latched STOP, retained holds).
+/// While one holds, a human place is refused before anything is sent, with
+/// the cached reason. Each lasts until unload, as the host's own refusals do.
+/// </summary>
+public static class HumanPlaceGuard
+{
+    public const string AfterLoadRefusal = "No human actor can be placed: this client's human host refused at load";
+    public const string AfterStop = "No human actor can be placed: this client's human host is stopped";
+    public const string WhileHeld = "No human actor can be placed: hold(s) are retained after an unconfirmed cleanup on this client";
+    public const string UntilUnload = "Nothing was sent. It stays so until the plugin is unloaded; copy the test report.";
+
+    /// <summary>The reason, from the host's own state; null when none of the three holds.</summary>
+    public static string? Reason(string? loadRefusal, string? stop, int retainedHolds)
+    {
+        if (loadRefusal is { Length: > 0 })
+            return $"{AfterLoadRefusal} ({loadRefusal.TrimEnd('.')}). {UntilUnload}";
+        if (stop is { Length: > 0 })
+            return $"{AfterStop} ({stop.TrimEnd('.')}). {UntilUnload}";
+        return retainedHolds > 0 ? $"{WhileHeld} ({retainedHolds}). {UntilUnload}" : null;
+    }
+
+    /// <summary>
+    /// The block for a place now: the load refusal (fixed for the host's
+    /// life) first, otherwise the last published snapshot's cached reason.
+    /// </summary>
+    public static string? Block(string? loadRefusal, HumanHostStatusSnapshot? status) =>
+        Reason(loadRefusal, null, 0) ?? status?.PlaceBlock;
+
+    /// <summary>The result of a place refused here: never sent.</summary>
+    public static ServerCommandResult Refused(string block) => new(ServerCommandStatus.Invalid, Detail: block);
+
+    /// <summary>
+    /// One human place: with a block, <paramref name="create"/> is never
+    /// called and nothing is sent; otherwise the one create is sent.
+    /// </summary>
+    public static async Task<ServerCommandResult> PlaceAsync(string? block, Func<Task<ServerCommandResult>> create)
+    {
+        ArgumentNullException.ThrowIfNull(create);
+        return block is { } reason ? Refused(reason) : await create().ConfigureAwait(false);
+    }
+}
 
 /// <summary>I1: the host's status, per desired human of the current scene, and its notice.</summary>
 public static class HumanHostStatus
@@ -118,7 +180,8 @@ public static class HumanHostStatus
         var objects = new List<HumanHostObjectStatus>(inputs.DesiredHere.Count);
         foreach (var id in inputs.DesiredHere)
             objects.Add(Of(inputs, id));
-        return new(objects.ToArray());
+        return new(objects.ToArray(), HumanPlaceGuard.Reason(inputs.LoadRefusal, inputs.Stop, inputs.RetainedHolds),
+            (inputs.BundlesHere ?? []).Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.Ordinal).ToArray());
     }
 
     private static HumanHostObjectStatus Of(HumanHostStatusInputs inputs, RscObjectId id)

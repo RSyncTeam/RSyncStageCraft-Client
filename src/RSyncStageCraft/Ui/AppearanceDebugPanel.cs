@@ -16,6 +16,110 @@ internal sealed class AppearanceDebugPanel
     private bool captureProfile;
     private string label = "Rsc One CP";
     private string captureLabel = "Rsc Two";
+    // I1 r1: the normal Appearances human-look controls (Customize+ is opt-in, off by default: A3).
+    private string lookLabel = "My human look";
+    private bool lookProfile;
+    private string entryLabel = string.Empty;
+    private bool entryProfile;
+
+    internal const string HumanLooksTitle = "Human looks (Debug)";
+    internal const string SaveNeedsDisconnected =
+        "Save as human look reads your character only while no RSC server session is active or may start (the capture's existing rule): disconnect first.";
+    internal const string SaveNeedsIdle =
+        "Save as human look waits until no human actor is shown or prepared on this client and no stored files are held.";
+    internal const string ProfileDisclosure =
+        "If included, the profile's proportions are shared with the group when you publish the look. Only your own active profile is read, " +
+        "once, on this press; nothing in Customize+ is changed.";
+    internal const string StoredProfileDisclosure =
+        "If included, the entry's stored profile's proportions are shared with the group when you publish the look. Nothing in Customize+ is read or changed.";
+
+    /// <summary>
+    /// I1 r1: the normal Appearances path for human looks, in two separate
+    /// phases, each through the same queued steps as the console (their own
+    /// checks run again there): Save as human look captures your own character
+    /// into this client's local store while disconnected (the capture's
+    /// eligibility rules), and Upload entry, connected at SyncReady and signed
+    /// in, uploads a saved look as a private bundle. Neither publishes;
+    /// Appearances refreshes after an upload so Publish is offered there.
+    /// </summary>
+    internal void DrawHumanLooks(PluginConnection connection)
+    {
+        if (connection.HumanAppearanceDebug is not { } run)
+            return;
+        using var id = ImRaii.PushId("human-looks");
+        ImGui.TextUnformatted(HumanLooksTitle);
+        ImGui.TextWrapped("A human look is saved from your own character into this client's local store first, while disconnected. " +
+            "Then, connected, Upload entry adds it to My appearances as a private entry. Publish it there to place it from Actors.");
+        var view = run.Debug.Snapshot();
+        var state = connection.Service.Status.State;
+        var serverSessionPossible = state is not (ServerConnectionState.Disabled or ServerConnectionState.NotConfigured or
+            ServerConnectionState.SignInRefused or ServerConnectionState.Stopped);
+        if (view.ActionPending)
+            ImGui.TextDisabled("An operation is queued or running. Wait for its result.");
+
+        ImGui.Spacing();
+        ImGui.SetNextItemWidth(240);
+        ImGui.InputText("Look label", ref lookLabel, 64);
+        var validLook = HumanCatalogueLabel.Normalize(lookLabel, out var lookRefusal) is not null;
+        ImGui.Checkbox("Include my active Customize+ profile", ref lookProfile);
+        if (lookProfile)
+            ImGui.TextWrapped(ProfileDisclosure);
+        var saveBlock = serverSessionPossible ? SaveNeedsDisconnected
+            : view.LocalBusy || view.SharedBusy ? SaveNeedsIdle
+            : !validLook ? lookRefusal ?? "Choose a valid label."
+            : null;
+        using (ImRaii.Disabled(view.ActionPending || saveBlock is not null))
+        {
+            if (ImGui.Button("Save as human look"))
+                run.RequestStep("capture " + lookLabel + (lookProfile ? " with-customize+" : string.Empty));
+        }
+        if (saveBlock is not null)
+            ImGui.TextDisabled(saveBlock);
+
+        ImGui.Spacing();
+        using (ImRaii.Disabled(view.ActionPending))
+        {
+            if (ImGui.Button("Load saved looks")) run.RequestStep("list");
+        }
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(240);
+        if (ImGui.BeginCombo("Saved look", entryLabel.Length > 0 ? entryLabel : "Choose a saved look"))
+        {
+            foreach (var entry in view.Entries)
+            {
+                if (ImGui.Selectable($"{entry.Label} ({entry.Files} files{(entry.HasProfile ? ", stored Customize+" : string.Empty)})", entryLabel == entry.Label))
+                {
+                    entryLabel = entry.Label;
+                    entryProfile = false;
+                }
+            }
+            ImGui.EndCombo();
+        }
+        var chosen = view.Entries.FirstOrDefault(entry => entry.Label == entryLabel);
+        using (ImRaii.Disabled(chosen is not { HasProfile: true }))
+            ImGui.Checkbox("Include the entry's stored Customize+ profile", ref entryProfile);
+        if (chosen is not { HasProfile: true })
+            entryProfile = false;
+        if (entryProfile)
+            ImGui.TextWrapped(StoredProfileDisclosure);
+        var uploadBlock = HumanUploadGate.Refusal(state, connection.Service.SelfUserId) is { } refusal ? "Upload entry: " + refusal + "."
+            : !view.SharedAvailable ? "Upload entry: the human host is unavailable on this client."
+            : chosen is null ? "Load saved looks and choose one to upload."
+            : null;
+        using (ImRaii.Disabled(view.ActionPending || uploadBlock is not null))
+        {
+            if (ImGui.Button("Upload entry") && chosen is not null)
+                run.RequestStep("upload " + chosen.Label + (entryProfile ? " with-customize+" : string.Empty));
+        }
+        if (uploadBlock is not null)
+            ImGui.TextDisabled(uploadBlock);
+        else
+            ImGui.TextDisabled("Uploads the saved look as a private entry in My appearances; it is never published here.");
+        if (connection.HumanShared?.LastUpload is { } last)
+            ImGui.TextWrapped("Last upload: " + last);
+        ImGui.Spacing();
+        ImGui.Separator();
+    }
 
     internal void Draw(PluginConnection connection)
     {
@@ -102,16 +206,10 @@ internal sealed class AppearanceDebugPanel
         if (!validLabel) ImGui.TextWrapped(labelRefusal ?? "Choose a valid catalogue label.");
         ImGui.Checkbox("Include the entry's stored Customize+ profile", ref withProfile);
         ImGui.TextWrapped("Sharing uploads the selected stored entry and its included profile. File count and total blob count differ because the package also includes appearance metadata.");
-        // I1: Upload entry only uploads: the bundle stays private until Publish below in My appearances.
-        ImGui.TextUnformatted("Human look (normal catalogue)");
-        using (ImRaii.Disabled(view.ActionPending || uploadRefusal is not null || !view.SharedAvailable || !validLabel))
-        {
-            if (ImGui.Button("Upload entry")) Send(run, "upload");
-        }
-        if (uploadRefusal is not null)
-            ImGui.TextDisabled("Upload entry: " + uploadRefusal + ".");
-        else
-            ImGui.TextWrapped("Upload entry uploads the selected entry as a private human look. Press Refresh in My appearances, then Publish it there; place it from Actors.");
+        // I1 r1: Upload entry moved to Human looks in Appearances (one button for the one upload path).
+        ImGui.TextDisabled(uploadRefusal is null
+            ? "To add a saved look to My appearances, use Upload entry under Human looks below."
+            : "Upload entry (under Human looks below): " + uploadRefusal + ".");
         if (!signedIn)
             ImGui.TextDisabled("Connect to the test server to share or control a shared actor.");
         using (ImRaii.Disabled(view.ActionPending || !signedIn || !view.SharedAvailable))
