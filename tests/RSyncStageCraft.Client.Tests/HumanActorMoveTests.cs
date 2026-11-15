@@ -124,7 +124,7 @@ public sealed class HumanActorMoveTests
         Assert.False(baseline.Move(Target));
 
         Assert.StartsWith("ownership: before the move:", baseline.Stop, StringComparison.Ordinal);
-        Assert.Empty(scene.Calls.Skip(mark).Where(call => call.StartsWith("place", StringComparison.Ordinal)));
+        Assert.DoesNotContain(scene.Calls.Skip(mark), call => call.StartsWith("place", StringComparison.Ordinal));
         Assert.NotEqual(Target.Position, other.Position);
         Assert.NotEqual(Target.Position, other.DrawnPosition);
     }
