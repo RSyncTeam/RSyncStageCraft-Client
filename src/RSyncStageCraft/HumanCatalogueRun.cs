@@ -74,6 +74,10 @@ internal sealed class HumanCatalogueRun
     private readonly HumanActorGlamourerIpc glamourer;
     private readonly HumanActorCustomizePlusIpc customizePlus;
     private readonly Func<int> otherRscActors;
+    // Coexistence (HV-6 only): RSC's other Debug puppets (T3-1, HV-1 to HV-4), which a shared human still never shares a scene with.
+    private readonly Func<int> otherPuppets;
+    // Coexistence (HV-6 only): the creature host's current places (its owned and its current abandoned actors).
+    private readonly Func<int> creaturePlaces;
     private readonly HumanCatalogueSpawnRun spawn;
     private readonly HumanSharedActorRun? shared;
     private readonly string? journalRefusal;
@@ -98,6 +102,8 @@ internal sealed class HumanCatalogueRun
         IPlayerState playerState,
         string configDirectory,
         Func<int> otherRscActors,
+        Func<int> otherPuppets,
+        Func<int> creaturePlaces,
         Func<bool> serverSessionPossible,
         Action<string> log,
         HumanSharedServices? sharedServices = null)
@@ -110,6 +116,8 @@ internal sealed class HumanCatalogueRun
         this.objects = objects ?? throw new ArgumentNullException(nameof(objects));
         this.serverSessionPossible = serverSessionPossible ?? throw new ArgumentNullException(nameof(serverSessionPossible));
         this.otherRscActors = otherRscActors ?? throw new ArgumentNullException(nameof(otherRscActors));
+        this.otherPuppets = otherPuppets ?? throw new ArgumentNullException(nameof(otherPuppets));
+        this.creaturePlaces = creaturePlaces ?? throw new ArgumentNullException(nameof(creaturePlaces));
         ArgumentNullException.ThrowIfNull(log);
         this.log = line => { Debug.Record(line); log(line); };
         ArgumentException.ThrowIfNullOrWhiteSpace(configDirectory);
@@ -150,7 +158,7 @@ internal sealed class HumanCatalogueRun
                 _ => null,
             };
             shared = new HumanSharedActorRun(pluginInterface, framework, data, playerState, SharedSceneExit, Store, CurrentVersions, sharedRoot, process,
-                sharedServices, this.log, sharedRefusal ?? journalRefusal);
+                sharedServices, this.log, sharedRefusal ?? journalRefusal, SharedAdmissionExit);
         }
         commandAdded = commands.AddHandler(Command, new CommandInfo(OnCommand)
         {
@@ -547,8 +555,11 @@ internal sealed class HumanCatalogueRun
 
     /// <summary>
     /// HV-6: the game-state checks (logged in, no GPose, cutscene or loading
-    /// screen) and no other RSC actor or puppet, HV-5's included. Unlike
+    /// screen) and no other RSC Debug puppet, HV-5's included. Unlike
     /// <see cref="SceneExit"/>, a server session is required rather than refused.
+    /// Coexistence: creatures are not counted here, so a drawn human is never
+    /// dropped for one; they share the actor limit through
+    /// <see cref="SharedAdmissionExit"/>, which only a new human is checked against.
     /// </summary>
     private string? SharedSceneExit()
     {
@@ -556,7 +567,25 @@ internal sealed class HumanCatalogueRun
             return exit;
         try
         {
-            return otherRscActors() + spawn.LiveCount != 0 ? "another RSC actor or puppet is in the scene" : null;
+            return otherPuppets() + spawn.LiveCount != 0 ? "another RSC actor or puppet is in the scene" : null;
+        }
+        catch (Exception exception)
+        {
+            return $"the scene could not be read ({exception.GetType().Name})";
+        }
+    }
+
+    /// <summary>
+    /// Coexistence (HV-6): why a new shared human may not take a place now:
+    /// the creatures already hold every place of the shared actor limit on
+    /// this client. Read only before a human is admitted. Total.
+    /// </summary>
+    private string? SharedAdmissionExit()
+    {
+        try
+        {
+            var places = creaturePlaces();
+            return places < 0 || places >= Core.Protocol.ActorCapacityPolicy.ActiveMaximumActorsPerScene ? HumanCoexistence.SceneFull : null;
         }
         catch (Exception exception)
         {

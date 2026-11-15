@@ -7,9 +7,9 @@ namespace RSyncStageCraft.Core.Protocol;
 public static class HumanActorLimits
 {
     /// <summary>
-    /// Candidate capacity rule: at most this many human actors in one scene,
-    /// and no base-game (BNpc) actor in a scene that holds one, or the
-    /// reverse. Humans also count towards
+    /// Candidate capacity rule: at most this many human actors in one scene.
+    /// A human may share its scene with base-game (BNpc) actors, furniture and
+    /// lights; humans and BNpc actors together count towards
     /// <see cref="ActorCapacityPolicy.ActiveMaximumActorsPerScene"/>.
     /// </summary>
     public const int MaximumHumansPerScene = 1;

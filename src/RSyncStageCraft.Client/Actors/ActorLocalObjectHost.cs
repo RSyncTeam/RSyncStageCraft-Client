@@ -151,6 +151,9 @@ public sealed class ActorLocalObjectHost :
     private readonly Func<uint, ActorDrawPlanResult> resolve;
     private readonly int creationAttempts;
     private readonly int activeLimit;
+    // Places in the scene held by RSC actors of another host (a shared human,
+    // drawn or pending); null in the production composition of a Release build.
+    private readonly Func<int>? otherActors;
     private readonly object gate = new();
     private readonly Dictionary<Guid, Owned> owned = new();
     // RSC's per-actor control/hook state. An address is in it
@@ -195,6 +198,12 @@ public sealed class ActorLocalObjectHost :
     /// <param name="verification">Which control paths passed their in-game check; production uses <see cref="ActorControlVerification.Current"/>.</param>
     /// <param name="allowlist">The curated animation allowlist; production uses <see cref="ActorAnimationAllowlist.Current"/>.</param>
     /// <param name="gameVersion">This client's game version; animation is offered only when it matches the allowlist's.</param>
+    /// <param name="otherActors">
+    /// Coexistence: how many places of <paramref name="activeLimit"/> another
+    /// host's actors hold now, drawn or pending. Read only when a new actor is
+    /// admitted, never for one already drawn. Null (the default) counts none,
+    /// which is the behaviour without it. A failed read admits nothing.
+    /// </param>
     public ActorLocalObjectHost(
         IActorSceneBackend backend,
         Func<uint, ActorDrawPlanResult> resolve,
@@ -204,7 +213,8 @@ public sealed class ActorLocalObjectHost :
         IActorTimelineData? timelines = null,
         ActorControlVerification? verification = null,
         ActorAnimationAllowlist? allowlist = null,
-        string? gameVersion = null)
+        string? gameVersion = null,
+        Func<int>? otherActors = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(resolve);
@@ -215,6 +225,7 @@ public sealed class ActorLocalObjectHost :
         this.allowlist = allowlist ?? ActorAnimationAllowlist.Current;
         this.gameVersion = gameVersion;
         this.resolve = resolve;
+        this.otherActors = otherActors;
         this.creationAttempts = creationAttempts ?? DefaultCreationAttempts;
         this.activeLimit = activeLimit ?? ActorCapacityPolicy.ActiveMaximumActorsPerScene;
         if (this.creationAttempts < 1)
@@ -382,9 +393,11 @@ public sealed class ActorLocalObjectHost :
         // wrong state; it is listed instead (default controls always draw).
         if (UnavailableControlReason(actor) is { } controlReason)
             return Refuse(actor, controlReason);
+        // Coexistence: read before the lock (the other host takes its own).
+        var others = OtherActorsNow();
         lock (gate)
         {
-            if (owned.Count >= activeLimit)
+            if (owned.Count + others >= activeLimit)
             {
                 limitRefused.Add(actor.ObjectId);
                 ReportUnsafe(actor.ObjectId, IdentityOf(actor.BNpcBaseId), LocalObjectReportKind.NotSupported, LimitReason);
@@ -523,6 +536,37 @@ public sealed class ActorLocalObjectHost :
         lock (gate)
             entry.Applied = actor;
         return new(ApplyPortStatus.Succeeded);
+    }
+
+    /// <summary>
+    /// Coexistence (game thread): another host's actor gave up its place.
+    /// When an actor was refused for the actor limit, <see cref="CapacityFreed"/>
+    /// is raised so it is tried again, exactly as when one of this host's own
+    /// actors is released.
+    /// </summary>
+    public void OtherActorReleased()
+    {
+        bool capacityFreed;
+        lock (gate)
+            capacityFreed = !closed && limitRefused.Count > 0;
+        if (capacityFreed)
+            CapacityFreed?.Invoke();
+    }
+
+    /// <summary>The other host's places now: none without one; a failed or negative read counts as the whole limit, so nothing is admitted.</summary>
+    private int OtherActorsNow()
+    {
+        if (otherActors is null)
+            return 0;
+        try
+        {
+            var count = otherActors();
+            return count < 0 ? activeLimit : Math.Min(count, activeLimit);
+        }
+        catch (Exception)
+        {
+            return activeLimit;
+        }
     }
 
     public ApplyPortResult ReleaseOwned(LocalObjectInstanceHandle handle)

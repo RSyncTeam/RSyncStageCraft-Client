@@ -86,7 +86,7 @@ internal sealed class ActorWindow
     }
 
 #if RSC_DEVELOPMENT
-    /// <summary>I1: the creatures at this place, for the human place's coexistence check.</summary>
+    /// <summary>I1: the creatures at this place, for the coexistence checks (the shared limit of actors).</summary>
     private int CreaturesHere(SceneLocation? here) =>
         here is not { } place ? 0 : connection.Runtime.DesiredLocalObjects().OfType<ActorState>().Count(actor => actor.Location == place);
 #endif
@@ -162,8 +162,8 @@ internal sealed class ActorWindow
         var blocked = PlaceBlock.Reason(connected, here is not null && pose() is not null, null,
             connection.Gizmo.View.CanEdit);
 #if RSC_DEVELOPMENT
-        // I1: no creature while a human actor is in this scene; nothing is sent (the server refuses it anyway).
-        var coexistence = blocked is null ? HumanCoexistence.CreaturePlaceRefusal(humans.Here(here).Count) : null;
+        // Coexistence: with a human here, humans and creatures share the actor limit; nothing is sent when it is full (the server refuses it anyway).
+        var coexistence = blocked is null ? HumanCoexistence.CreaturePlaceRefusal(humans.Here(here).Count, CreaturesHere(here)) : null;
         blocked ??= coexistence;
 #endif
         using (ImRaii.Disabled(blocked is not null))

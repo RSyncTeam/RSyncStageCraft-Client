@@ -73,6 +73,8 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     private readonly IFramework framework;
     private readonly IDalamudPluginInterface pluginInterface;
     private readonly Func<string?> sceneExit;
+    // Coexistence: why a new shared human may not take a place now (the shared actor limit); read only before one is admitted.
+    private readonly Func<string?>? admissionExit;
     private readonly Func<HumanCatalogueStore> store;
     private readonly Func<HumanCatalogueVersions> versions;
     private readonly HumanSharedServices services;
@@ -123,8 +125,10 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         HumanCatalogueProcess process,
         HumanSharedServices services,
         Action<string> log,
-        string? loadRefusal = null)
+        string? loadRefusal = null,
+        Func<string?>? admissionExit = null)
     {
+        this.admissionExit = admissionExit;
         this.pluginInterface = pluginInterface ?? throw new ArgumentNullException(nameof(pluginInterface));
         this.framework = framework ?? throw new ArgumentNullException(nameof(framework));
         ArgumentNullException.ThrowIfNull(data);
@@ -167,6 +171,25 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
 
     /// <summary>1 while the baseline holds a shared human (any phase); read by the other runners' scene checks.</summary>
     public int LiveCount => baseline.LiveCount;
+
+    /// <summary>
+    /// Coexistence (game thread): the actor places this host holds, 1 while a
+    /// shared human is followed (fetching or preparing, so its allocation is
+    /// pending), prepared or held by the baseline (any phase), else 0. The
+    /// creature host counts it before admitting a new creature.
+    /// </summary>
+    internal int Occupied
+    {
+        get
+        {
+            lock (gate)
+            {
+                if (current is not null || prepared is not null)
+                    return 1;
+            }
+            return baseline.LiveCount != 0 ? 1 : 0;
+        }
+    }
 
     internal string? StopReason => baseline.Stop;
 
@@ -219,6 +242,15 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         }
         var exit = SafeSceneExit();
         var target = exit is null ? Target(desired) : null;
+        // Coexistence: admission is separate from occupancy. Only a human not
+        // yet followed is checked against the shared actor limit, and it then
+        // waits (reported like a scene exit, never refused, so it is admitted
+        // once a place frees up). A followed or drawn human keeps its place.
+        if (target is not null && current is null && SafeAdmissionExit() is { } full)
+        {
+            exit = full;
+            target = null;
+        }
         // A refusal holds only while its human stays the drawable target: leaving
         // the scene (or GPose, a cutscene, a loading screen) and coming back tries
         // again, so a transient failure is not permanent. A lasting cause simply
@@ -882,6 +914,20 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
 
     private static string Describe(ServerCommandResult result) =>
         result.RejectReason is { } reason ? $"{result.Status}, {reason}" : result.Detail is { Length: > 0 } detail ? $"{result.Status}, {detail.TrimEnd('.')}" : result.Status.ToString();
+
+    private string? SafeAdmissionExit()
+    {
+        if (admissionExit is null)
+            return null;
+        try
+        {
+            return admissionExit();
+        }
+        catch (Exception exception)
+        {
+            return $"the scene could not be read ({exception.GetType().Name})";
+        }
+    }
 
     private string? SafeSceneExit()
     {

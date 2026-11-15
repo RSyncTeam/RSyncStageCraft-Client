@@ -58,10 +58,11 @@ public static class ActorHostComposition
         IActorTimelineData timelines,
         string? gameVersion,
         bool developmentTools,
-        int? activeLimit = null) =>
+        int? activeLimit = null,
+        Func<int>? otherActors = null) =>
         new(backend, resolve, activeLimit: activeLimit, controls: controls, timelines: timelines,
             verification: ActorControlVerification.Current, allowlist: ActorAnimationAllowlist.Current,
-            gameVersion: gameVersion)
+            gameVersion: gameVersion, otherActors: otherActors)
         {
             DevelopmentToolsEnabled = developmentTools,
         };

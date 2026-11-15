@@ -819,6 +819,29 @@ public sealed class ReleaseDebugSeparationTests
         Assert.Equal(writer, Assert.Single(Client.Callers(target => target.Name == "PlaceDrawn")));
     }
 
+    [Fact]
+    public void TheSharedActorLimitIsComposedOnlyInDebug()
+    {
+        // Coexistence: the creature host's other-actor count and its release notice are Release-compiled
+        // (ActorLocalObjectHost is Client code) with a default that counts none. Only a Debug build passes the
+        // shared human's places, from the plugin's composition, and calls the notice, from its frame.
+        const string host = "RSyncStageCraft.Core.Actors.ActorLocalObjectHost";
+        var client = typeof(RSyncStageCraft.Core.RSyncStageCraftRuntime).Assembly;
+        Assert.NotNull(client.GetType(host)?.GetMethod("OtherActorReleased"));
+        var released = Plugin.ReferenceCallers(target => target.Type == host && target.Name == "OtherActorReleased").ToArray();
+        var occupied = Plugin.Callers(target => target.Type == Hv6RunType && target.Name == "get_Occupied").ToArray();
+        Assert.Equal(Debug, Plugin.HasMethod(Hv6RunType, "get_Occupied"));
+        if (!DebugBuild())
+        {
+            Assert.Empty(released);
+            Assert.Empty(occupied);
+            return;
+        }
+        Assert.Equal(new[] { new MethodName("RSyncStageCraft.PluginConnection", "OnFrameworkUpdate") }, released);
+        Assert.NotEmpty(occupied);
+        Assert.All(occupied, caller => Assert.StartsWith("RSyncStageCraft.PluginConnection", caller.Type, StringComparison.Ordinal));
+    }
+
     private const string Hv6RunType = "RSyncStageCraft.HumanSharedActorRun";
 
     /// <summary>HV-6's Client types: the facts, the package and its builder, the received entry, the preparation and the steps.</summary>

@@ -56,6 +56,8 @@ internal sealed class PluginConnection
     private readonly HumanActorCustomizePlusRun? hv4;
     // HV-5 M1 only (capture and list; no actor): null unless a Debug build is loaded as a dev plugin.
     private readonly HumanCatalogueRun? hv5;
+    // Coexistence (game thread): the shared human's places at the last frame, so a creature refused for the limit is tried again once it frees.
+    private int humanPlaces;
 
     internal HumanCatalogueRun? HumanAppearanceDebug => hv5;
 
@@ -143,7 +145,13 @@ internal sealed class PluginConnection
         // plugin: a Release build never enables them.
         var actors = ActorHostComposition.Create(actorBackend, ActorResolver.Resolve,
             new TimelineActorControlBackend(), actorData, GameVersion,
+#if RSC_DEVELOPMENT
+            developmentTools: DevelopmentBuild.ToolsEnabled(pluginInterface.IsDev),
+            // Coexistence: a shared human (drawn or pending) holds one of the actor places a new creature is admitted against.
+            otherActors: () => hv5?.Shared?.Occupied ?? 0);
+#else
             developmentTools: DevelopmentBuild.ToolsEnabled(pluginInterface.IsDev));
+#endif
         // Lights and actors have their own hosts and native backends; the
         // composite host only dispatches by object kind.
         Objects = new LocalObjectHost(Furniture, new LightLocalObjectHost(new SceneLightBackend()), actors);
@@ -320,6 +328,10 @@ internal sealed class PluginConnection
                     paths.ConfigDirectory,
                     () => actors.OwnedCount + (int)Math.Min(actors.AbandonedCount, int.MaxValue - ActorCapacityPolicy.ActiveMaximumActorsPerScene) +
                         (t31?.OccupiedSlots ?? 0) + (hv1?.LiveCount ?? 0) + (hv2?.LiveCount ?? 0) + (hv3?.LiveCount ?? 0) + (hv4?.LiveCount ?? 0),
+                    // Coexistence: the shared human still never shares a scene with these Debug puppets...
+                    () => (t31?.OccupiedSlots ?? 0) + (hv1?.LiveCount ?? 0) + (hv2?.LiveCount ?? 0) + (hv3?.LiveCount ?? 0) + (hv4?.LiveCount ?? 0),
+                    // ...but shares the actor limit with creatures: the owned ones and the current abandoned records (not the lifetime AbandonedCount).
+                    () => actors.OwnedCount + actors.Abandoned.Count,
                     () => Service.Status.State is not (ServerConnectionState.Disabled or ServerConnectionState.NotConfigured
                         or ServerConnectionState.SignInRefused or ServerConnectionState.Stopped),
                     log,
@@ -555,6 +567,18 @@ internal sealed class PluginConnection
             log($"RSC shared human host error ({exception.GetType().Name}).");
         }
 #if RSC_DEVELOPMENT
+        try
+        {
+            // Coexistence: the shared human gave up its place; a creature refused for the actor limit gets its turn (the existing path).
+            var places = hv5?.Shared?.Occupied ?? 0;
+            if (places < humanPlaces)
+                Objects.Actors?.OtherActorReleased();
+            humanPlaces = places;
+        }
+        catch (Exception exception)
+        {
+            log($"RSC shared human place check error ({exception.GetType().Name}).");
+        }
         try
         {
             t31?.Tick();

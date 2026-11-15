@@ -1071,6 +1071,106 @@ public sealed class ActorLocalObjectHostTests
         Assert.Equal(1, freed);
     }
 
+    // ---- Coexistence: places held by another host's actors -------------------
+
+    [Fact]
+    public void AnotherHostsPlaceCountsWhenANewActorIsAdmittedAndNeverForOneAlreadyDrawn()
+    {
+        var backend = new FakeBackend();
+        var others = 1;
+        var host = Host(backend, otherActors: () => others);
+        var drawn = Enumerable.Range(0, ActorCapacityPolicy.ActiveMaximumActorsPerScene - 1)
+            .Select(_ => { var actor = Actor(); return (Actor: actor, Handle: Draw(host, backend, actor)); }).ToArray();
+        var creates = backend.Calls.Count(call => call.StartsWith("Create", StringComparison.Ordinal));
+
+        // A human and seven creatures fill the eight places: the next creature is refused before any allocation.
+        var refused = Actor();
+        var result = host.SpawnOwned(Request(refused));
+        Assert.Equal(ApplyPortStatus.PermanentFailure, result.Status);
+        Assert.Equal(ActorLocalObjectHost.LimitReason, result.Error);
+        Assert.Contains(host.Unsupported, report => report.ObjectId == refused.ObjectId && report.Reason == ActorLocalObjectHost.LimitReason);
+        Assert.Equal(creates, backend.Calls.Count(call => call.StartsWith("Create", StringComparison.Ordinal)));
+
+        // Occupancy is not re-checked: a larger count never drops, hides or redraws a drawn actor.
+        var before = backend.Calls.Count;
+        others = 3;
+        host.Tick();
+        foreach (var (actor, handle) in drawn)
+            Assert.Equal(ApplyPortStatus.Succeeded, host.ApplyOwned(handle, actor).Status);
+        Assert.Equal(ActorCapacityPolicy.ActiveMaximumActorsPerScene - 1, host.OwnedCount);
+        Assert.DoesNotContain(backend.Calls.Skip(before),
+            call => call.StartsWith("Delete", StringComparison.Ordinal) || call.StartsWith("DisableDraw", StringComparison.Ordinal));
+
+        // The other host gives its place up: the refused actor is tried again through the existing notice.
+        var freed = 0;
+        host.CapacityFreed += () => freed++;
+        others = 0;
+        host.OtherActorReleased();
+        Assert.Equal(1, freed);
+        Assert.Equal(ApplyPortStatus.AwaitingPayload, host.SpawnOwned(Request(refused)).Status);
+        Assert.Equal(ActorCapacityPolicy.ActiveMaximumActorsPerScene, host.OwnedCount);
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(int.MinValue)]
+    [InlineData(int.MaxValue)]
+    public void AnUnusableOtherCountAdmitsNothing(int others)
+    {
+        var backend = new FakeBackend();
+        var host = Host(backend, otherActors: () => others);
+        Assert.Equal(ActorLocalObjectHost.LimitReason, host.SpawnOwned(Request(Actor())).Error);
+        Assert.DoesNotContain(backend.Calls, call => call.StartsWith("Create", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void AFailedOtherCountAdmitsNothing()
+    {
+        var backend = new FakeBackend();
+        var host = Host(backend, otherActors: () => throw new InvalidOperationException("unreadable"));
+        Assert.Equal(ActorLocalObjectHost.LimitReason, host.SpawnOwned(Request(Actor())).Error);
+        Assert.DoesNotContain(backend.Calls, call => call.StartsWith("Create", StringComparison.Ordinal));
+        Assert.Equal(0, host.OwnedCount);
+    }
+
+    [Fact]
+    public void TheReleaseNoticeIsRaisedOnlyForALimitRefusalAndNeverAfterShutdown()
+    {
+        var backend = new FakeBackend();
+        var others = 0;
+        var host = Host(backend, activeLimit: 1, otherActors: () => others);
+        var freed = 0;
+        host.CapacityFreed += () => freed++;
+        host.OtherActorReleased();
+        Assert.Equal(0, freed);
+
+        others = 1;
+        Assert.Equal(ActorLocalObjectHost.LimitReason, host.SpawnOwned(Request(Actor())).Error);
+        host.Shutdown();
+        host.OtherActorReleased();
+        Assert.Equal(0, freed);
+    }
+
+    [Fact]
+    public void AnotherHostsObjectInAClientSlotIsNeverClaimedOrDeleted()
+    {
+        // Cross-host isolation: another host's object (a shared human) in a client-only slot is
+        // not RSC's to this host; drawing, pruning, cleanup and shutdown never touch it.
+        var backend = new FakeBackend();
+        var human = backend.PlaceForeign(0x66F0, 41, 241, 0xE000_0400, "RSC human");
+        var host = Host(backend, otherActors: () => 1);
+        var actor = Actor();
+        var handle = Draw(host, backend, actor);
+        Assert.False(host.IsOwnedAddress(human.Address));
+        Assert.Equal(0, host.PruneAbandoned());
+        host.ReleaseOwned(handle);
+        host.DestroyAll();
+        host.Shutdown();
+        Assert.Same(human, Assert.Single(backend.Objects.Values));
+        Assert.DoesNotContain("Delete:41", backend.Calls);
+        Assert.Empty(host.Abandoned);
+    }
+
     [Fact]
     public void UnsupportedCreaturesAndUnavailableVersionsAreNotDrawnWithTheReason()
     {
@@ -1223,9 +1323,10 @@ public sealed class ActorLocalObjectHostTests
         Assert.Equal(ApplyPortStatus.PermanentFailure, withoutActors.SpawnOwned(Request(Actor())).Status);
     }
 
-    private static ActorLocalObjectHost Host(FakeBackend backend, int? activeLimit = 8) =>
+    private static ActorLocalObjectHost Host(FakeBackend backend, int? activeLimit = 8, Func<int>? otherActors = null) =>
         new(backend, id => new ActorDrawPlanResult(
-            new ActorDrawPlan(id, ActorModelKind.Monster, 7, 24, 1, 1, 1.5f, 0, null), null), activeLimit: activeLimit);
+            new ActorDrawPlan(id, ActorModelKind.Monster, 7, 24, 1, 1, 1.5f, 0, null), null), activeLimit: activeLimit,
+            otherActors: otherActors);
 
     private static ActorState Actor(float scale = 1) => new(new(Guid.NewGuid()), new(1), new("owner"), null, 100,
         new(1, 2, 3), 0.25f, scale, ActorControlState.Default);

@@ -309,21 +309,35 @@ public sealed class HumanActorsIntegrationTests : IDisposable
 
     [Theory]
     [InlineData(0, 0, null)]
+    [InlineData(0, 1, null)]
+    [InlineData(0, 7, null)]
+    [InlineData(0, 8, HumanCoexistence.SceneFull)]
+    [InlineData(0, 9, HumanCoexistence.SceneFull)]
     [InlineData(1, 0, HumanCoexistence.HumanAlreadyHere)]
     [InlineData(1, 3, HumanCoexistence.HumanAlreadyHere)]
-    [InlineData(0, 1, HumanCoexistence.CreaturesHere)]
-    [InlineData(0, 8, HumanCoexistence.CreaturesHere)]
-    public void AHumanPlaceIsRefusedWithAHumanOrCreaturesHere(int humans, int creatures, string? expected)
+    [InlineData(1, 7, HumanCoexistence.HumanAlreadyHere)]
+    public void AHumanPlaceIsRefusedOnlyForASecondHumanOrAFullScene(int humans, int creatures, string? expected)
     {
         Assert.Equal(expected, HumanCoexistence.HumanPlaceRefusal(humans, creatures));
     }
 
     [Theory]
-    [InlineData(0, null)]
-    [InlineData(1, HumanCoexistence.HumanHere)]
-    public void ACreaturePlaceIsRefusedWhileAHumanIsHere(int humans, string? expected)
+    [InlineData(0, 0, null)]
+    [InlineData(0, 8, null)] // no human here: the existing rules decide, as before
+    [InlineData(1, 0, null)]
+    [InlineData(1, 6, null)]
+    [InlineData(1, 7, HumanCoexistence.SceneFull)]
+    [InlineData(1, 8, HumanCoexistence.SceneFull)]
+    public void ACreaturePlaceBesideAHumanIsRefusedOnlyWhenTheSharedLimitIsFull(int humans, int creatures, string? expected)
     {
-        Assert.Equal(expected, HumanCoexistence.CreaturePlaceRefusal(humans));
+        Assert.Equal(expected, HumanCoexistence.CreaturePlaceRefusal(humans, creatures));
+    }
+
+    [Fact]
+    public void TheFullSceneTextIsTheExistingActorLimitText()
+    {
+        Assert.Equal(ActorLocalObjectHost.LimitReason, HumanCoexistence.SceneFull);
+        Assert.Equal(8, ActorCapacityPolicy.ActiveMaximumActorsPerScene);
     }
 
     private static HumanActorState Human(RscUserId owner, RscSceneId? scene, float yaw = 0f, int revision = 1, Guid? id = null) =>

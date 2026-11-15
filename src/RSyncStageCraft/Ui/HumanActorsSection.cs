@@ -109,7 +109,7 @@ internal sealed class HumanActorsSection
         if (blocked is not null)
             ImGui.TextColored(Waiting, blocked);
         else if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip("Where you stand, facing your way. At most one human actor per scene, and none with creatures.");
+            ImGui.SetTooltip($"Where you stand, facing your way. At most one human actor per scene; with creatures, at most {ActorCapacityPolicy.ActiveMaximumActorsPerScene} actors in all.");
     }
 
     private void DrawPlaced(HumanSharedActorRun run, HumanGizmoController gizmo, bool connected, SceneLocation? here,

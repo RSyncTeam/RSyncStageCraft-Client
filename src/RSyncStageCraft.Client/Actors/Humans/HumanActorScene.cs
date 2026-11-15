@@ -14,23 +14,35 @@ namespace RSyncStageCraft.Core.Actors.Humans;
 /// <summary>
 /// I1: the client-side coexistence checks. They only save a request and
 /// show a reason; the server's serialized refusals are authoritative.
+/// Coexistence: one human may share a scene with creatures, furniture and
+/// lights; humans and creatures together hold at most
+/// <see cref="ActorCapacityPolicy.ActiveMaximumActorsPerScene"/> places.
 /// </summary>
 public static class HumanCoexistence
 {
     public const string HumanAlreadyHere = "A human actor is already in this scene (at most 1 per scene).";
-    public const string CreaturesHere = "Creatures are in this scene; a human actor and creatures cannot share a scene.";
-    public const string HumanHere = "A human actor is in this scene; creatures cannot be placed while it is here.";
+
+    /// <summary>The existing actor-limit text, for a scene whose actor places are all taken.</summary>
+    public const string SceneFull = ActorLocalObjectHost.LimitReason;
 
     /// <summary>Why a human place is refused here before anything is sent; null when it may be sent.</summary>
     public static string? HumanPlaceRefusal(int humansHere, int creaturesHere)
     {
         if (humansHere >= HumanActorLimits.MaximumHumansPerScene)
             return HumanAlreadyHere;
-        return creaturesHere > 0 ? CreaturesHere : null;
+        return Full(humansHere, creaturesHere) ? SceneFull : null;
     }
 
-    /// <summary>Why a creature place is refused here before anything is sent; null when the existing rules decide.</summary>
-    public static string? CreaturePlaceRefusal(int humansHere) => humansHere > 0 ? HumanHere : null;
+    /// <summary>
+    /// Why a creature place is refused here before anything is sent; null when
+    /// the existing rules decide. Only a scene holding a human is checked, so
+    /// a scene of creatures alone behaves as before.
+    /// </summary>
+    public static string? CreaturePlaceRefusal(int humansHere, int creaturesHere) =>
+        humansHere > 0 && Full(humansHere, creaturesHere) ? SceneFull : null;
+
+    private static bool Full(int humansHere, int creaturesHere) =>
+        (long)Math.Max(0, humansHere) + Math.Max(0, creaturesHere) >= ActorCapacityPolicy.ActiveMaximumActorsPerScene;
 }
 
 /// <summary>I1: the shared humans of one scene, and who may edit them.</summary>
