@@ -682,9 +682,10 @@ public static class HumanGlamourerComparison
                     equal = JsonElement.DeepEquals(a, b);
                 if (!equal)
                 {
-                    differing.Add(name);
+                    // G8 r3: a component name is reported only as a plain identifier, like every other name.
+                    differing.Add(Name(name));
                     if (fields.Total == before)
-                        fields.Add(name);
+                        fields.Add(Name(name));
                 }
             }
             return new HumanGlamourerComparisonResult(differing, unapplied, fields.Names, fields.Total - fields.Names.Count, excluded);
@@ -843,14 +844,14 @@ public static class HumanGlamourerComparison
     private static bool Flag(Dictionary<string, JsonElement> entry, string gate) =>
         entry.TryGetValue(gate, out var value) && value.ValueKind == JsonValueKind.True;
 
-    /// <summary>The top-level component names, comma-separated (at most 16), or "none".</summary>
+    /// <summary>The top-level component names, comma-separated (at most 16, each a plain identifier or "?"), or "none".</summary>
     public static string Components(string json)
     {
         try
         {
             using var document = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 64 });
             var names = document.RootElement.ValueKind == JsonValueKind.Object
-                ? document.RootElement.EnumerateObject().Select(property => property.Name).Take(16).ToList()
+                ? document.RootElement.EnumerateObject().Select(property => Name(property.Name)).Take(16).ToList()
                 : new List<string>();
             return names.Count == 0 ? "none" : string.Join(", ", names);
         }
