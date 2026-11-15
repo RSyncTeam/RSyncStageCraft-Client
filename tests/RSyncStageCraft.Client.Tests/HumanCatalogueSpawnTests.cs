@@ -518,6 +518,88 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
     }
 
     [Fact]
+    public void AnActorReplacedDuringTheCollectionQueryBeforeTheFirstDrawIsLostAndTheReplacementUntouched()
+    {
+        // G8 r2: the query before the first draw calls Penumbra; the slot changes hands inside it.
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(Plan()));
+        RunUntil(baseline, HumanActorPhase.WaitingForReady);
+        Assert.Equal(HumanActorPhase.WaitingForReady, baseline.Phase);
+        var replaced = -1;
+        penumbra.DuringCollectionQuery = () =>
+        {
+            scene.Replace(200);
+            replaced = scene.Calls.Count;
+        };
+        RunUntil(baseline, HumanActorPhase.Visible);
+        Assert.True(replaced >= 0);
+        Assert.StartsWith("ownership: before the first draw: ", baseline.Stop, StringComparison.Ordinal);
+        Assert.Equal(0, baseline.LiveCount);
+        // The existing loss path: the replacement is never drawn, hidden, undrawn, written or deleted.
+        Assert.DoesNotContain(scene.Calls.Skip(replaced), call => call.EndsWith(" 200", StringComparison.Ordinal) &&
+            (call.StartsWith("draw ", StringComparison.Ordinal) || call.StartsWith("alpha ", StringComparison.Ordinal) ||
+             call.StartsWith("delete ", StringComparison.Ordinal) || call.StartsWith("customize ", StringComparison.Ordinal)));
+        Assert.DoesNotContain(scene.Calls, call => call.StartsWith("draw on", StringComparison.Ordinal));
+        Assert.True(scene.Exists(200));
+        Assert.Equal("Someone Else", scene.At(200).Name);
+        Assert.False(scene.At(200).DrawEnabled);
+        Assert.Equal(1f, scene.At(200).Alpha);
+        Assert.Contains(lines, line => line.StartsWith(Prefix + "STOP: the actor is no longer provably RSC's (", StringComparison.Ordinal));
+        // Customize+: the detach only; nothing is restored through the reused index.
+        Assert.Single(scene.Calls, call => call.StartsWith("customize+ setparent 200", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ACustomizationChangedDuringTheCollectionQueryStopsHiddenWithNoDraw()
+    {
+        // G8 r2: the facts are read again after the Penumbra query, so a change made inside it is seen before the draw.
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(Plan()));
+        RunUntil(baseline, HumanActorPhase.WaitingForReady);
+        penumbra.DuringCollectionQuery = () => scene.At(200).Customize![5]++;
+        RunUntil(baseline, HumanActorPhase.Visible);
+        Assert.Equal("first draw: customize byte 5 changed before the first draw", baseline.Stop);
+        Assert.DoesNotContain(scene.Calls, call => call.StartsWith("draw on", StringComparison.Ordinal) || call == "alpha 200 1");
+        Assert.False(scene.Exists(200));
+    }
+
+    [Fact]
+    public void AReplacementWithTheSameCustomizationDuringTheFirstDrawProbeIsLostAndNotRebuilt()
+    {
+        // G8 r2: the probe after the first draw calls Glamourer; the slot changes hands inside it, to an object carrying
+        // the same 26 bytes, so only ownership tells them apart.
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(Plan()));
+        RunUntil(baseline, HumanActorPhase.WaitingForModel);
+        Assert.Equal(HumanActorPhase.WaitingForModel, baseline.Phase);
+        var replaced = -1;
+        glamourer.DuringUnlock = () =>
+        {
+            var same = (byte[])scene.At(200).Customize!.Clone();
+            scene.Replace(200);
+            scene.At(200).Customize = same;
+            scene.At(200).DrawEnabled = true;
+            replaced = scene.Calls.Count;
+        };
+        RunUntil(baseline, HumanActorPhase.Visible);
+        Assert.True(replaced >= 0);
+        Assert.StartsWith("ownership: after the first-draw probe: ", baseline.Stop, StringComparison.Ordinal);
+        Assert.Equal(0, baseline.LiveCount);
+        // No rebuild and no apply: the replacement is never undrawn, hidden, shown or deleted.
+        Assert.DoesNotContain(scene.Calls.Skip(replaced), call => call.EndsWith(" 200", StringComparison.Ordinal) &&
+            (call.StartsWith("draw ", StringComparison.Ordinal) || call.StartsWith("alpha ", StringComparison.Ordinal) ||
+             call.StartsWith("delete ", StringComparison.Ordinal) || call.StartsWith("customize ", StringComparison.Ordinal)));
+        Assert.DoesNotContain(scene.Calls, call => call == "draw off 200");
+        Assert.DoesNotContain(glamourer.Log, entry => entry.Call == "apply");
+        Assert.DoesNotContain(lines, line => line.Contains("rebuilding under the same collection", StringComparison.Ordinal));
+        Assert.True(scene.Exists(200));
+        Assert.Equal("Someone Else", scene.At(200).Name);
+        Assert.True(scene.At(200).DrawEnabled);
+        Assert.Equal(1f, scene.At(200).Alpha);
+        Assert.Single(scene.Calls, call => call.StartsWith("customize+ setparent 200", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void ThePathWithoutAPlanKeepsItsDrawOrder()
     {
         // HV-4's sequence: drawn first, then the Penumbra apply after the first draw, then the rebuild.

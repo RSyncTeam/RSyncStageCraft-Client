@@ -612,6 +612,8 @@ internal sealed class FakeHumanActorPenumbra(FakeHumanActorScene scene) : IHuman
     public bool CreateAnswers { get; set; } = true;
     /// <summary>G8 r1: the lost receipt: a collection is made, but its id does not come back.</summary>
     public bool CreateWithoutAnswer { get; set; }
+    /// <summary>G8 r2: runs once, inside the next <see cref="CollectionFor"/>, before it answers.</summary>
+    public Action? DuringCollectionQuery { get; set; }
     public bool ModAnswer { get; set; } = true;
     public HumanAssignmentResult? AssignAnswer { get; set; }
     public bool AssignmentReachesPlayer { get; set; }
@@ -685,10 +687,16 @@ internal sealed class FakeHumanActorPenumbra(FakeHumanActorScene scene) : IHuman
         return true;
     }
 
-    public HumanCollectionReading? CollectionFor(int globalIndex) =>
-        Scene.Exists(globalIndex)
+    public HumanCollectionReading? CollectionFor(int globalIndex)
+    {
+        // G8 r2: runs once, inside the next collection query, as something acting during a provider call would.
+        var during = DuringCollectionQuery;
+        DuringCollectionQuery = null;
+        during?.Invoke();
+        return Scene.Exists(globalIndex)
             ? new HumanCollectionReading(true, IndividualFor.Contains(Identity(globalIndex)), Effective(globalIndex))
             : new HumanCollectionReading(false, false, DefaultCollection);
+    }
 
     public Guid? CreateTemporaryCollection(string name)
     {

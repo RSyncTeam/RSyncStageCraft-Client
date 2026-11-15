@@ -757,6 +757,8 @@ public sealed class FakeHumanActorGlamourer : IHumanActorGlamourer
     public HashSet<string> Throws { get; } = new(StringComparer.Ordinal);
     public int? ApplyAnswer { get; set; }
     public Action? DuringApply { get; set; }
+    /// <summary>G8 r2: runs once, inside the next <see cref="UnlockState"/>, before it answers.</summary>
+    public Action? DuringUnlock { get; set; }
     public int? GetAnswer { get; set; }
     public bool GetReturnsNoItems { get; set; }
     public int? RevertAnswer { get; set; }
@@ -772,6 +774,9 @@ public sealed class FakeHumanActorGlamourer : IHumanActorGlamourer
     public int UnlockState(int objectIndex, uint key)
     {
         Record("unlock", objectIndex, key, 0);
+        var during = DuringUnlock;
+        DuringUnlock = null;
+        during?.Invoke();
         if (Throws.Contains("unlock"))
             throw new InvalidOperationException();
         if (ProbeAnswers.TryDequeue(out var answer))

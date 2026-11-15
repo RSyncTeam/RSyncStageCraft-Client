@@ -690,11 +690,8 @@ public sealed class HumanActorBaseline
                 var readyFrom = current.AssignedBeforeDraw ? current.AssignedUpdate : 0;
                 if (current.Updates >= FirstReadyCheck && backend.IsReadyToDraw(current.Address))
                 {
-                    if (current.AssignedBeforeDraw && BeforeFirstDrawRefusal(current) is { } notReady)
-                    {
-                        Halt("first draw", notReady, current);
+                    if (current.AssignedBeforeDraw && !ReadyForFirstDraw(current))
                         break;
-                    }
                     backend.SetAlpha(current.Address, 0f);
                     backend.EnableDraw(current.Address);
                     current.DrawUpdate = current.Updates;
@@ -953,30 +950,41 @@ public sealed class HumanActorBaseline
     }
 
     /// <summary>
-    /// HV-6 G8 r1, read-only, immediately before the first draw: still
-    /// undrawn, the collection still effective for the actor alone (parent
-    /// −1, the player's reading unchanged), and all 26 bytes as written.
-    /// Ownership was checked at the start of the update. Null when all hold.
+    /// HV-6 G8 r2, immediately before the first draw, writing nothing: the
+    /// actor still undrawn; then the Penumbra query (the collection still
+    /// effective for the actor alone: parent −1, the actor resolving to it,
+    /// the player's reading unchanged); then, because that query calls a
+    /// provider, ownership again and the actor's facts read again (still
+    /// undrawn, all 26 bytes as written). Only then may the caller set the
+    /// alpha and request the draw. True when all hold; false after a halt, or
+    /// after the existing loss path when the actor is no longer provably RSC's
+    /// (a replacement is then never drawn, hidden, undrawn or deleted).
     /// </summary>
-    private string? BeforeFirstDrawRefusal(Actor current)
+    private bool ReadyForFirstDraw(Actor current)
     {
+        if (backend.ReadFacts(current.Address).HasHumanModel)
+            return Halt("first draw", "the actor was drawn before its collection was assigned", current);
+        var unassigned = penumbra!.StillAssigned(current.GlobalIndex);
+        if (OwnershipMismatch(current) is { } lost)
+            return Lost("before the first draw: " + lost);
+        if (unassigned is not null)
+            return Halt("first draw", unassigned, current);
         var facts = backend.ReadFacts(current.Address);
         if (facts.HasHumanModel)
-            return "the actor was drawn before its collection was assigned";
-        if (penumbra!.StillAssigned(current.GlobalIndex) is { } unassigned)
-            return unassigned;
+            return Halt("first draw", "the actor was drawn before its collection was assigned", current);
         if (facts.Customize is not { Length: HumanPuppetFacts.CustomizeLength } customize)
-            return "the actor's appearance cannot be read before the first draw";
+            return Halt("first draw", "the actor's appearance cannot be read before the first draw", current);
         if (HumanCustomizeInitialization.FirstDifference(current.Initialized!, customize) is { } changed)
-            return $"customize byte {changed} changed before the first draw";
-        return null;
+            return Halt("first draw", $"customize byte {changed} changed before the first draw", current);
+        return true;
     }
 
     /// <summary>
     /// HV-6 G8 r1, once, when the first human draw object appears: ownership,
     /// then Glamourer probed again with the spawn's key and the plugin
     /// generation the early probe recorded (nothing is gated or keyed again),
-    /// then all 26 bytes read back (a provider subscribed to the creation
+    /// then (r2) ownership again, because the probe calls a provider, through
+    /// the existing loss path, then all 26 bytes read back (a provider subscribed to the creation
     /// could have changed them inside it); then RSC's rebuild, unchanged.
     /// </summary>
     private void AfterFirstDraw(Actor current)
@@ -986,7 +994,13 @@ public sealed class HumanActorBaseline
             Lost(lost);
             return;
         }
-        if (glamourer!.ProbeAfterFirstDraw(current.GlobalIndex, GlamourerChecks(current)) is { } refused)
+        var probed = glamourer!.ProbeAfterFirstDraw(current.GlobalIndex, GlamourerChecks(current));
+        if (OwnershipMismatch(current) is { } lostAtProbe)
+        {
+            Lost("after the first-draw probe: " + lostAtProbe);
+            return;
+        }
+        if (probed is { } refused)
         {
             Halt("glamourer", refused.StartsWith(GlamourerPrefix, StringComparison.Ordinal) ? refused[GlamourerPrefix.Length..] : refused, current);
             return;
