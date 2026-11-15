@@ -130,6 +130,58 @@ public sealed class HumanActorMoveTests
     }
 
     [Theory]
+    [InlineData(float.NaN, 0.5f, -1f, -1.25f)]
+    [InlineData(14f, 0.5f, -1f, float.NaN)]
+    [InlineData(float.PositiveInfinity, 0.5f, -1f, -1.25f)]
+    [InlineData(14f, 0.5f, -1f, float.NegativeInfinity)]
+    public void ANonFiniteDrawnReadBackIsAStopAndTheActorIsCleanedUp(float x, float y, float z, float yaw)
+    {
+        // I1 r4 (F-1): "difference > tolerance" is false for NaN, so success is tested positively.
+        var baseline = Visible();
+        scene.DrawnReadsAs = new HumanActorPlacement(new Vector3(x, y, z), yaw);
+
+        Assert.False(baseline.Move(Target));
+
+        Assert.Equal("move: the drawn model did not move with the placement", baseline.Stop);
+        Assert.Contains(lines, line => line.Contains("STOP at move: the drawn model did not move with the placement; deleted, slot empty yes.",
+            StringComparison.Ordinal));
+        Assert.False(scene.Exists(200));
+        Assert.Equal(0, baseline.LiveCount);
+    }
+
+    [Theory]
+    [InlineData(float.NaN, 0.5f, -1f, -1.25f)]
+    [InlineData(14f, 0.5f, -1f, float.NaN)]
+    [InlineData(float.PositiveInfinity, 0.5f, -1f, -1.25f)]
+    [InlineData(14f, 0.5f, -1f, float.NegativeInfinity)]
+    public void ANonFiniteObjectReadBackIsAStopAndTheActorIsCleanedUp(float x, float y, float z, float yaw)
+    {
+        // The object's own read-back is judged the same way within Move.
+        var baseline = Visible();
+        scene.PlacementReadsAs = new HumanActorPlacement(new Vector3(x, y, z), yaw);
+
+        Assert.False(baseline.Move(Target));
+
+        Assert.Equal("move: the placement did not read back", baseline.Stop);
+        Assert.Contains(lines, line => line.Contains("STOP at move: the placement did not read back; deleted, slot empty yes.",
+            StringComparison.Ordinal));
+        Assert.False(scene.Exists(200));
+        Assert.Equal(0, baseline.LiveCount);
+    }
+
+    [Fact]
+    public void AReadBackSucceedsOnlyWhenItIsPositivelyWithinTheTolerance()
+    {
+        Assert.True(HumanActorBaseline.ReadsBackAt(Target, Target, wrapYaw: false));
+        Assert.True(HumanActorBaseline.ReadsBackAt(Target with { Rotation = Target.Rotation + MathF.Tau }, Target, wrapYaw: true));
+        Assert.False(HumanActorBaseline.ReadsBackAt(Target with { Rotation = Target.Rotation + MathF.Tau }, Target, wrapYaw: false));
+        Assert.False(HumanActorBaseline.ReadsBackAt(null, Target, wrapYaw: true));
+        Assert.False(HumanActorBaseline.ReadsBackAt(Target with { Position = Target.Position + new Vector3(0.1f, 0f, 0f) }, Target, wrapYaw: true));
+        Assert.False(HumanActorBaseline.ReadsBackAt(Target with { Position = new Vector3(float.NaN) }, Target, wrapYaw: true));
+        Assert.False(HumanActorBaseline.ReadsBackAt(Target with { Rotation = float.NaN }, Target, wrapYaw: false));
+    }
+
+    [Theory]
     [InlineData(0f)]
     [InlineData(1.25f)]
     [InlineData(-1.25f)]

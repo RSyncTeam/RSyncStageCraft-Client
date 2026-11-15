@@ -318,6 +318,10 @@ internal sealed class FakeHumanActorScene : IHumanActorBackend
     public bool DrawnWriteIgnored { get; set; }
     /// <summary>I1 r3: a human draw object is reported, but its placement cannot be read.</summary>
     public bool DrawnReadFails { get; set; }
+    /// <summary>I1 r4: what the drawn placement reads back as, instead of what it is (for example NaN).</summary>
+    public HumanActorPlacement? DrawnReadsAs { get; set; }
+    /// <summary>I1 r4: what an actor's (never the player's) object placement reads back as, instead of what it is.</summary>
+    public HumanActorPlacement? PlacementReadsAs { get; set; }
     /// <summary>Ready-to-draw reads before the first true one.</summary>
     public int ReadyAfter { get; set; }
 
@@ -434,7 +438,9 @@ internal sealed class FakeHumanActorScene : IHumanActorBackend
     }
 
     public HumanActorPlacement? ReadPlacement(nint address) =>
-        byAddress.TryGetValue(address, out var obj) ? new HumanActorPlacement(obj.Position, obj.Rotation) : null;
+        !byAddress.TryGetValue(address, out var obj) ? null
+        : obj != Player && PlacementReadsAs is { } reads ? reads
+        : new HumanActorPlacement(obj.Position, obj.Rotation);
 
     public void Place(nint actor, HumanActorPlacement placement)
     {
@@ -447,7 +453,7 @@ internal sealed class FakeHumanActorScene : IHumanActorBackend
     /// <summary>I1 r3: the human draw object's placement, separate from the object's; null without one.</summary>
     public HumanActorPlacement? ReadDrawnPlacement(nint address) =>
         byAddress.TryGetValue(address, out var obj) && HasHumanModel(obj) && !DrawnReadFails
-            ? new HumanActorPlacement(obj.DrawnPosition, obj.DrawnRotation)
+            ? DrawnReadsAs ?? new HumanActorPlacement(obj.DrawnPosition, obj.DrawnRotation)
             : null;
 
     /// <summary>I1 r3: like the native one, writes nothing without a human draw object.</summary>

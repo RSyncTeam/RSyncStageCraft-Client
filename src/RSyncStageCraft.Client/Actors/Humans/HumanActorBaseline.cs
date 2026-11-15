@@ -667,15 +667,30 @@ public sealed class HumanActorBaseline
                     backend.PlaceDrawn(owned, placement);
             }) is { } lost)
             return Lost(lost);
-        if (backend.ReadPlacement(current.Address) is not { } placed ||
-            Vector3.Distance(placed.Position, placement.Position) > PlacementTolerance ||
-            MathF.Abs(placed.Rotation - placement.Rotation) > PlacementTolerance)
+        // I1 r4 (F-1): each read-back must be positively within the tolerance; a non-finite value never is.
+        if (!ReadsBackAt(backend.ReadPlacement(current.Address), placement, wrapYaw: false))
             return Halt("move", "the placement did not read back", current);
-        if (drawn && (backend.ReadDrawnPlacement(current.Address) is not { } shown ||
-            Vector3.Distance(shown.Position, placement.Position) > PlacementTolerance ||
-            YawDifference(shown.Rotation, placement.Rotation) > PlacementTolerance))
+        if (drawn && !ReadsBackAt(backend.ReadDrawnPlacement(current.Address), placement, wrapYaw: true))
             return Halt("move", "the drawn model did not move with the placement", current);
         return true;
+    }
+
+    /// <summary>
+    /// I1 r4 (F-1): true only when <paramref name="read"/> exists, every value is
+    /// finite, and the position and the facing are each within the tolerance of
+    /// <paramref name="target"/>. A comparison with NaN is false either way, so
+    /// success is tested positively, never as "not beyond the tolerance". The
+    /// object's facing is compared as a raw difference, as before; a draw
+    /// object's across ±π.
+    /// </summary>
+    internal static bool ReadsBackAt(HumanActorPlacement? read, HumanActorPlacement target, bool wrapYaw)
+    {
+        if (read is not { } value ||
+            !float.IsFinite(value.Position.X) || !float.IsFinite(value.Position.Y) || !float.IsFinite(value.Position.Z) ||
+            !float.IsFinite(value.Rotation))
+            return false;
+        var facing = wrapYaw ? YawDifference(value.Rotation, target.Rotation) : MathF.Abs(value.Rotation - target.Rotation);
+        return Vector3.Distance(value.Position, target.Position) <= PlacementTolerance && facing <= PlacementTolerance;
     }
 
     /// <summary>I1 r3: a draw object's rotation for a yaw (radians, about the vertical axis), as RSC's creature actors set it.</summary>
