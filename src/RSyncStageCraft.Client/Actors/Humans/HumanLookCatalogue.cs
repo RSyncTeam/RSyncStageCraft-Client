@@ -46,7 +46,9 @@ public enum HumanLookUploadStatus
     /// <summary>
     /// I1 r1: a commit request was in flight when the upload ended without a
     /// definite answer, so the bundle may or may not have been committed
-    /// (private if so). No publication edit was sent; nothing is retried or deleted.
+    /// (a new bundle starts private; an identical bundle that already existed
+    /// keeps its publication state). No publication edit was sent; nothing is
+    /// retried or deleted.
     /// </summary>
     CommitUncertain,
 }
@@ -102,10 +104,11 @@ public static class HumanLookCatalogue
     public static string UploadFailed(AppearanceUploadPhase? lastPhase, AppearanceTransferStatus status, string shortId) =>
         CommitMayHaveHappened(lastPhase, status)
             ? $"upload unconfirmed: the upload ended {status} while a commit request was in flight, so bundle {shortId} may or may not " +
-              "have been committed (private if it was). No publication edit was sent; nothing is retried or deleted. Press Refresh in My appearances to see."
+              "have been committed. A new bundle starts private; an identical bundle that already existed keeps its published state. " +
+              "No publication edit was sent; nothing is retried or deleted. Press Refresh in My appearances to see its state."
             : lastPhase is null
-                ? $"upload failed: the upload ended {status} before any request was sent. Nothing was committed or published."
-                : $"upload failed: the upload ended {status}; the server did not commit it. Nothing was committed or published.";
+                ? $"upload failed: the upload ended {status} before any request was sent. Nothing was committed, and no publication edit was sent."
+                : $"upload failed: the upload ended {status}; the server did not commit it. Nothing was committed, and no publication edit was sent.";
 
     /// <summary>
     /// Uploads a built package as an own bundle and never publishes it. The

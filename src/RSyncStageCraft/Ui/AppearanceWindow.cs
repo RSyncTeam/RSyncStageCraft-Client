@@ -168,8 +168,8 @@ internal sealed class AppearanceWindow
 #if RSC_DEVELOPMENT
     /// <summary>
     /// I1 r1: once each time an Upload entry ends, its outcome is shown and the
-    /// list is reloaded (after the running operation, if any), so the new
-    /// private entry and its Publish button appear. Nothing else is sent.
+    /// list is reloaded (after the running operation, if any), so the entry
+    /// and its current state appear (Publish when it is private). Nothing else is sent.
     /// </summary>
     private void RefreshAfterHumanUpload()
     {

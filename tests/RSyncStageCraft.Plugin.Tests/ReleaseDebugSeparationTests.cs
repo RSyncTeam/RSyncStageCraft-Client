@@ -968,9 +968,12 @@ public sealed class ReleaseDebugSeparationTests
             caller => caller.Type == window && caller.Name == "Draw");
         Assert.Contains(Plugin.Callers(target => target.Type == Hv5RunType && target.Name == "RequestStep"),
             caller => caller.Type == panel && caller.Name == "DrawHumanLooks");
-        // After an upload ends, Appearances reloads its list (no other request): the ended-upload count is read there only.
-        Assert.Equal(new[] { new MethodName(window, "RefreshAfterHumanUpload") },
-            Plugin.Callers(target => target.Type == Hv6RunType && target.Name == "get_UploadsEnded").ToArray());
+        // After an upload ends, Appearances reloads its list (no other request). The ended-upload count is read
+        // exactly there and in Entered (which absorbs an upload that ended while the tab was hidden), in any order.
+        Assert.Equal(
+            new[] { new MethodName(window, "Entered"), new MethodName(window, "RefreshAfterHumanUpload") },
+            Plugin.Callers(target => target.Type == Hv6RunType && target.Name == "get_UploadsEnded")
+                .OrderBy(caller => caller.Type, StringComparer.Ordinal).ThenBy(caller => caller.Name, StringComparer.Ordinal).ToArray());
         Assert.Contains(Plugin.Callers(target => target.Type == window && target.Name == "Refresh"),
             caller => caller.Type == window && caller.Name == "RefreshAfterHumanUpload");
         // A6: Unpublish and Delete read the host's published snapshot only.

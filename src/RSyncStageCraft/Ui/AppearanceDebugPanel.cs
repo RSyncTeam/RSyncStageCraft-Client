@@ -41,7 +41,8 @@ internal sealed class AppearanceDebugPanel
     /// checks run again there): Save as human look captures your own character
     /// into this client's local store while disconnected (the capture's
     /// eligibility rules), and Upload entry, connected at SyncReady and signed
-    /// in, uploads a saved look as a private bundle. Neither publishes;
+    /// in, uploads a saved look with no publication edit (a new bundle starts
+    /// private; an identical existing one keeps its state). Neither publishes;
     /// Appearances refreshes after an upload so Publish is offered there.
     /// </summary>
     internal void DrawHumanLooks(PluginConnection connection)
@@ -51,7 +52,8 @@ internal sealed class AppearanceDebugPanel
         using var id = ImRaii.PushId("human-looks");
         ImGui.TextUnformatted(HumanLooksTitle);
         ImGui.TextWrapped("A human look is saved from your own character into this client's local store first, while disconnected. " +
-            "Then, connected, Upload entry adds it to My appearances as a private entry. Publish it there to place it from Actors.");
+            "Then, connected, Upload entry adds it to My appearances: a new entry starts private, and an identical entry that already exists keeps its state. " +
+            "If the row is private, Publish it there to place it from Actors.");
         var view = run.Debug.Snapshot();
         var state = connection.Service.Status.State;
         var serverSessionPossible = state is not (ServerConnectionState.Disabled or ServerConnectionState.NotConfigured or
@@ -119,7 +121,7 @@ internal sealed class AppearanceDebugPanel
         if (uploadBlock is not null)
             ImGui.TextDisabled(uploadBlock);
         else
-            ImGui.TextDisabled("Uploads the saved look as a private entry in My appearances; it is never published here.");
+            ImGui.TextDisabled("Uploads the saved look to My appearances and sends no publication edit: a new entry starts private; an identical existing entry keeps its state.");
         if (connection.HumanShared?.LastUpload is { } last)
             ImGui.TextWrapped("Last upload: " + last);
         ImGui.Spacing();

@@ -49,8 +49,9 @@ internal sealed record HumanSharedServices(
 /// <c>shared-status</c>. A local entry is read only; its package is a
 /// format-3 bundle; placement, editing and removal are the bundle owner's
 /// only (the server checks).</item>
-/// <item>I1: <c>upload</c> uploads an entry's package as an own, private
-/// bundle (never published); the Actors tab places, moves and deletes
+/// <item>I1: <c>upload</c> uploads an entry's package as an own bundle and
+/// sends no publication edit (a new bundle starts private; an identical
+/// existing one keeps its state); the Actors tab places, moves and deletes
 /// through this run's senders; and each tick ends by publishing an
 /// immutable status snapshot (<see cref="HostStatus"/>) built only from the
 /// state above. None of these changes the spawn, confirmation or cleanup
@@ -736,7 +737,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         }
     }
 
-    /// <summary>I1: Upload entry: the entry's package as an own bundle, private; never published.</summary>
+    /// <summary>I1: Upload entry: the entry's package as an own bundle; no publication edit (new: private; identical existing: unchanged).</summary>
     private async Task UploadAsync(string label, bool withProfile, RscUserId self, HumanCatalogueVersions running, CancellationToken cancellationToken)
     {
         try
@@ -757,8 +758,8 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
             // I1 r1: the failure could follow a sent commit, so it is never reported as "nothing was committed".
-            Uploaded($"upload failed ({exception.GetType().Name}); if a commit request was already sent, the bundle may have been committed, private. " +
-                "No publication edit was sent; nothing is retried or deleted. Press Refresh in My appearances to see.");
+            Uploaded($"upload failed ({exception.GetType().Name}); if a commit request was already sent, the bundle may have been committed " +
+                "(a new bundle starts private; an identical existing one keeps its published state). No publication edit was sent; nothing is retried or deleted. Press Refresh in My appearances to see.");
         }
     }
 
