@@ -44,9 +44,10 @@ public static class HumanCoexistence
     /// <summary>
     /// Coexistence (C1 r2): how the shared human host tracks its one human.
     /// <see cref="Pending"/>: followed but not yet spawned (fetching or
-    /// preparing, its allocation pending). <see cref="Started"/>: spawned; its
-    /// actor is then represented only by the baseline, live or as unresolved
-    /// evidence, never by the tracking record itself.
+    /// preparing, its allocation pending). <see cref="Started"/>: spawned; after
+    /// a successful spawn its actor is represented only by the baseline, live or
+    /// as unresolved evidence, never by the tracking record itself. (A spawn that
+    /// fails inside creation clears the record in the same tick; see L-C4.)
     /// </summary>
     public enum HumanTracking
     {

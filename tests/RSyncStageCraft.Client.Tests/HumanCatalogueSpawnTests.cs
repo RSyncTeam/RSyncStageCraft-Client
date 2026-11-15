@@ -1578,6 +1578,8 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
 
         if (how == "unconfirmed deletion")
         {
+            // Modelled order: in production an unconfirmed deletion while still tracked comes from a halt inside the
+            // frame (Halt -> Delete); Drop clears the record first. The counting rule under test is the same.
             Assert.False(baseline.Remove());
         }
         else
@@ -1606,7 +1608,8 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         Assert.Equal(ActorLocalObjectHost.LimitReason, creatures.SpawnOwned(ActorLocalObjectHostTests.Request(waiting)).Error);
         Assert.Equal(creates, creatureScene.Calls.Count(call => call.StartsWith("Create", StringComparison.Ordinal)));
         Assert.Equal(7, creatures.OwnedCount);
-        // The uncertain human object is never written or deleted again.
+        // The uncertain human object is never written or deleted again (the baseline holds no actor, so this guards
+        // against a regression rather than exercising a new path).
         Assert.Equal(humanCalls, scene.Calls.Count);
     }
 
