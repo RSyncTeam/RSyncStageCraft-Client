@@ -64,7 +64,8 @@ internal sealed class AppearanceDebugPanel
         if (!ownerControls)
             ImGui.TextWrapped("B receives the shared actor automatically. You do not need a local catalogue entry or a command. Watch the state above and inspect the actor when it becomes visible.");
         else
-            DrawOwner(run, view, signedIn, serverSessionPossible);
+            DrawOwner(run, view, signedIn, serverSessionPossible,
+                HumanUploadGate.Refusal(connectionState, connection.Service.SelfUserId));
 
         if (ImGui.CollapsingHeader("Recent test events"))
         {
@@ -78,7 +79,7 @@ internal sealed class AppearanceDebugPanel
         ImGui.Spacing();
     }
 
-    private void DrawOwner(HumanCatalogueRun run, AppearanceDebugSnapshot view, bool signedIn, bool serverSessionPossible)
+    private void DrawOwner(HumanCatalogueRun run, AppearanceDebugSnapshot view, bool signedIn, bool serverSessionPossible, string? uploadRefusal)
     {
         using (ImRaii.Disabled(view.ActionPending))
         {
@@ -101,6 +102,16 @@ internal sealed class AppearanceDebugPanel
         if (!validLabel) ImGui.TextWrapped(labelRefusal ?? "Choose a valid catalogue label.");
         ImGui.Checkbox("Include the entry's stored Customize+ profile", ref withProfile);
         ImGui.TextWrapped("Sharing uploads the selected stored entry and its included profile. File count and total blob count differ because the package also includes appearance metadata.");
+        // I1: Upload entry only uploads: the bundle stays private until Publish below in My appearances.
+        ImGui.TextUnformatted("Human look (normal catalogue)");
+        using (ImRaii.Disabled(view.ActionPending || uploadRefusal is not null || !view.SharedAvailable || !validLabel))
+        {
+            if (ImGui.Button("Upload entry")) Send(run, "upload");
+        }
+        if (uploadRefusal is not null)
+            ImGui.TextDisabled("Upload entry: " + uploadRefusal + ".");
+        else
+            ImGui.TextWrapped("Upload entry uploads the selected entry as a private human look. Press Refresh in My appearances, then Publish it there; place it from Actors.");
         if (!signedIn)
             ImGui.TextDisabled("Connect to the test server to share or control a shared actor.");
         using (ImRaii.Disabled(view.ActionPending || !signedIn || !view.SharedAvailable))

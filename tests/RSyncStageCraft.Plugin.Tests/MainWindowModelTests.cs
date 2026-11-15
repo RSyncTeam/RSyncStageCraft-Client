@@ -379,6 +379,31 @@ public sealed class MainWindowModelTests
         Assert.Equal("Furniture 0 · Lights 0 · Actors 0 of 8", SceneHere.Counts([], 8));
     }
 
+#if RSC_DEVELOPMENT
+    [Fact]
+    public void SceneHereListsTheScenesHumansAsActorsOwnedById()
+    {
+        var scene = TestLocations.SharedScene;
+        RscObjectId Id(int last) => new(new Guid($"00000000-0000-0000-0000-{last:D12}"));
+        var mine = new HumanActorState(Id(2), new ObjectRevision(1), Me, scene, new string('a', 64), new Vector3State(0, 0, 0), 0);
+        var theirs = new HumanActorState(Id(1), new ObjectRevision(1), Other, scene, new string('b', 64), new Vector3State(0, 0, 0), 0);
+
+        var humans = SceneHere.HumanRows([mine, theirs], Me, bundle => "Look " + bundle[..1], _ => null);
+
+        Assert.Equal(
+            new[]
+            {
+                new SceneHereRow(theirs.ObjectId, "Look b", SceneHere.HumanKind, "bob (only bob can change it)", MainTab.Actors),
+                new SceneHereRow(mine.ObjectId, "Look a", SceneHere.HumanKind, "Yours", MainTab.Actors),
+            },
+            humans);
+        // Humans count towards the actor maximum.
+        var here = TestLocations.Default;
+        var rows = SceneHere.Rows([Actor(Me, here)], here, Me, _ => "Chair", _ => "Goobbue", _ => null).Concat(humans).ToArray();
+        Assert.Equal("Furniture 0 · Lights 0 · Actors 3 of 8", SceneHere.Counts(rows, 8));
+    }
+
+#endif
     [Fact]
     public void RetryIsOfferedWhenAnyReportHasFailed()
     {

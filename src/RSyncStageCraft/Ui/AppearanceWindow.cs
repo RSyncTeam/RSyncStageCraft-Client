@@ -5,6 +5,9 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility.Raii;
 using RSyncStageCraft.Core.Appearance;
 using RSyncStageCraft.Core.Protocol;
+#if RSC_DEVELOPMENT
+using RSyncStageCraft.Core.Actors.Humans;
+#endif
 
 namespace RSyncStageCraft.Ui;
 
@@ -44,6 +47,8 @@ internal sealed class AppearanceWindow
     private readonly Action<string>? log;
 #if RSC_DEVELOPMENT
     private readonly AppearanceDebugPanel humanDebug = new();
+    // I1: each listed bundle's manifest format (immutable per bundle id), read with AllowHumanPackages.
+    private readonly Dictionary<ContentHash, int> formats = [];
 #endif
     private AppearanceGate allowed = new(true, true, []);
     // The message the current capture set (its review or refusal text), so
@@ -359,6 +364,16 @@ internal sealed class AppearanceWindow
             ImGui.TextUnformatted(Label(bundle));
             ImGui.SameLine();
             ImGui.TextDisabled($"by {OwnerLabel(bundle)} · {AppearanceCaptureText.Size(bundle.TotalBytes)}");
+#if RSC_DEVELOPMENT
+            // I1: a human look is for human actors; Make a Copy is not offered, with the reason.
+            if (HumanRow(bundle, self).CopyRefusal is { } copyRefusal)
+            {
+                ImGui.SameLine();
+                ImGui.TextColored(Waiting, HumanLookCatalogue.Kind);
+                ImGui.TextDisabled(copyRefusal);
+                continue;
+            }
+#endif
             // Only another member's published entry, and only while this
             // account's own id is known (fails closed otherwise).
             if (connection.AppearanceCopy is not { } copier || self is not { } user || bundle.Owner == user.Value || !bundle.Published)
@@ -432,6 +447,14 @@ internal sealed class AppearanceWindow
             ImGui.TextColored(Good, "published to the group");
         else
             ImGui.TextDisabled("private");
+#if RSC_DEVELOPMENT
+        var human = HumanRow(bundle, connection.Service.SelfUserId);
+        if (human.IsHumanLook)
+        {
+            ImGui.SameLine();
+            ImGui.TextColored(Waiting, HumanLookCatalogue.Kind);
+        }
+#endif
         ImGui.TextDisabled($"{AppearanceCaptureText.Size(bundle.TotalBytes)} · created {bundle.CreatedAt.ToLocalTime().ToString("g", CultureInfo.CurrentCulture)}");
 
         using var disabled = ImRaii.Disabled(Busy);
@@ -450,6 +473,13 @@ internal sealed class AppearanceWindow
             }
         }
         ImGui.SameLine();
+#if RSC_DEVELOPMENT
+        if (human.IsHumanLook)
+        {
+            DrawHumanLookOperations(authoring, human);
+            return;
+        }
+#endif
         if (ImGui.Button(bundle.Published ? "Unpublish" : "Publish to the group"))
         {
             var published = !bundle.Published;
@@ -474,6 +504,66 @@ internal sealed class AppearanceWindow
             confirmDelete = bundle.BundleId;
         }
     }
+
+#if RSC_DEVELOPMENT
+    /// <summary>
+    /// I1: an own human look's operations, each one request kind: Publish
+    /// (only Published: true), Unpublish (only Published: false; the look
+    /// stays), Delete (confirmed; the only delete). A 409 is shown as its
+    /// reason and nothing is retried. Use in Actors only chooses the look.
+    /// </summary>
+    private void DrawHumanLookOperations(AppearanceAuthoring authoring, HumanLookRow human)
+    {
+        var bundle = human.Bundle;
+        if (!bundle.Published)
+        {
+            if (ImGui.Button("Publish"))
+                Run("Publishing...", token => HumanLookCatalogue.PublishAsync(authoring.Client, bundle.BundleId, token),
+                    result => HumanLookDone(result, "Published to the group. It can now be placed from Actors."));
+        }
+        else if (ImGui.Button("Unpublish"))
+        {
+            Run("Unpublishing...", token => HumanLookCatalogue.UnpublishAsync(authoring.Client, bundle.BundleId, token),
+                result => HumanLookDone(result, "Unpublished. The look stays in your catalogue, private."));
+        }
+        ImGui.SameLine();
+        if (confirmDelete == bundle.BundleId)
+        {
+            if (ImGui.Button("Really delete"))
+            {
+                confirmDelete = null;
+                Run("Deleting...", token => HumanLookCatalogue.DeleteAsync(authoring.Client, bundle.BundleId, token),
+                    result => HumanLookDone(result, "Deleted."));
+            }
+            ImGui.SameLine();
+            if (ImGui.Button("Keep"))
+                confirmDelete = null;
+        }
+        else if (ImGui.Button("Delete"))
+        {
+            confirmDelete = bundle.BundleId;
+        }
+        if (!human.CanUseInActors)
+            return;
+        ImGui.SameLine();
+        if (ImGui.Button("Use in Actors"))
+        {
+            connection.HumanLooks.Choose(bundle.BundleId);
+            message = $"\"{HumanLookChoice.Name(human)}\" is chosen for Actors: open Actors, Human actors, and press Place human here.";
+        }
+    }
+
+    private void HumanLookDone(AppearanceTransferResult result, string success)
+    {
+        message = HumanLookCatalogue.Outcome(result, success);
+        refreshAfter = true;
+    }
+
+    /// <summary>I1: the bundle's classification from its recorded manifest format (unclassified while unread).</summary>
+    private HumanLookRow HumanRow(AppearanceBundleSummary bundle, RscUserId? self) =>
+        new(bundle, formats.TryGetValue(bundle.BundleId, out var format) ? format : null,
+            self is { IsValid: true } me && bundle.Owner == me.Value);
+#endif
 
     private string Label(AppearanceBundleSummary bundle)
     {
@@ -569,6 +659,24 @@ internal sealed class AppearanceWindow
             var usageRead = await authoring.Client.GetUsageAsync(token).ConfigureAwait(false);
             var list = await authoring.Client.ListBundlesAsync(token).ConfigureAwait(false);
             var counts = new Dictionary<ContentHash, int>();
+#if RSC_DEVELOPMENT
+            var read = new Dictionary<ContentHash, int>();
+            if (list.Result.Succeeded)
+            {
+                foreach (var bundle in list.Bundles.Where(bundle => !known.Contains(bundle.BundleId)))
+                {
+                    // I1: format-3 manifests are read too, only to classify human looks (the listing carries no format).
+                    var manifest = await authoring.Client.GetManifestAsync(bundle.BundleId, token, AppearanceManifestReadOptions.AllowHumanPackages)
+                        .ConfigureAwait(false);
+                    if (manifest.Manifest is { } current)
+                    {
+                        counts[bundle.BundleId] = current.Files.Count;
+                        read[bundle.BundleId] = current.FormatVersion;
+                    }
+                }
+            }
+            return (usageRead, list, counts, read);
+#else
             if (list.Result.Succeeded)
             {
                 foreach (var bundle in list.Bundles.Where(bundle => !known.Contains(bundle.BundleId)))
@@ -579,6 +687,7 @@ internal sealed class AppearanceWindow
                 }
             }
             return (usageRead, list, counts);
+#endif
         }, loaded =>
         {
             if (loaded.usageRead.Usage is { } current)
@@ -595,6 +704,14 @@ internal sealed class AppearanceWindow
                 fileCounts.Remove(stale);
             foreach (var (id, count) in loaded.counts)
                 fileCounts[id] = count;
+#if RSC_DEVELOPMENT
+            foreach (var stale in formats.Keys.Where(id => !present.Contains(id)).ToList())
+                formats.Remove(stale);
+            foreach (var (id, format) in loaded.read)
+                formats[id] = format;
+            var self = connection.Service.SelfUserId;
+            connection.HumanLooks.Update(bundles.Select(bundle => HumanRow(bundle, self)).ToArray());
+#endif
         }, keepMessage: true);
     }
 

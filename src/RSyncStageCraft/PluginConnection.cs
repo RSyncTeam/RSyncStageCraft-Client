@@ -12,6 +12,9 @@ using RSyncStageCraft.Core.Lights;
 using RSyncStageCraft.Core.Location;
 using RSyncStageCraft.Core.Protocol;
 using RSyncStageCraft.Core.Receiver.Ports;
+#if RSC_DEVELOPMENT
+using RSyncStageCraft.Core.Actors.Humans;
+#endif
 
 namespace RSyncStageCraft;
 
@@ -55,6 +58,15 @@ internal sealed class PluginConnection
     private readonly HumanCatalogueRun? hv5;
 
     internal HumanCatalogueRun? HumanAppearanceDebug => hv5;
+
+    /// <summary>I1: HV-6's run (senders and status), null unless composed.</summary>
+    internal HumanSharedActorRun? HumanShared => hv5?.Shared;
+
+    /// <summary>I1: the human actors' gizmo, Apply and Move to me; null unless HV-6 is composed.</summary>
+    internal HumanGizmoController? HumanGizmo { get; }
+
+    /// <summary>I1: the classified catalogue rows the Appearances and Actors tabs share (UI state only).</summary>
+    internal Ui.HumanLookChoice HumanLooks { get; } = new();
 #endif
 
     internal PluginConnection(
@@ -301,7 +313,8 @@ internal sealed class PluginConnection
             try
             {
                 var sharedServices = appearanceCache is not null && appearanceTransfer is not null
-                    ? new HumanSharedServices(appearanceTransfer, appearanceCache, Editor, () => Service.SelfUserId, () => location.Current?.Scene)
+                    ? new HumanSharedServices(appearanceTransfer, appearanceCache, Editor, () => Service.SelfUserId, () => location.Current?.Scene,
+                        () => Service.Status.State)
                     : null;
                 hv5 = new HumanCatalogueRun(pluginInterface, commands, framework, clientState, condition, objects, data, playerState,
                     paths.ConfigDirectory,
@@ -315,6 +328,11 @@ internal sealed class PluginConnection
                     humanHost = sharedHost;
                 else
                     log("RSC HV-6 not composed: appearances are unavailable.");
+                // I1: the human gizmo sends only through HV-6's run.
+                if (hv5.Shared is { } sharedRun)
+                    HumanGizmo = new HumanGizmoController(sharedRun.SendTransformAsync,
+                        objectId => Runtime.HumanActors.Read().Humans.FirstOrDefault(human => human.ObjectId == objectId),
+                        () => Service.SessionSerial);
             }
             catch (Exception exception)
             {

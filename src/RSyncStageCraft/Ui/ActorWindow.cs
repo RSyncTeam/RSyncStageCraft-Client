@@ -7,6 +7,9 @@ using RSyncStageCraft.Core.Connection;
 using RSyncStageCraft.Core.Furniture;
 using RSyncStageCraft.Core.Protocol;
 using RSyncStageCraft.Core.Receiver;
+#if RSC_DEVELOPMENT
+using RSyncStageCraft.Core.Actors.Humans;
+#endif
 
 namespace RSyncStageCraft.Ui;
 
@@ -42,6 +45,10 @@ internal sealed class ActorWindow
     private string? draftMessage;
     private volatile string? message;
     private int pending;
+#if RSC_DEVELOPMENT
+    // I1: shared human actors (Debug only).
+    private readonly HumanActorsSection humans;
+#endif
 
     internal ActorWindow(PluginConnection connection, Func<ClientPlace?> location, Func<PlayerPose?> pose)
     {
@@ -49,6 +56,9 @@ internal sealed class ActorWindow
         this.location = location;
         this.pose = pose;
         rows = connection.ActorCatalog.Entries.ToArray();
+#if RSC_DEVELOPMENT
+        humans = new HumanActorsSection(connection, pose);
+#endif
     }
 
     /// <summary>Draws the tab's content. The main window handles scrolling over scrub fields.</summary>
@@ -67,8 +77,19 @@ internal sealed class ActorWindow
         ImGui.Spacing();
         ImGui.Separator();
         DrawPlaced(connected, here);
+#if RSC_DEVELOPMENT
+        ImGui.Spacing();
+        ImGui.Separator();
+        humans.Draw(connected, here, CreaturesHere(here));
+#endif
         DrawNotDrawnLink();
     }
+
+#if RSC_DEVELOPMENT
+    /// <summary>I1: the creatures at this place, for the human place's coexistence check.</summary>
+    private int CreaturesHere(SceneLocation? here) =>
+        here is not { } place ? 0 : connection.Runtime.DesiredLocalObjects().OfType<ActorState>().Count(actor => actor.Location == place);
+#endif
 
     // ---- Catalogue -------------------------------------------------------
 
@@ -140,6 +161,11 @@ internal sealed class ActorWindow
 
         var blocked = PlaceBlock.Reason(connected, here is not null && pose() is not null, null,
             connection.Gizmo.View.CanEdit);
+#if RSC_DEVELOPMENT
+        // I1: no creature while a human actor is in this scene; nothing is sent (the server refuses it anyway).
+        var coexistence = blocked is null ? HumanCoexistence.CreaturePlaceRefusal(humans.Here(here).Count) : null;
+        blocked ??= coexistence;
+#endif
         using (ImRaii.Disabled(blocked is not null))
         {
             if (ImGui.Button("Place actor here"))
@@ -152,6 +178,10 @@ internal sealed class ActorWindow
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(blocked ??
                 $"Where you stand, facing your way, at scale 1. At most {ActorCapacityPolicy.ActiveMaximumActorsPerScene} actors per scene.");
+#if RSC_DEVELOPMENT
+        if (coexistence is not null)
+            ImGui.TextColored(Waiting, coexistence);
+#endif
     }
 
     // ---- Placed actors and properties ------------------------------------
@@ -202,7 +232,12 @@ internal sealed class ActorWindow
                     var owner = IsMine(actor, self) ? "yours" : $"owned by {OwnerLabel(actor)}";
                     if (ImGui.Selectable($"{NameOf(actor)}##row", isSelected, ImGuiSelectableFlags.None,
                             new Vector2(0, PlacedRow)))
+                    {
                         connection.Gizmo.Select(isSelected ? null : actor.ObjectId);
+#if RSC_DEVELOPMENT
+                        connection.HumanGizmo?.Select(null);
+#endif
+                    }
                     ImGui.SameLine();
                     ImGui.TextDisabled($"{detail}, {owner}");
                 }

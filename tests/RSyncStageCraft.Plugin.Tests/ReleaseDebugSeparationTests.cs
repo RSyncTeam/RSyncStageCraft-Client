@@ -860,6 +860,79 @@ public sealed class ReleaseDebugSeparationTests
         Assert.DoesNotContain(Plugin.CalledBy(InHv6Run), target => target.Name == "HoldBundleAsync");
     }
 
+    private static readonly string[] I1ClientTypes =
+    [
+        HumanPuppetNamespace + "HumanUploadGate", HumanPuppetNamespace + "HumanLookUploadStatus", HumanPuppetNamespace + "HumanLookUploadOutcome",
+        HumanPuppetNamespace + "HumanLookRow", HumanPuppetNamespace + "HumanLookCatalogue", HumanPuppetNamespace + "HumanCoexistence",
+        HumanPuppetNamespace + "HumanActorsHere", HumanPuppetNamespace + "HumanHostStatusKind", HumanPuppetNamespace + "HumanHostObjectStatus",
+        HumanPuppetNamespace + "HumanHostStatusSnapshot", HumanPuppetNamespace + "HumanHostStatusInputs", HumanPuppetNamespace + "HumanHostStatus",
+        HumanPuppetNamespace + "HumanGizmoPhase", HumanPuppetNamespace + "HumanGizmoView", HumanPuppetNamespace + "HumanGizmoController",
+        HumanPuppetNamespace + "HumanActorDraft", HumanPuppetNamespace + "HumanActorDraftApply",
+    ];
+
+    private static readonly string[] I1UiTypes =
+    [
+        "RSyncStageCraft.Ui.HumanActorsSection", "RSyncStageCraft.Ui.HumanGizmoOverlay", "RSyncStageCraft.Ui.HumanLookChoice",
+    ];
+
+    [Fact]
+    public void TheHumanActorsWorkflowExistsOnlyInDebug()
+    {
+        // I1: positive absence in Release, for the client helpers, the UI and the connection's members.
+        var client = typeof(RSyncStageCraft.Core.RSyncStageCraftRuntime).Assembly;
+        foreach (var type in I1ClientTypes)
+            Assert.Equal(Debug, client.GetType(type) is not null);
+        foreach (var type in I1UiTypes)
+            Assert.Equal(Debug, Plugin.HasType(type));
+        Assert.Equal(Debug, Plugin.HasMethod("RSyncStageCraft.PluginConnection", "get_HumanShared"));
+        Assert.Equal(Debug, Plugin.HasMethod("RSyncStageCraft.PluginConnection", "get_HumanGizmo"));
+        Assert.Equal(Debug, Plugin.HasMethod("RSyncStageCraft.PluginConnection", "get_HumanLooks"));
+        Assert.Equal(Debug, Plugin.HasField("RSyncStageCraft.Ui.ActorWindow", "humans"));
+        Assert.Equal(Debug, Plugin.HasField("RSyncStageCraft.Ui.AppearanceWindow", "formats"));
+        Assert.Equal(Debug, Plugin.HasField("RSyncStageCraft.Ui.PluginUi", "humanGizmoOverlay"));
+        Assert.Equal(Debug, Plugin.HasMethod(Hv6RunType, "PlaceLookAsync"));
+        Assert.Equal(Debug, Plugin.HasMethod(Hv6RunType, "get_HostStatus"));
+        foreach (var text in new[] { "Human actors (Debug)", "Place human here", "Upload entry", "Use in Actors", "Load my human looks" })
+            Assert.Equal(Debug, Plugin.UserStrings.Contains(text));
+        // Release keeps its upload path's default manifest read (format 1 only) and its unavailable human host.
+        if (!DebugBuild())
+            Assert.Empty(Plugin.ReferenceCallers(target => target.Name is "PlaceHumanAsync" or "SetHumanTransformAsync"));
+    }
+
+    [Fact]
+    public void TheHumanActorsUiSendsOnlyThroughTheHv6RunAndReadsNoGameOrProvider()
+    {
+        if (!DebugBuild()) return;
+        static bool InUi(MethodName caller) =>
+            I1UiTypes.Any(type => caller.Type.StartsWith(type, StringComparison.Ordinal)) ||
+            caller.Type.StartsWith("RSyncStageCraft.Ui.ActorWindow", StringComparison.Ordinal) ||
+            caller.Type.StartsWith("RSyncStageCraft.Ui.AppearanceWindow", StringComparison.Ordinal) ||
+            caller.Type.StartsWith("RSyncStageCraft.Ui.AppearanceDebugPanel", StringComparison.Ordinal) ||
+            caller.Type.StartsWith("RSyncStageCraft.Ui.SceneHereTab", StringComparison.Ordinal);
+        var calls = Plugin.CalledBy(InUi).ToArray();
+        // No human create or transform is sent from the UI itself (the HV-6 run is the only sender, as before).
+        Assert.DoesNotContain(calls, target => target.Name is "PlaceHumanAsync" or "SetHumanTransformAsync");
+        // No native, provider, baseline or capture read from the UI.
+        Assert.DoesNotContain(calls, target => target.Type == Hv1NativeType || target.Type == Hv1BaselineType ||
+            target.Type.StartsWith("Penumbra.", StringComparison.Ordinal) || target.Type.StartsWith("Glamourer.", StringComparison.Ordinal) ||
+            target.Type.StartsWith("CustomizePlus", StringComparison.Ordinal) ||
+            target.Name is "ActiveProfile" or "SkeletonBoneNames" or "GetStateJson" or "StateJson" or "ReadNow" or "CaptureAsync");
+        // The Actors tab's sends go through the run's three senders, and the gizmo is built only with the run's transform sender.
+        Assert.Contains(calls, target => target.Type == Hv6RunType && target.Name == "PlaceLookAsync");
+        Assert.Contains(calls, target => target.Type == Hv6RunType && target.Name == "DeleteHumanAsync");
+        Assert.Contains(Plugin.ReferenceCallers(target => target.Type == Hv6RunType && target.Name == "SendTransformAsync"),
+            caller => caller.Type == "RSyncStageCraft.PluginConnection" && caller.Name == ".ctor");
+        // The status snapshot is built from the host's own fields: no native or provider call in its builder.
+        var status = Plugin.CalledBy(caller => caller.Type == Hv6RunType && caller.Name == "PublishStatus").ToArray();
+        Assert.NotEmpty(status);
+        Assert.DoesNotContain(status, target => target.Type == Hv1NativeType || target.Type.StartsWith(HumanPuppetNamespace + "HumanActorPenumbra", StringComparison.Ordinal) ||
+            target.Type.StartsWith(HumanPuppetNamespace + "HumanActorGlamourer", StringComparison.Ordinal) ||
+            target.Type.StartsWith(HumanPuppetNamespace + "HumanActorCustomizePlus", StringComparison.Ordinal) ||
+            (target.Type == Hv1BaselineType && target.Name is not ("get_Phase" or "get_Stop" or "get_LiveCount")) ||
+            (target.Type == HumanPuppetNamespace + "HumanCatalogueHoldSet" && target.Name != "get_Active") ||
+            (target.Type == HumanPuppetNamespace + "HumanCatalogueSpawnSession") || target.Name == "ReadNow");
+    }
+
     [Fact]
     public void TheAppearanceDebugPanelAndItsStateAreAbsentFromRelease()
     {

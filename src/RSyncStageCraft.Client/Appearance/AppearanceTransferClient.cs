@@ -258,9 +258,12 @@ public sealed class AppearanceTransferClient : IDisposable
     /// bytes whose SHA-256 is <paramref name="bundleId"/> (for example to show
     /// whether an entry carries mod files). Downloads no blobs.
     /// </summary>
-    public async Task<AppearanceManifestRead> GetManifestAsync(ContentHash bundleId, CancellationToken cancellationToken = default) =>
+    /// <para>I1: <paramref name="readOptions"/> reads a format-3 human package
+    /// only when the caller opts in; the default reads format 1 only, as before.</para>
+    public async Task<AppearanceManifestRead> GetManifestAsync(ContentHash bundleId, CancellationToken cancellationToken = default,
+        AppearanceManifestReadOptions readOptions = AppearanceManifestReadOptions.FormatOneOnly) =>
         Prepare() is { } target
-            ? await ManifestAsync(target, bundleId, cancellationToken).ConfigureAwait(false)
+            ? await ManifestAsync(target, bundleId, cancellationToken, readOptions).ConfigureAwait(false)
             : new(new(AppearanceTransferStatus.Disabled));
 
     /// <summary>

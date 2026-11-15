@@ -1,0 +1,164 @@
+#if RSC_DEVELOPMENT
+using RSyncStageCraft.Core.Location;
+using RSyncStageCraft.Core.Protocol;
+using RSyncStageCraft.Core.Receiver;
+
+namespace RSyncStageCraft.Core.Actors.Humans;
+
+// I1 (Debug only): what the Actors tab needs to list, place and describe
+// shared human actors. Plain values only: nothing here reads the game, a
+// provider or the network, and nothing changes the human host's sequence.
+
+/// <summary>
+/// I1: the client-side coexistence checks. They only save a request and
+/// show a reason; the server's serialized refusals are authoritative.
+/// </summary>
+public static class HumanCoexistence
+{
+    public const string HumanAlreadyHere = "A human actor is already in this scene (at most 1 per scene).";
+    public const string CreaturesHere = "Creatures are in this scene; a human actor and creatures cannot share a scene.";
+    public const string HumanHere = "A human actor is in this scene; creatures cannot be placed while it is here.";
+
+    /// <summary>Why a human place is refused here before anything is sent; null when it may be sent.</summary>
+    public static string? HumanPlaceRefusal(int humansHere, int creaturesHere)
+    {
+        if (humansHere >= HumanActorLimits.MaximumHumansPerScene)
+            return HumanAlreadyHere;
+        return creaturesHere > 0 ? CreaturesHere : null;
+    }
+
+    /// <summary>Why a creature place is refused here before anything is sent; null when the existing rules decide.</summary>
+    public static string? CreaturePlaceRefusal(int humansHere) => humansHere > 0 ? HumanHere : null;
+}
+
+/// <summary>I1: the shared humans of one scene, and who may edit them.</summary>
+public static class HumanActorsHere
+{
+    /// <summary>The desired humans in the scene of <paramref name="here"/>, in object-id order (the host's own scene rule); none when the place is unknown.</summary>
+    public static IReadOnlyList<HumanActorState> In(HumanActorDesiredView desired, SceneLocation? here)
+    {
+        ArgumentNullException.ThrowIfNull(desired);
+        if (here is not { IsValid: true } place || LocationScenes.SceneFor(place) is not { } scene)
+            return [];
+        return desired.Humans.Where(human => human.SceneId == scene).OrderBy(human => human.ObjectId.Value).ToArray();
+    }
+
+    /// <summary>Editable strictly by stable id: only the owner.</summary>
+    public static bool IsEditableBy(HumanActorState human, RscUserId? self) =>
+        self is { } me && me.IsValid && human.OwnerId == me;
+
+    /// <summary>The owner's label: a display name if one is known, otherwise the stable id (S2: humans get no name annotation).</summary>
+    public static string OwnerLabel(HumanActorState human, Func<RscUserId, string?> nameOf)
+    {
+        ArgumentNullException.ThrowIfNull(human);
+        ArgumentNullException.ThrowIfNull(nameOf);
+        return nameOf(human.OwnerId) ?? human.OwnerId.Value;
+    }
+}
+
+/// <summary>I1: what the human host reports for one desired human of the current scene.</summary>
+public enum HumanHostStatusKind
+{
+    /// <summary>Not being drawn yet, with the host's reason.</summary>
+    Waiting,
+    /// <summary>Fetching and checking the look; nothing is created yet.</summary>
+    Preparing,
+    /// <summary>Spawned and being confirmed, hidden.</summary>
+    Confirming,
+    Visible,
+    /// <summary>The host latched a STOP for it.</summary>
+    Stopped,
+    /// <summary>It was drawn and the host's per-tick scene check removed it.</summary>
+    Removed,
+}
+
+public sealed record HumanHostObjectStatus(RscObjectId ObjectId, HumanHostStatusKind Kind, string? Reason);
+
+/// <summary>
+/// I1: one immutable observation of the human host, published whole by the
+/// host on its tick and read by the UI (never a native or provider read).
+/// </summary>
+public sealed record HumanHostStatusSnapshot(IReadOnlyList<HumanHostObjectStatus> Objects)
+{
+    public static readonly HumanHostStatusSnapshot Empty = new([]);
+
+    public HumanHostObjectStatus? Find(RscObjectId objectId) => Objects.FirstOrDefault(status => status.ObjectId == objectId);
+
+    public bool Same(HumanHostStatusSnapshot other) => other is not null && Objects.SequenceEqual(other.Objects);
+}
+
+/// <summary>
+/// I1: the host's existing state at the end of one tick, as values. Every
+/// member is state the host already keeps; nothing is read for it.
+/// </summary>
+public sealed record HumanHostStatusInputs(
+    IReadOnlyList<RscObjectId> DesiredHere,
+    string? SceneExit,
+    RscObjectId? Target,
+    RscObjectId? Followed,
+    bool FollowedStarted,
+    HumanActorPhase Phase,
+    IReadOnlyDictionary<RscObjectId, string> Refused,
+    IReadOnlyDictionary<RscObjectId, string> Removed,
+    string? Stop,
+    bool CleanupPending);
+
+/// <summary>I1: the host's status, per desired human of the current scene, and its notice.</summary>
+public static class HumanHostStatus
+{
+    public const string StoppedPrefix = "stopped at ";
+    public const string AnotherFirst = "another shared human in this scene is drawn first";
+    public const string CleanupFinishing = "the previous shared human's cleanup is finishing";
+    public const string AboutToPrepare = "it is about to be prepared";
+    public const string NoStatus = "Waiting for this client's human host status.";
+    public const string HostUnavailable = "Human actors are not drawn on this client: the human host is unavailable.";
+
+    public static HumanHostStatusSnapshot Build(HumanHostStatusInputs inputs)
+    {
+        ArgumentNullException.ThrowIfNull(inputs);
+        var objects = new List<HumanHostObjectStatus>(inputs.DesiredHere.Count);
+        foreach (var id in inputs.DesiredHere)
+            objects.Add(Of(inputs, id));
+        return new(objects.ToArray());
+    }
+
+    private static HumanHostObjectStatus Of(HumanHostStatusInputs inputs, RscObjectId id)
+    {
+        if (inputs.Followed == id)
+        {
+            if (!inputs.FollowedStarted)
+                return new(id, HumanHostStatusKind.Preparing, null);
+            return new(id, inputs.Phase == HumanActorPhase.Visible ? HumanHostStatusKind.Visible : HumanHostStatusKind.Confirming, null);
+        }
+        if (inputs.Refused.TryGetValue(id, out var refusal))
+            return refusal.StartsWith(StoppedPrefix, StringComparison.Ordinal)
+                ? new(id, HumanHostStatusKind.Stopped, inputs.Stop ?? refusal[StoppedPrefix.Length..])
+                : new(id, HumanHostStatusKind.Waiting, refusal);
+        if (inputs.SceneExit is { } exit)
+            return inputs.Removed.TryGetValue(id, out var removed)
+                ? new(id, HumanHostStatusKind.Removed, removed)
+                : new(id, HumanHostStatusKind.Waiting, exit);
+        if (inputs.Target != id)
+            return new(id, HumanHostStatusKind.Waiting, AnotherFirst);
+        return new(id, HumanHostStatusKind.Waiting, inputs.CleanupPending ? CleanupFinishing : AboutToPrepare);
+    }
+
+    /// <summary>
+    /// The notice on a human row: what the host reported, and nothing else. A
+    /// human absent from the snapshot is waiting for the host's status; it is
+    /// never shown as not drawn on that account alone.
+    /// </summary>
+    public static string Notice(HumanHostObjectStatus? status) => status is null ? NoStatus : status.Kind switch
+    {
+        HumanHostStatusKind.Waiting => $"Waiting: {Trim(status.Reason) ?? "no reason reported"}.",
+        HumanHostStatusKind.Preparing => "Preparing: fetching and checking the look (nothing is drawn yet).",
+        HumanHostStatusKind.Confirming => "Spawning and confirming (hidden until every check holds).",
+        HumanHostStatusKind.Visible => "Visible on this client.",
+        HumanHostStatusKind.Stopped => $"Stopped: {Trim(status.Reason) ?? "a STOP was latched"}. Nothing is retried until unload; copy the test report.",
+        HumanHostStatusKind.Removed => $"Removed by this client's scene check: {Trim(status.Reason) ?? "no reason reported"}.",
+        _ => NoStatus,
+    };
+
+    private static string? Trim(string? text) => text is { Length: > 0 } ? text.TrimEnd('.') : null;
+}
+#endif

@@ -561,6 +561,9 @@ public enum HumanSharedStep
     Move,
     Remove,
     Status,
+
+    /// <summary>I1: uploads the entry's package as an own, private bundle; never publishes.</summary>
+    Upload,
 }
 
 /// <summary>
@@ -568,7 +571,8 @@ public enum HumanSharedStep
 /// and <c>place-shared</c> name one of the sender's own local entries by its
 /// label (the bundle id is derived from it, never typed), with the optional
 /// <c> with-customize+</c> suffix; <c>move-shared</c>, <c>remove-shared</c> and
-/// <c>shared-status</c> take nothing.
+/// <c>shared-status</c> take nothing. I1: <c>upload</c> names an entry the
+/// same way and only uploads it (the bundle stays private).
 /// </summary>
 public static class HumanSharedCommand
 {
@@ -578,6 +582,7 @@ public static class HumanSharedCommand
     public const string MoveVerb = "move-shared";
     public const string RemoveVerb = "remove-shared";
     public const string StatusVerb = "shared-status";
+    public const string UploadVerb = "upload";
 
     public static HumanSharedStep TryParse(string? step, out string label, out bool withProfile)
     {
@@ -594,7 +599,8 @@ public static class HumanSharedCommand
             case StatusVerb:
                 return HumanSharedStep.Status;
         }
-        foreach (var (verb, kind) in new[] { (ShareVerb, HumanSharedStep.Share), (UnshareVerb, HumanSharedStep.Unshare), (PlaceVerb, HumanSharedStep.Place) })
+        foreach (var (verb, kind) in new[] { (ShareVerb, HumanSharedStep.Share), (UnshareVerb, HumanSharedStep.Unshare), (PlaceVerb, HumanSharedStep.Place),
+                     (UploadVerb, HumanSharedStep.Upload) })
         {
             var lead = verb + " ";
             if (!step.StartsWith(lead, StringComparison.Ordinal))

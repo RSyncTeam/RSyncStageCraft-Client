@@ -51,6 +51,14 @@ internal sealed class SceneHereTab
                 FurnitureName,
                 ActorName,
                 connection.Service.OwnerDisplayName);
+#if RSC_DEVELOPMENT
+            // I1: shared human actors, by the host's scene rule.
+            rows = rows.Concat(SceneHere.HumanRows(
+                Core.Actors.Humans.HumanActorsHere.In(connection.Runtime.HumanActors.Read(), place),
+                connection.Service.SelfUserId,
+                connection.HumanLooks.NameOf,
+                connection.Service.OwnerDisplayName)).ToArray();
+#endif
             ImGui.TextDisabled(SceneHere.Counts(rows, ActorCapacityPolicy.ActiveMaximumActorsPerScene));
             DrawRows(rows);
         }

@@ -86,7 +86,22 @@ internal sealed class FakeAppearanceService(long quotaBytes = long.MaxValue, int
     public void ClearRequests()
     {
         lock (gate)
+        {
             requests.Clear();
+            edits.Clear();
+        }
+    }
+
+    private readonly List<(string Account, string BundleId, string Body)> edits = [];
+
+    /// <summary>I1, test-only: every metadata edit (PATCH) as received, with its exact JSON body.</summary>
+    public IReadOnlyList<(string Account, string BundleId, string Body)> Edits
+    {
+        get
+        {
+            lock (gate)
+                return [.. edits];
+        }
     }
 
     /// <summary>A well-formed key for <paramref name="user"/> (the same every time); the account joins the group.</summary>
@@ -264,6 +279,8 @@ internal sealed class FakeAppearanceService(long quotaBytes = long.MaxValue, int
 
     private HttpResponseMessage Edit(string account, string id, byte[] body)
     {
+        lock (gate)
+            edits.Add((account, id, Encoding.UTF8.GetString(body)));
         JsonElement edit;
         try
         {

@@ -21,6 +21,10 @@ internal sealed class PluginUi : IDisposable
     private readonly PluginMainWindow mainWindow;
     private readonly MainWindowNavigation navigation;
     private readonly FurnitureGizmoOverlay gizmoOverlay;
+#if RSC_DEVELOPMENT
+    // I1: the human actors' gizmo (Debug only).
+    private readonly HumanGizmoOverlay humanGizmoOverlay;
+#endif
     private readonly FurnitureLoadingIndicator loadingIndicator;
     private readonly DependencyChangeRefreshGate dependencyChanges;
     private readonly PluginConnection connection;
@@ -52,7 +56,17 @@ internal sealed class PluginUi : IDisposable
             observations,
             () => DalamudOptionalHostMetadataProbe.Observe(pluginInterface),
             log);
+#if RSC_DEVELOPMENT
+        // I1: clearing the selection (leaving the tab, closing) clears the human's too.
+        navigation = new MainWindowNavigation(objectId =>
+        {
+            connection.Gizmo.Select(objectId);
+            if (objectId is null)
+                connection.HumanGizmo?.Select(null);
+        });
+#else
         navigation = new MainWindowNavigation(connection.Gizmo.Select);
+#endif
         mainWindow = new PluginMainWindow(
             status,
             connection,
@@ -70,6 +84,9 @@ internal sealed class PluginUi : IDisposable
                 return AppearanceGate.From(status.Dependencies);
             }, log));
         gizmoOverlay = new FurnitureGizmoOverlay(connection, () => navigation.GizmoVisible(mainWindow.IsOpen));
+#if RSC_DEVELOPMENT
+        humanGizmoOverlay = new HumanGizmoOverlay(connection, () => navigation.GizmoVisible(mainWindow.IsOpen) && navigation.Current == MainTab.Actors);
+#endif
         loadingIndicator = new FurnitureLoadingIndicator(connection, location);
         dependencyChanges = new DependencyChangeRefreshGate(observations);
         windows.AddWindow(mainWindow);
@@ -122,6 +139,17 @@ internal sealed class PluginUi : IDisposable
             // The overlay must never take the plugin's windows down with it.
             connection.Gizmo.Cancel("The gizmo hit an error; the move was discarded.");
         }
+#if RSC_DEVELOPMENT
+        try
+        {
+            humanGizmoOverlay.Draw();
+        }
+        catch (Exception)
+        {
+            // Never take the plugin's windows down; a drag in progress is discarded (nothing is sent).
+            humanGizmoOverlay.Cancel("The gizmo hit an error; the move was discarded.");
+        }
+#endif
         try
         {
             loadingIndicator.Draw();

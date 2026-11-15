@@ -168,7 +168,7 @@ internal sealed unsafe class FurnitureGizmoOverlay
     }
 
     /// <summary>Izzy-style null checks on every pointer; Stagehand's math on the values.</summary>
-    private static bool TryReadCamera(out GizmoCamera camera)
+    internal static bool TryReadCamera(out GizmoCamera camera)
     {
         camera = default;
         try

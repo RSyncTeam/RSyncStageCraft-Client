@@ -1,4 +1,5 @@
 #if RSC_DEVELOPMENT
+using System.Numerics;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using RSyncStageCraft.Adapters;
@@ -13,13 +14,17 @@ using RSyncStageCraft.Core.Receiver;
 
 namespace RSyncStageCraft;
 
-/// <summary>What HV-6 needs from the connection: the appearance transfer and cache, the object sends, the account and the place.</summary>
+/// <summary>
+/// What HV-6 needs from the connection: the appearance transfer and cache, the object sends, the account and the place.
+/// I1: the connection state, for the Upload entry gate (SyncReady); unknown is treated as not SyncReady.
+/// </summary>
 internal sealed record HumanSharedServices(
     AppearanceTransferClient Transfer,
     AppearanceBlobCache Cache,
     FurnitureEditor Editor,
     Func<RscUserId?> Self,
-    Func<SceneLocation?> Here);
+    Func<SceneLocation?> Here,
+    Func<ServerConnectionState>? State = null);
 
 /// <summary>
 /// HV-6 only: the shared human actor's connected host and its steps, a Debug
@@ -44,6 +49,12 @@ internal sealed record HumanSharedServices(
 /// <c>shared-status</c>. A local entry is read only; its package is a
 /// format-3 bundle; placement, editing and removal are the bundle owner's
 /// only (the server checks).</item>
+/// <item>I1: <c>upload</c> uploads an entry's package as an own, private
+/// bundle (never published); the Actors tab places, moves and deletes
+/// through this run's senders; and each tick ends by publishing an
+/// immutable status snapshot (<see cref="HostStatus"/>) built only from the
+/// state above. None of these changes the spawn, confirmation or cleanup
+/// sequence.</item>
 /// </list>
 /// Its records go to the Dalamud log with no name, address, path, key, full
 /// hash or receipt: objects and bundles by their first 8 hex characters only.
@@ -74,6 +85,9 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     private readonly object gate = new();
     private readonly CancellationTokenSource stopping = new();
     private readonly Dictionary<RscObjectId, string> refused = [];
+    // I1: humans this host drew and removed for the scene rule, while that rule still holds (status only).
+    private readonly Dictionary<RscObjectId, string> removed = [];
+    private HumanHostStatusSnapshot hostStatus = HumanHostStatusSnapshot.Empty;
     private HumanActorDesiredView latest = HumanActorDesiredView.Empty;
     private Tracked? current;
     private (RscObjectId ObjectId, HumanCatalogueSpawnReady Ready)? prepared;
@@ -151,6 +165,9 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     public int LiveCount => baseline.LiveCount;
 
     internal string? StopReason => baseline.Stop;
+
+    /// <summary>I1: the last published per-object status (any thread; an immutable snapshot, never a native or provider read).</summary>
+    internal HumanHostStatusSnapshot HostStatus => Volatile.Read(ref hostStatus);
     internal bool CommandRunning { get { lock (gate) return command is { IsCompleted: false }; } }
 
     /// <summary>True while a shared human is followed, prepared or drawn, or any hold is active or retained (a capture or an HV-5 spawn is then refused).</summary>
@@ -195,10 +212,17 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             Refuse(refusal.ObjectId, refusal.Refusal);
         Report(exit, target);
 
+        if (exit is null)
+            removed.Clear();
         if (current is { } followed)
         {
             if (target is null || target.ObjectId != followed.State.ObjectId)
+            {
+                // I1, status only: a drawn human removed by the scene rule is reported as removed while the rule holds.
+                if (followed.Started && target is null && exit is not null)
+                    removed[followed.State.ObjectId] = exit;
                 Drop(followed, target is null && exit is not null ? exit : "it is no longer shared in this scene");
+            }
             else if (followed.Started && baseline.LiveCount == 0)
                 EndedByItself(followed);
         }
@@ -216,6 +240,30 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             Follow(shown, target);
         baseline.OnFrameworkUpdate();
         session.Settle();
+        PublishStatus(desired, exit, target);
+    }
+
+    /// <summary>
+    /// I1, game thread, last in the tick: the per-object status of the
+    /// current scene's desired humans, from the host's own fields only,
+    /// published whole when it changed.
+    /// </summary>
+    private void PublishStatus(HumanActorDesiredView desired, string? exit, HumanActorState? target)
+    {
+        var here = HumanActorsHere.In(desired, services.Here());
+        var ids = here.Select(human => human.ObjectId).ToHashSet();
+        foreach (var gone in removed.Keys.Where(id => !ids.Contains(id)).ToArray())
+            removed.Remove(gone);
+        Tracked? followed;
+        lock (gate)
+            followed = current;
+        // Built synchronously here: the snapshot keeps none of these collections.
+        var built = HumanHostStatus.Build(new HumanHostStatusInputs(
+            here.Select(human => human.ObjectId).ToArray(), exit, target?.ObjectId, followed?.State.ObjectId, followed?.Started == true,
+            baseline.Phase, refused, removed, baseline.Stop,
+            holds.Active > 0 || baseline.LiveCount != 0));
+        if (!built.Same(Volatile.Read(ref hostStatus)))
+            Volatile.Write(ref hostStatus, built);
     }
 
     /// <summary>Game thread: one HV-6 step, routed here by <c>/rschv5</c>.</summary>
@@ -239,6 +287,13 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
                 return;
             }
         }
+        // I1: Upload entry is gated on SyncReady and a signed-in account, before any request.
+        if (step == HumanSharedStep.Upload &&
+            HumanUploadGate.Refusal(services.State?.Invoke() ?? ServerConnectionState.Disabled, services.Self()) is { } gateRefusal)
+        {
+            log(LogPrefix + $"upload refused: {gateRefusal}. Nothing was uploaded.");
+            return;
+        }
         if (services.Self() is not { } self)
         {
             log(LogPrefix + "refused: not signed in to the RSC server.");
@@ -248,6 +303,12 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         Task? task = null;
         switch (step)
         {
+            case HumanSharedStep.Upload:
+            {
+                var running = versions();
+                task = Task.Run(() => UploadAsync(label, withProfile, self, running, token), token);
+                break;
+            }
             case HumanSharedStep.Share:
             case HumanSharedStep.Unshare:
             {
@@ -363,6 +424,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             if (subscribed)
                 pluginInterface.ActivePluginsChanged -= OnActivePluginsChanged;
             subscribed = false;
+            Volatile.Write(ref hostStatus, HumanHostStatusSnapshot.Empty);
         }
     }
 
@@ -645,6 +707,67 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         {
             Say($"share failed ({exception.GetType().Name}); nothing was published.");
         }
+    }
+
+    /// <summary>I1: Upload entry: the entry's package as an own bundle, private; never published.</summary>
+    private async Task UploadAsync(string label, bool withProfile, RscUserId self, HumanCatalogueVersions running, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (Package(label, withProfile, self, running, out var refusal) is not { } package)
+            {
+                Say($"upload refused: {refusal}. Nothing was uploaded.");
+                return;
+            }
+            var name = HumanCatalogueLabel.Normalize(label, out _) ?? label.Trim();
+            Say((await HumanLookCatalogue.UploadAsync(package, name, self, store(), services.Cache, services.Transfer, cancellationToken)
+                .ConfigureAwait(false)).Line);
+        }
+        catch (OperationCanceledException)
+        {
+            Say("upload cancelled; nothing was published.");
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            Say($"upload failed ({exception.GetType().Name}); nothing was published.");
+        }
+    }
+
+    /// <summary>
+    /// I1, the Actors tab's place: one human create from an own, published,
+    /// format-3 bundle (the server checks the bundle, the capacity and the
+    /// scene's mixing rule). Logged like the console steps.
+    /// </summary>
+    internal async Task<ServerCommandResult> PlaceLookAsync(SceneLocation? here, string bundleId, Vector3 position, float yaw)
+    {
+        if (shutDown)
+            return new ServerCommandResult(ServerCommandStatus.Invalid, Detail: "The plugin is unloading.");
+        var result = await services.Editor.PlaceHumanAsync(here, bundleId, position, yaw, stopping.Token).ConfigureAwait(false);
+        var bundle = bundleId is { Length: >= 8 } ? bundleId[..8] : "?";
+        Say(result.Completed ? $"place (Actors): placed a shared human from bundle {bundle}." : $"place (Actors) refused: {Describe(result)}.");
+        return result;
+    }
+
+    /// <summary>I1, the Actors tab's Apply, Move to me and gizmo: one human transform update from the shown revision.</summary>
+    internal async Task<ServerCommandResult> SendTransformAsync(HumanActorState basis, Vector3 position, float yaw)
+    {
+        ArgumentNullException.ThrowIfNull(basis);
+        if (shutDown)
+            return new ServerCommandResult(ServerCommandStatus.Invalid, Detail: "The plugin is unloading.");
+        var result = await services.Editor.SetHumanTransformAsync(basis, position, yaw, stopping.Token).ConfigureAwait(false);
+        Say(result.Completed ? $"move (Actors): shared human {ShortId(basis.ObjectId)} done." : $"move (Actors) refused: {Describe(result)}.");
+        return result;
+    }
+
+    /// <summary>I1, the Actors tab's Delete: the human actor only (its look stays in the catalogue).</summary>
+    internal async Task<ServerCommandResult> DeleteHumanAsync(HumanActorState human)
+    {
+        ArgumentNullException.ThrowIfNull(human);
+        if (shutDown)
+            return new ServerCommandResult(ServerCommandStatus.Invalid, Detail: "The plugin is unloading.");
+        var result = await services.Editor.DeleteAsync(human, stopping.Token).ConfigureAwait(false);
+        Say(result.Completed ? $"remove (Actors): shared human {ShortId(human.ObjectId)} done." : $"remove (Actors) refused: {Describe(result)}.");
+        return result;
     }
 
     private async Task UnshareAsync(string label, bool withProfile, RscUserId self, HumanCatalogueVersions running, CancellationToken cancellationToken)

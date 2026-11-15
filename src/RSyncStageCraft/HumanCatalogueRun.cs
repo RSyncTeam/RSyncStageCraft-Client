@@ -178,6 +178,9 @@ internal sealed class HumanCatalogueRun
     /// <summary>HV-6's shared human host, ticked by the connection with the desired shared humans; null when HV-6 is not composed.</summary>
     internal IHumanActorHostPort? SharedHost => shared;
 
+    /// <summary>I1: the same HV-6 run, for the Actors tab's senders and its status snapshot; null when HV-6 is not composed.</summary>
+    internal HumanSharedActorRun? Shared => shared;
+
     /// <summary>Game thread, every framework update: the pending step, if any, then the spawn's draw steps.</summary>
     internal void Tick()
     {

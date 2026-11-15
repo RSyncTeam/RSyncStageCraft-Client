@@ -3,6 +3,9 @@ using RSyncStageCraft.Core.Dependencies;
 using RSyncStageCraft.Core.Furniture;
 using RSyncStageCraft.Core.Protocol;
 using RSyncStageCraft.Core.Receiver;
+#if RSC_DEVELOPMENT
+using RSyncStageCraft.Core.Actors.Humans;
+#endif
 
 namespace RSyncStageCraft.Ui;
 
@@ -236,6 +239,18 @@ internal static class SceneOwnership
         return $"{label} (only {label} can change it)";
     }
 
+#if RSC_DEVELOPMENT
+    /// <summary>I1: a shared human, by its owner's id (S2: no name annotation for humans).</summary>
+    internal static string ForHuman(HumanActorState human, RscUserId? self, Func<RscUserId, string?> nameOf)
+    {
+        ArgumentNullException.ThrowIfNull(human);
+        if (HumanActorsHere.IsEditableBy(human, self))
+            return "Yours";
+        var label = HumanActorsHere.OwnerLabel(human, nameOf);
+        return $"{label} (only {label} can change it)";
+    }
+#endif
+
     internal static string ForShared(RscUserId creator, RscUserId? self) =>
         self is not { } me || !me.IsValid
             ? "Shared"
@@ -258,6 +273,21 @@ internal static class SceneHere
     internal const string FurnitureKind = "Furniture";
     internal const string LightKind = "Light";
     internal const string ActorKind = "Actor";
+#if RSC_DEVELOPMENT
+    internal const string HumanKind = "Human actor";
+
+    /// <summary>I1: the scene's shared humans (already the current scene's, in object order), after the other rows.</summary>
+    internal static IReadOnlyList<SceneHereRow> HumanRows(
+        IReadOnlyList<HumanActorState> humans,
+        RscUserId? self,
+        Func<string, string> lookName,
+        Func<RscUserId, string?> ownerName) =>
+        humans
+            .OrderBy(human => human.ObjectId.Value)
+            .Select(human => new SceneHereRow(human.ObjectId, lookName(human.AppearanceBundleId), HumanKind,
+                SceneOwnership.ForHuman(human, self, ownerName), MainTab.Actors))
+            .ToArray();
+#endif
 
     /// <summary>Furniture, then lights, then actors, each in object order.</summary>
     internal static IReadOnlyList<SceneHereRow> Rows(
@@ -287,7 +317,14 @@ internal static class SceneHere
     internal static string Counts(IReadOnlyList<SceneHereRow> rows, int maximumActors) =>
         $"Furniture {rows.Count(row => row.Kind == FurnitureKind)} · " +
         $"Lights {rows.Count(row => row.Kind == LightKind)} · " +
-        $"Actors {rows.Count(row => row.Kind == ActorKind)} of {maximumActors}";
+        $"Actors {rows.Count(row => IsActor(row.Kind))} of {maximumActors}";
+
+    // Humans count towards the actor maximum (Debug only: a Release build lists none).
+#if RSC_DEVELOPMENT
+    private static bool IsActor(string kind) => kind is ActorKind or HumanKind;
+#else
+    private static bool IsActor(string kind) => kind == ActorKind;
+#endif
 
     /// <summary>Retry is offered when any furniture, light or actor report has failed.</summary>
     internal static bool OffersRetry(IReadOnlyList<FurnitureUnsupportedReport> reports) =>

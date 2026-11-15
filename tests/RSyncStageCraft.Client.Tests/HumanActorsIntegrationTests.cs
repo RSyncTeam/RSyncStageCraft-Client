@@ -1,0 +1,582 @@
+#if RSC_DEVELOPMENT
+using System.Net;
+using System.Numerics;
+using System.Text;
+using System.Text.Json;
+using RSyncStageCraft.Core.Actors;
+using RSyncStageCraft.Core.Actors.Humans;
+using RSyncStageCraft.Core.Appearance;
+using RSyncStageCraft.Core.Connection;
+using RSyncStageCraft.Core.Furniture;
+using RSyncStageCraft.Core.Location;
+using RSyncStageCraft.Core.Protocol;
+using RSyncStageCraft.Core.Receiver;
+
+namespace RSyncStageCraft.Tests;
+
+/// <summary>
+/// I1: human actors in the normal workflow, minus the game. The catalogue
+/// operations against the in-memory appearance service (each one request
+/// kind; Upload never publishes; identical content keeps its metadata; a 409
+/// is shown as its reason, with no retry), the Upload entry gate, the
+/// manifest classification, the coexistence checks, the host's status
+/// snapshot and notices, the human gizmo and the typed draft. Synthetic data
+/// only: no game, no IPC, no owner data.
+/// </summary>
+public sealed class HumanActorsIntegrationTests : IDisposable
+{
+    private static readonly RscUserId PlayerA = new("player-a");
+    private static readonly RscUserId PlayerB = new("player-b");
+    private readonly List<string> folders = [];
+
+    public void Dispose()
+    {
+        foreach (var folder in folders)
+        {
+            try
+            {
+                Directory.Delete(folder, recursive: true);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+    }
+
+    private string Folder(string name)
+    {
+        var path = Path.Combine(Path.GetTempPath(), "rsc-i1", Guid.NewGuid().ToString("N"), name);
+        Directory.CreateDirectory(path);
+        folders.Add(Path.GetDirectoryName(path)!);
+        return path;
+    }
+
+    private sealed record Owner(HumanCatalogueStore Store, HumanSharedPackage Package, AppearanceBlobCache Cache, AppearanceTransferClient Transfer) : IDisposable
+    {
+        public void Dispose() => Transfer.Dispose();
+    }
+
+    private Owner NewOwner(FakeAppearanceService service)
+    {
+        var fixture = HumanCatalogueFixture.Create(swap: false);
+        folders.Add(fixture.Folder);
+        var store = new HumanCatalogueStore(fixture.Root);
+        var entry = store.FindEntry(HumanCatalogueFixture.Label, out var unknown) ?? throw new InvalidOperationException(unknown);
+        var package = HumanSharedPackageBuilder.Build(entry, PlayerA, withProfile: false, HumanCatalogueFixture.Versions, out var refusal)
+            ?? throw new InvalidOperationException(refusal);
+        var cache = new AppearanceBlobCache(Folder("a-cache"));
+        return new(store, package, cache, new AppearanceTransferClient(() => service.Settings(PlayerA.Value), cache, null, service));
+    }
+
+    private static Task<HumanLookUploadOutcome> Upload(Owner owner) =>
+        HumanLookCatalogue.UploadAsync(owner.Package, HumanCatalogueFixture.Label, PlayerA, owner.Store, owner.Cache, owner.Transfer, CancellationToken.None);
+
+    private static async Task<AppearanceBundleSummary> Listed(Owner owner)
+    {
+        var list = await owner.Transfer.ListBundlesAsync();
+        return Assert.Single(list.Bundles, bundle => bundle.BundleId == owner.Package.Manifest.BundleId);
+    }
+
+    private static IReadOnlyList<string> EditMembers(string body)
+    {
+        using var document = JsonDocument.Parse(body);
+        return document.RootElement.EnumerateObject().Select(property => $"{property.Name}={property.Value}").ToArray();
+    }
+
+    private static bool IsDelete(string request) => request.StartsWith("DELETE ", StringComparison.Ordinal);
+
+    // ---- The Upload entry gate ------------------------------------------------
+
+    [Theory]
+    [InlineData(ServerConnectionState.Disabled)]
+    [InlineData(ServerConnectionState.NotConfigured)]
+    [InlineData(ServerConnectionState.WaitingForDependencies)]
+    [InlineData(ServerConnectionState.Connecting)]
+    [InlineData(ServerConnectionState.Syncing)]
+    [InlineData(ServerConnectionState.SignInRefused)]
+    [InlineData(ServerConnectionState.Unreachable)]
+    [InlineData(ServerConnectionState.Stopped)]
+    public void UploadEntryIsRefusedUntilSyncReady(ServerConnectionState state)
+    {
+        Assert.Equal(HumanUploadGate.NotSyncReady, HumanUploadGate.Refusal(state, PlayerA));
+    }
+
+    [Fact]
+    public void UploadEntryNeedsASignedInAccountAtSyncReady()
+    {
+        Assert.Null(HumanUploadGate.Refusal(ServerConnectionState.SyncReady, PlayerA));
+        Assert.Equal(HumanUploadGate.NotSignedIn, HumanUploadGate.Refusal(ServerConnectionState.SyncReady, null));
+        Assert.Equal(HumanUploadGate.NotSignedIn, HumanUploadGate.Refusal(ServerConnectionState.SyncReady, new RscUserId(string.Empty)));
+    }
+
+    [Fact]
+    public void UploadIsAStepOfItsOwnThatNamesAnEntry()
+    {
+        Assert.Equal(HumanSharedStep.Upload, HumanSharedCommand.TryParse("upload Rsc One CP with-customize+", out var label, out var withProfile));
+        Assert.Equal(("Rsc One CP", true), (label, withProfile));
+        Assert.Equal(HumanSharedStep.Upload, HumanSharedCommand.TryParse("upload Rsc One", out label, out withProfile));
+        Assert.Equal(("Rsc One", false), (label, withProfile));
+        Assert.Equal(HumanSharedStep.None, HumanSharedCommand.TryParse("upload", out _, out _));
+        Assert.Equal(HumanSharedStep.None, HumanSharedCommand.TryParse("upload ", out _, out _));
+    }
+
+    // ---- Upload, Publish, Unpublish, Delete -----------------------------------
+
+    [Fact]
+    public async Task UploadCommitsAPrivateNamedBundleAndNeverPublishesOrDeletes()
+    {
+        var service = new FakeAppearanceService { AcceptHumanPackages = true };
+        using var owner = NewOwner(service);
+
+        var outcome = await Upload(owner);
+
+        Assert.Equal(HumanLookUploadStatus.Uploaded, outcome.Status);
+        Assert.Equal(owner.Package.Manifest.BundleId, outcome.BundleId);
+        Assert.Contains("private until you publish it", outcome.Line, StringComparison.Ordinal);
+        var listed = await Listed(owner);
+        Assert.False(listed.Published);
+        Assert.Equal(HumanCatalogueFixture.Label, listed.Name);
+        // Exactly one edit: the name. No publication member, and no delete.
+        var edit = Assert.Single(service.Edits);
+        Assert.Equal(new[] { $"name={HumanCatalogueFixture.Label}" }, EditMembers(edit.Body));
+        Assert.DoesNotContain(service.RequestsOf(PlayerA.Value), IsDelete);
+        // Every temporary member file and store hold was released.
+        Assert.Equal(0, owner.Cache.Usage.InUseEntries);
+        Assert.True(!Directory.Exists(owner.Cache.TemporaryDirectory) || !Directory.EnumerateFiles(owner.Cache.TemporaryDirectory).Any(),
+            "a temporary member file was left behind");
+    }
+
+    [Fact]
+    public async Task UploadingIdenticalNamedContentKeepsItsPublicationAndMetadataAndSendsNoEdit()
+    {
+        var service = new FakeAppearanceService { AcceptHumanPackages = true };
+        using var owner = NewOwner(service);
+        Assert.Equal(HumanLookUploadStatus.Uploaded, (await Upload(owner)).Status);
+        var id = owner.Package.Manifest.BundleId;
+        Assert.True((await HumanLookCatalogue.PublishAsync(owner.Transfer, id, CancellationToken.None)).Succeeded);
+        Assert.True((await owner.Transfer.UpdateBundleAsync(id, new AppearanceBundleEdit(Description: "kept", Folder: "kept too"))).Succeeded);
+        var before = await Listed(owner);
+        service.ClearRequests();
+
+        var again = await Upload(owner);
+
+        Assert.Equal(HumanLookUploadStatus.AlreadyExisted, again.Status);
+        Assert.Contains("nothing was changed", again.Line, StringComparison.Ordinal);
+        Assert.Empty(service.Edits);
+        Assert.DoesNotContain(service.RequestsOf(PlayerA.Value), IsDelete);
+        var after = await Listed(owner);
+        Assert.Equal((before.Published, before.Name, before.Description, before.Folder), (after.Published, after.Name, after.Description, after.Folder));
+        Assert.True(after.Published);
+    }
+
+    [Fact]
+    public async Task AnOwnUnnamedIdenticalBundleIsGivenOnlyTheName()
+    {
+        var service = new FakeAppearanceService { AcceptHumanPackages = true };
+        using var owner = NewOwner(service);
+        // The first upload's name edit fails (its answer lost): the bundle stays unnamed and private.
+        var failNames = true;
+        service.Intercept = (request, _) => failNames && request.Method == HttpMethod.Patch
+            ? Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError))
+            : null;
+        Assert.Equal(HumanLookUploadStatus.UploadedUnnamed, (await Upload(owner)).Status);
+        failNames = false;
+        Assert.Equal(string.Empty, (await Listed(owner)).Name);
+        service.ClearRequests();
+
+        var again = await Upload(owner);
+
+        Assert.Equal(HumanLookUploadStatus.AlreadyExistedNamed, again.Status);
+        var edit = Assert.Single(service.Edits);
+        Assert.Equal(new[] { $"name={HumanCatalogueFixture.Label}" }, EditMembers(edit.Body));
+        var listed = await Listed(owner);
+        Assert.Equal(HumanCatalogueFixture.Label, listed.Name);
+        Assert.False(listed.Published);
+    }
+
+    [Fact]
+    public async Task PublishUnpublishAndDeleteAreEachOneRequestKind()
+    {
+        var service = new FakeAppearanceService { AcceptHumanPackages = true };
+        using var owner = NewOwner(service);
+        Assert.Equal(HumanLookUploadStatus.Uploaded, (await Upload(owner)).Status);
+        var id = owner.Package.Manifest.BundleId;
+
+        service.ClearRequests();
+        Assert.True((await HumanLookCatalogue.PublishAsync(owner.Transfer, id, CancellationToken.None)).Succeeded);
+        Assert.Equal(new[] { "published=True" }, EditMembers(Assert.Single(service.Edits).Body));
+        Assert.Equal(new[] { $"PATCH bundles/{id.Value}" }, service.RequestsOf(PlayerA.Value));
+        Assert.True((await Listed(owner)).Published);
+
+        service.ClearRequests();
+        Assert.True((await HumanLookCatalogue.UnpublishAsync(owner.Transfer, id, CancellationToken.None)).Succeeded);
+        Assert.Equal(new[] { "published=False" }, EditMembers(Assert.Single(service.Edits).Body));
+        Assert.Equal(new[] { $"PATCH bundles/{id.Value}" }, service.RequestsOf(PlayerA.Value));
+        // Unpublish keeps the look: still listed, private.
+        Assert.False((await Listed(owner)).Published);
+
+        service.ClearRequests();
+        Assert.True((await HumanLookCatalogue.DeleteAsync(owner.Transfer, id, CancellationToken.None)).Succeeded);
+        Assert.Empty(service.Edits);
+        Assert.Equal(new[] { $"DELETE bundles/{id.Value}" }, service.RequestsOf(PlayerA.Value));
+        Assert.DoesNotContain((await owner.Transfer.ListBundlesAsync()).Bundles, bundle => bundle.BundleId == id);
+    }
+
+    [Fact]
+    public async Task A409OnUnpublishOrDeleteIsShownAsTheReasonAndNotRetried()
+    {
+        var service = new FakeAppearanceService { AcceptHumanPackages = true };
+        using var owner = NewOwner(service);
+        Assert.Equal(HumanLookUploadStatus.Uploaded, (await Upload(owner)).Status);
+        var id = owner.Package.Manifest.BundleId;
+        Assert.True((await HumanLookCatalogue.PublishAsync(owner.Transfer, id, CancellationToken.None)).Succeeded);
+        service.SetReferenced(id, held: true);
+
+        service.ClearRequests();
+        var unpublished = await HumanLookCatalogue.UnpublishAsync(owner.Transfer, id, CancellationToken.None);
+        Assert.Equal(AppearanceTransferStatus.StillReferenced, unpublished.Status);
+        Assert.Equal(HumanLookCatalogue.StillReferenced, HumanLookCatalogue.Outcome(unpublished, "Unpublished."));
+        Assert.Single(service.RequestsOf(PlayerA.Value));
+
+        service.ClearRequests();
+        var deleted = await HumanLookCatalogue.DeleteAsync(owner.Transfer, id, CancellationToken.None);
+        Assert.Equal(AppearanceTransferStatus.StillReferenced, deleted.Status);
+        Assert.Equal(HumanLookCatalogue.StillReferenced, HumanLookCatalogue.Outcome(deleted, "Deleted."));
+        Assert.Single(service.RequestsOf(PlayerA.Value));
+
+        // Nothing changed: still published, still listed.
+        Assert.True((await Listed(owner)).Published);
+        Assert.Equal("Published.", HumanLookCatalogue.Outcome(new AppearanceTransferResult(AppearanceTransferStatus.Succeeded), "Published."));
+    }
+
+    // ---- Classification ---------------------------------------------------------
+
+    [Fact]
+    public async Task RowsAreClassifiedByTheirManifestAndOnlyOwnPublishedHumanLooksGoToActors()
+    {
+        var service = new FakeAppearanceService { AcceptHumanPackages = true };
+        using var owner = NewOwner(service);
+        Assert.Equal(HumanLookUploadStatus.Uploaded, (await Upload(owner)).Status);
+        var id = owner.Package.Manifest.BundleId;
+
+        var (result, rows) = await HumanLookCatalogue.LoadAsync(owner.Transfer, PlayerA, CancellationToken.None);
+        Assert.True(result.Succeeded);
+        var row = Assert.Single(rows);
+        Assert.True(row.IsHumanLook);
+        Assert.True(row.IsOwn);
+        // Private: not yet offered in Actors.
+        Assert.False(row.CanUseInActors);
+        Assert.Equal(HumanLookCatalogue.CopyDisabled, row.CopyRefusal);
+
+        Assert.True((await HumanLookCatalogue.PublishAsync(owner.Transfer, id, CancellationToken.None)).Succeeded);
+        (_, rows) = await HumanLookCatalogue.LoadAsync(owner.Transfer, PlayerA, CancellationToken.None);
+        Assert.True(Assert.Single(rows).CanUseInActors);
+
+        // Another member sees the published look: a human look, never offered for Copy or Actors.
+        var cache = new AppearanceBlobCache(Folder("b-cache"));
+        using var b = new AppearanceTransferClient(() => service.Settings(PlayerB.Value), cache, null, service);
+        var (seen, others) = await HumanLookCatalogue.LoadAsync(b, PlayerB, CancellationToken.None);
+        Assert.True(seen.Succeeded);
+        var other = Assert.Single(others);
+        Assert.True(other.IsHumanLook);
+        Assert.False(other.IsOwn);
+        Assert.False(other.CanUseInActors);
+        Assert.Equal(HumanLookCatalogue.CopyDisabled, other.CopyRefusal);
+    }
+
+    [Fact]
+    public void AnUnreadOrNonHumanManifestIsNeverAHumanLook()
+    {
+        var bundle = new AppearanceBundleSummary(ContentHash.Of(Encoding.UTF8.GetBytes("i1")), PlayerA.Value, 1, 1, DateTimeOffset.UnixEpoch,
+            true, "look", string.Empty, string.Empty);
+        foreach (int? format in new int?[] { null, AppearanceLimits.FirstFormatVersion, AppearanceLimits.SkeletonGroupFormatVersion })
+        {
+            var row = new HumanLookRow(bundle, format, IsOwn: true);
+            Assert.False(row.IsHumanLook);
+            Assert.False(row.CanUseInActors);
+            Assert.Null(row.CopyRefusal);
+        }
+        Assert.True(new HumanLookRow(bundle, AppearanceLimits.HumanPackageFormatVersion, IsOwn: true).CanUseInActors);
+        Assert.False(new HumanLookRow(bundle, AppearanceLimits.HumanPackageFormatVersion, IsOwn: false).CanUseInActors);
+        Assert.False(new HumanLookRow(bundle with { Published = false }, AppearanceLimits.HumanPackageFormatVersion, IsOwn: true).CanUseInActors);
+        // Classify: owned strictly by the stable id.
+        Assert.True(HumanLookCatalogue.Classify(bundle, null, PlayerA).IsOwn);
+        Assert.False(HumanLookCatalogue.Classify(bundle, null, PlayerB).IsOwn);
+        Assert.False(HumanLookCatalogue.Classify(bundle, null, null).IsOwn);
+    }
+
+    // ---- Coexistence and the scene's humans -----------------------------------
+
+    [Theory]
+    [InlineData(0, 0, null)]
+    [InlineData(1, 0, HumanCoexistence.HumanAlreadyHere)]
+    [InlineData(1, 3, HumanCoexistence.HumanAlreadyHere)]
+    [InlineData(0, 1, HumanCoexistence.CreaturesHere)]
+    [InlineData(0, 8, HumanCoexistence.CreaturesHere)]
+    public void AHumanPlaceIsRefusedWithAHumanOrCreaturesHere(int humans, int creatures, string? expected)
+    {
+        Assert.Equal(expected, HumanCoexistence.HumanPlaceRefusal(humans, creatures));
+    }
+
+    [Theory]
+    [InlineData(0, null)]
+    [InlineData(1, HumanCoexistence.HumanHere)]
+    public void ACreaturePlaceIsRefusedWhileAHumanIsHere(int humans, string? expected)
+    {
+        Assert.Equal(expected, HumanCoexistence.CreaturePlaceRefusal(humans));
+    }
+
+    private static HumanActorState Human(RscUserId owner, RscSceneId? scene, float yaw = 0f, int revision = 1, Guid? id = null) =>
+        new(new RscObjectId(id ?? Guid.NewGuid()), new ObjectRevision(revision), owner, scene, new string('a', 64), new Vector3State(1, 2, 3), yaw);
+
+    [Fact]
+    public void TheScenesHumansFollowTheHostsSceneRuleAndOwnershipIsByStableId()
+    {
+        var here = TestLocations.Default;
+        var scene = LocationScenes.SceneFor(here)!.Value;
+        var mine = Human(PlayerA, scene, id: new Guid("00000000-0000-0000-0000-000000000002"));
+        var theirs = Human(PlayerB, scene, id: new Guid("00000000-0000-0000-0000-000000000001"));
+        var elsewhere = Human(PlayerA, TestLocations.NewScene());
+        var view = new HumanActorDesiredView(null, 3, [mine, theirs, elsewhere]);
+
+        Assert.Equal(new[] { theirs, mine }, HumanActorsHere.In(view, here));
+        Assert.Empty(HumanActorsHere.In(view, null));
+        Assert.True(HumanActorsHere.IsEditableBy(mine, PlayerA));
+        Assert.False(HumanActorsHere.IsEditableBy(theirs, PlayerA));
+        Assert.False(HumanActorsHere.IsEditableBy(mine, null));
+        // S2: no name annotation for humans, so the id is shown unless a name is already known.
+        Assert.Equal(PlayerB.Value, HumanActorsHere.OwnerLabel(theirs, _ => null));
+        Assert.Equal("B", HumanActorsHere.OwnerLabel(theirs, _ => "B"));
+    }
+
+    // ---- The host's status snapshot and the notices ----------------------------
+
+    private static readonly RscObjectId First = new(new Guid("00000000-0000-0000-0000-00000000000a"));
+    private static readonly RscObjectId Second = new(new Guid("00000000-0000-0000-0000-00000000000b"));
+
+    private static HumanHostStatusInputs Inputs(
+        string? exit = null, RscObjectId? target = null, RscObjectId? followed = null, bool started = false,
+        HumanActorPhase phase = HumanActorPhase.None, Dictionary<RscObjectId, string>? refused = null,
+        Dictionary<RscObjectId, string>? removed = null, string? stop = null, bool cleanup = false) =>
+        new([First, Second], exit, target, followed, started, phase, refused ?? [], removed ?? [], stop, cleanup);
+
+    [Fact]
+    public void EachHostStateMapsToItsStatusAndNotice()
+    {
+        var preparing = HumanHostStatus.Build(Inputs(target: First, followed: First)).Find(First)!;
+        Assert.Equal(HumanHostStatusKind.Preparing, preparing.Kind);
+        Assert.StartsWith("Preparing:", HumanHostStatus.Notice(preparing), StringComparison.Ordinal);
+
+        foreach (var phase in new[] { HumanActorPhase.WaitingForReady, HumanActorPhase.AssigningBeforeDraw, HumanActorPhase.Dressing,
+                     HumanActorPhase.Settling, HumanActorPhase.Reconfirming })
+        {
+            var confirming = HumanHostStatus.Build(Inputs(target: First, followed: First, started: true, phase: phase)).Find(First)!;
+            Assert.Equal(HumanHostStatusKind.Confirming, confirming.Kind);
+            Assert.StartsWith("Spawning and confirming", HumanHostStatus.Notice(confirming), StringComparison.Ordinal);
+        }
+
+        var visible = HumanHostStatus.Build(Inputs(target: First, followed: First, started: true, phase: HumanActorPhase.Visible));
+        Assert.Equal(HumanHostStatusKind.Visible, visible.Find(First)!.Kind);
+        Assert.Equal("Visible on this client.", HumanHostStatus.Notice(visible.Find(First)));
+        // Only one human is drawn per scene: the other waits, with the host's reason.
+        Assert.Equal(new HumanHostObjectStatus(Second, HumanHostStatusKind.Waiting, HumanHostStatus.AnotherFirst), visible.Find(Second));
+
+        var stopped = HumanHostStatus.Build(Inputs(target: First, refused: new() { [First] = "stopped at S3 (phase 1)" }, stop: "S3 (phase 1)")).Find(First)!;
+        Assert.Equal(HumanHostStatusKind.Stopped, stopped.Kind);
+        Assert.Equal("Stopped: S3 (phase 1). Nothing is retried until unload; copy the test report.", HumanHostStatus.Notice(stopped));
+
+        // A latched STOP or retained holds refuse a new human: the host reports it waiting, with its reason.
+        var latched = HumanHostStatus.Build(Inputs(target: First, refused: new() { [First] = "an earlier step stopped; nothing is retried until unload" }))
+            .Find(First)!;
+        Assert.Equal(HumanHostStatusKind.Waiting, latched.Kind);
+        Assert.Equal("Waiting: an earlier step stopped; nothing is retried until unload.", HumanHostStatus.Notice(latched));
+
+        var gpose = HumanHostStatus.Build(Inputs(exit: "GPose is active")).Find(First)!;
+        Assert.Equal("Waiting: GPose is active.", HumanHostStatus.Notice(gpose));
+
+        var removed = HumanHostStatus.Build(Inputs(exit: "another RSC actor or puppet is in the scene",
+            removed: new() { [First] = "another RSC actor or puppet is in the scene" })).Find(First)!;
+        Assert.Equal(HumanHostStatusKind.Removed, removed.Kind);
+        Assert.Equal("Removed by this client's scene check: another RSC actor or puppet is in the scene.", HumanHostStatus.Notice(removed));
+
+        Assert.Equal("Waiting: " + HumanHostStatus.CleanupFinishing + ".", HumanHostStatus.Notice(HumanHostStatus.Build(Inputs(target: First, cleanup: true)).Find(First)));
+        Assert.Equal("Waiting: " + HumanHostStatus.AboutToPrepare + ".", HumanHostStatus.Notice(HumanHostStatus.Build(Inputs(target: First)).Find(First)));
+    }
+
+    [Fact]
+    public void AVisibleHumanStaysVisibleUntilTheHostItselfReportsOtherwise()
+    {
+        // A creature in the desired snapshot that is not drawn yet changes none of the host's inputs: no scene exit yet.
+        var visible = HumanHostStatus.Build(Inputs(target: First, followed: First, started: true, phase: HumanActorPhase.Visible));
+        Assert.Equal(HumanHostStatusKind.Visible, visible.Find(First)!.Kind);
+        // Absent from the snapshot: waiting for the host's status, never "not drawn".
+        var unknown = new RscObjectId(Guid.NewGuid());
+        Assert.Null(visible.Find(unknown));
+        Assert.Equal(HumanHostStatus.NoStatus, HumanHostStatus.Notice(visible.Find(unknown)));
+        Assert.DoesNotContain("not drawn", HumanHostStatus.Notice(null), StringComparison.OrdinalIgnoreCase);
+        // The same state builds an equal snapshot (published only on a change).
+        Assert.True(visible.Same(HumanHostStatus.Build(Inputs(target: First, followed: First, started: true, phase: HumanActorPhase.Visible))));
+        Assert.False(visible.Same(HumanHostStatus.Build(Inputs(target: First, followed: First, started: true, phase: HumanActorPhase.Settling))));
+        Assert.Empty(HumanHostStatusSnapshot.Empty.Objects);
+    }
+
+    // ---- The human gizmo and the typed draft -----------------------------------
+
+    private sealed class GizmoFixture
+    {
+        internal List<(HumanActorState Basis, Vector3 Position, float Yaw)> Sent { get; } = [];
+        internal TaskCompletionSource<ServerCommandResult>? Reply { get; private set; }
+        internal HumanActorState? Current { get; set; }
+        internal long Session { get; set; } = 1;
+        internal HumanGizmoController Gizmo { get; }
+
+        internal GizmoFixture(HumanActorState state)
+        {
+            Current = state;
+            Gizmo = new HumanGizmoController((basis, position, yaw) =>
+            {
+                Sent.Add((basis, position, yaw));
+                Reply = new TaskCompletionSource<ServerCommandResult>();
+                return Reply.Task;
+            }, id => Current?.ObjectId == id ? Current : null, () => Session);
+            Gizmo.Select(state.ObjectId);
+        }
+
+        internal void Accept(HumanActorState updated) =>
+            Reply!.SetResult(new ServerCommandResult(ServerCommandStatus.Completed,
+                new ObjectMutationCompletion(Guid.NewGuid(), ObjectMutationCompletionKind.Update, false, new ServerSequence(2), updated, null)));
+    }
+
+    [Fact]
+    public void AGizmoMoveSendsOneUpdateKeepingTheYawAndWaitsForTheEvent()
+    {
+        var state = Human(PlayerA, TestLocations.SharedScene, yaw: 0.5f);
+        var fixture = new GizmoFixture(state);
+
+        fixture.Gizmo.BeginDrag(state);
+        fixture.Gizmo.Drag(new Vector3(4, 2, 3), Quaternion.CreateFromAxisAngle(Vector3.UnitY, 2f));
+        fixture.Gizmo.Drag(new Vector3(5, 2, 3), Quaternion.CreateFromAxisAngle(Vector3.UnitY, 2f));
+        Assert.Equal(HumanGizmoPhase.Dragging, fixture.Gizmo.View.Phase);
+        Assert.Empty(fixture.Sent);
+        fixture.Gizmo.EndDrag();
+
+        var sent = Assert.Single(fixture.Sent);
+        Assert.Equal((state, new Vector3(5, 2, 3), 0.5f), sent);
+        Assert.Equal(HumanGizmoPhase.Saving, fixture.Gizmo.View.Phase);
+        Assert.False(fixture.Gizmo.Apply(state, new Vector3(6, 2, 3), 0.5f));
+
+        var moved = state with { Revision = new ObjectRevision(2), Position = new Vector3State(5, 2, 3) };
+        fixture.Accept(moved);
+        fixture.Gizmo.Pump();
+        // A reply is not authority: still saving until the event shows a newer revision.
+        Assert.Equal(HumanGizmoPhase.Saving, fixture.Gizmo.View.Phase);
+        fixture.Current = moved;
+        fixture.Gizmo.Pump();
+        Assert.Equal(HumanGizmoPhase.Idle, fixture.Gizmo.View.Phase);
+        Assert.Null(fixture.Gizmo.View.Message);
+        Assert.Single(fixture.Sent);
+    }
+
+    [Fact]
+    public void AGizmoRotateKeepsThePositionAndTakesOnlyTheHeading()
+    {
+        var state = Human(PlayerA, TestLocations.SharedScene, yaw: 0f);
+        var fixture = new GizmoFixture(state);
+        fixture.Gizmo.SetMode(FurnitureGizmoMode.Rotate);
+
+        fixture.Gizmo.BeginDrag(state);
+        var tilted = Quaternion.CreateFromAxisAngle(Vector3.UnitY, 1f) * Quaternion.CreateFromAxisAngle(Vector3.UnitX, 0.3f);
+        fixture.Gizmo.Drag(new Vector3(9, 9, 9), tilted);
+        fixture.Gizmo.EndDrag();
+
+        var sent = Assert.Single(fixture.Sent);
+        Assert.Equal(new Vector3(1, 2, 3), sent.Position);
+        Assert.Equal(ActorLocalObjectHost.YawOf(Quaternion.Normalize(tilted)), sent.Yaw, 5);
+    }
+
+    [Fact]
+    public void AClickARefusalAndAConnectionChangeSendNothingFurther()
+    {
+        var state = Human(PlayerA, TestLocations.SharedScene, yaw: 0.25f);
+        var fixture = new GizmoFixture(state);
+
+        // A click without a move sends nothing.
+        fixture.Gizmo.BeginDrag(state);
+        fixture.Gizmo.EndDrag();
+        Assert.Empty(fixture.Sent);
+        Assert.Equal(HumanGizmoPhase.Idle, fixture.Gizmo.View.Phase);
+
+        // A refusal ends the save with its reason; nothing is retried.
+        Assert.True(fixture.Gizmo.Apply(state, new Vector3(2, 2, 3), state.Yaw));
+        fixture.Reply!.SetResult(new ServerCommandResult(ServerCommandStatus.Rejected, RejectReason: ProtocolRejectReason.StaleRevision));
+        fixture.Gizmo.Pump();
+        Assert.Equal(HumanGizmoPhase.Idle, fixture.Gizmo.View.Phase);
+        Assert.Equal("Someone else changed it first; it was not moved.", fixture.Gizmo.View.Message);
+        Assert.Single(fixture.Sent);
+
+        // A connection change during a drag discards it.
+        fixture.Gizmo.BeginDrag(state);
+        fixture.Gizmo.Drag(new Vector3(3, 2, 3), Quaternion.Identity);
+        fixture.Session = 2;
+        fixture.Gizmo.Pump();
+        Assert.Equal(HumanGizmoPhase.Idle, fixture.Gizmo.View.Phase);
+        fixture.Gizmo.EndDrag();
+        Assert.Single(fixture.Sent);
+
+        // Selecting another human discards a drag; Apply for an unselected human is refused.
+        fixture.Gizmo.BeginDrag(state);
+        fixture.Gizmo.Drag(new Vector3(3, 2, 3), Quaternion.Identity);
+        fixture.Gizmo.Select(null);
+        fixture.Gizmo.EndDrag();
+        Assert.False(fixture.Gizmo.Apply(state, new Vector3(3, 2, 3), state.Yaw));
+        Assert.Single(fixture.Sent);
+
+        // Not connected: no drag starts.
+        fixture.Gizmo.Select(state.ObjectId);
+        fixture.Session = 0;
+        fixture.Gizmo.BeginDrag(state);
+        Assert.Equal(HumanGizmoPhase.Idle, fixture.Gizmo.View.Phase);
+        Assert.Equal("Not connected.", fixture.Gizmo.View.Message);
+    }
+
+    [Fact]
+    public void ApplyWithNothingChangedSendsNothing()
+    {
+        var state = Human(PlayerA, TestLocations.SharedScene, yaw: 0.25f);
+        var fixture = new GizmoFixture(state);
+        Assert.False(fixture.Gizmo.Apply(state, new Vector3(1, 2, 3), 0.25f));
+        Assert.Equal("Nothing to change.", fixture.Gizmo.View.Message);
+        Assert.Empty(fixture.Sent);
+    }
+
+    [Fact]
+    public void TheDraftAppliesPositionAndFacingOnlyFromTheShownRevision()
+    {
+        var state = Human(PlayerA, TestLocations.SharedScene, yaw: 0f);
+        var draft = new HumanActorDraft();
+        draft.Sync(state, locked: false);
+        Assert.Equal(FurnitureDraftApplyStatus.NothingChanged, draft.TryApply().Status);
+
+        draft.Edit(new Vector3(1.0001f, 2, 3), 0.005f);
+        Assert.Equal(FurnitureDraftApplyStatus.NothingChanged, draft.TryApply().Status);
+
+        draft.Edit(new Vector3(4, 2, 3), 90f);
+        var ready = draft.TryApply();
+        Assert.Equal(FurnitureDraftApplyStatus.Ready, ready.Status);
+        Assert.Equal(state, ready.Basis);
+        Assert.Equal(new Vector3(4, 2, 3), ready.Position);
+        Assert.Equal(MathF.PI / 2, ready.Yaw, 4);
+
+        draft.Edit(new Vector3(float.NaN, 2, 3), 90f);
+        Assert.Equal(FurnitureDraftApplyStatus.Invalid, draft.TryApply().Status);
+        draft.Edit(new Vector3(ActorLimits.MaximumCoordinate * 2, 2, 3), 90f);
+        Assert.Equal(FurnitureDraftApplyStatus.Invalid, draft.TryApply().Status);
+
+        // Changed meanwhile: nothing is sent, the draft shows the current values.
+        draft.Edit(new Vector3(7, 2, 3), 0f);
+        draft.Sync(state with { Revision = new ObjectRevision(2), Position = new Vector3State(8, 2, 3) }, locked: true);
+        Assert.Equal(FurnitureDraftApplyStatus.Stale, draft.TryApply().Status);
+        Assert.Equal(new Vector3(8, 2, 3), draft.Position);
+    }
+}
+#endif
