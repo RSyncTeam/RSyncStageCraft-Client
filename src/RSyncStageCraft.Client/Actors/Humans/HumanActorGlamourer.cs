@@ -460,11 +460,15 @@ public sealed class HumanActorGlamourerStage
         return null;
     }
 
-    /// <summary>HV-6 G8 r3: the weapon scope as logged. Slot names and a count only.</summary>
+    /// <summary>
+    /// HV-6 G8 r3: the weapon scope as logged. Slot names and counts only.
+    /// G8 r4: the weapon material entries left out are counted too; no key is printed.
+    /// </summary>
     private static string WeaponScope(HumanGlamourerComparisonResult compared) =>
         $"weapon scope {HumanGlamourerComparison.WeaponPolicy}: {string.Join(" and ", HumanGlamourerComparison.WeaponSlots)} not compared " +
         $"({compared.ExcludedWeaponSlots} slot entr{(compared.ExcludedWeaponSlots == 1 ? "y" : "ies")} left out; Glamourer's weapon compatibility applies); " +
-        "every other equipment slot, meta state and customization strict.";
+        $"main- and off-hand material entries not compared ({compared.ExcludedWeaponMaterials} valid weapon key(s) left out); " +
+        "every other equipment slot, meta state, material entry and customization strict.";
 
     private string? Gate()
     {
@@ -583,9 +587,12 @@ public sealed record HumanGlamourerPayload(string State, ulong Flags, string Ref
 /// the differing fields (at most <see cref="HumanGlamourerComparison.MaxFields"/>,
 /// component, slot or entry and field names only, never a value or an item
 /// id), how many more differ, and how many weapon slots policy W-1 left out.
+/// G8 r4: and how many valid weapon material keys it left out
+/// (<see cref="HumanGlamourerComparison.IsWeaponMaterialKey"/>).
 /// </summary>
 public sealed record HumanGlamourerComparisonResult(
-    IReadOnlyList<string> Differing, int Unapplied, IReadOnlyList<string> Fields, int MoreFields, int ExcludedWeaponSlots)
+    IReadOnlyList<string> Differing, int Unapplied, IReadOnlyList<string> Fields, int MoreFields, int ExcludedWeaponSlots,
+    int ExcludedWeaponMaterials)
 {
     /// <summary>The bounded field names for a diagnostic, or an empty string when none differ.</summary>
     public string FieldList() => Fields.Count == 0 ? ""
@@ -620,6 +627,15 @@ public sealed record HumanGlamourerComparisonResult(
 /// visibility) meta states stay strict, as do <c>Bonus</c>,
 /// <c>Customize</c>, <c>Parameters</c> and <c>Materials</c>. No job, weapon
 /// write or weapon hiding is involved.</item>
+/// <item>HV-6 G8 r4, under the same policy: in <c>Materials</c>, the entries
+/// whose key is a valid main-hand or off-hand key
+/// (<see cref="IsWeaponMaterialKey"/>) are left out on both sides. The key
+/// rules are Glamourer's own <c>MaterialValueIndex</c> validity rules
+/// (<c>ToKey</c>, <c>ValidateSlot</c>, <c>ValidateMaterial</c>,
+/// <c>ValidateRow</c>, written as <c>{key:X8}</c> by
+/// <c>DesignBase.SerializeMaterials</c>). Every other key, the human's
+/// (<c>01…</c>), a malformed one and any key outside those rules, stays
+/// strict.</item>
 /// <item>The structured export marks each field's application next to it:
 /// <c>Apply</c> (an item, bonus item, customization value, meta state or
 /// parameter), <c>ApplyStain</c> (<c>Stain</c>, <c>Stain2</c>, …),
@@ -648,6 +664,41 @@ public static class HumanGlamourerComparison
     /// <summary>At most this many differing field names are reported.</summary>
     public const int MaxFields = 8;
 
+    /// <summary>Glamourer's <c>MaterialValueIndex.DrawObjectType.Mainhand</c>.</summary>
+    private const uint MainhandType = 2;
+
+    /// <summary>Glamourer's <c>MaterialValueIndex.DrawObjectType.Offhand</c>.</summary>
+    private const uint OffhandType = 3;
+
+    /// <summary>Glamourer's <c>MaterialService.MaterialsPerModel</c>: a material index is below it.</summary>
+    private const uint MaterialsPerModel = 10;
+
+    /// <summary>Penumbra.GameData's <c>ColorTable.NumRows</c>: a row index is below it.</summary>
+    private const uint ColorTableRows = 32;
+
+    /// <summary>
+    /// HV-6 G8 r4: whether a <c>Materials</c> key is a valid main-hand or
+    /// off-hand key under Glamourer 82cb3b99's <c>MaterialValueIndex</c>
+    /// rules: exactly eight upper-case hexadecimal digits (<c>{key:X8}</c>)
+    /// packing the draw object type, slot, material and row a byte each
+    /// (<c>ToKey</c>); the type is <c>Mainhand</c> or <c>Offhand</c>; the
+    /// slot is 0, the only one <c>ValidateSlot</c> accepts for a weapon; the
+    /// material index is below <see cref="MaterialsPerModel"/>; the row index
+    /// is below <see cref="ColorTableRows"/>. Anything else is not a weapon
+    /// key and receives no exemption.
+    /// </summary>
+    public static bool IsWeaponMaterialKey(string key)
+    {
+        if (key is not { Length: 8 } || !key.All(c => c is >= '0' and <= '9' or >= 'A' and <= 'F'))
+            return false;
+        var value = uint.Parse(key, System.Globalization.NumberStyles.AllowHexSpecifier, System.Globalization.CultureInfo.InvariantCulture);
+        var type = value >> 24;
+        var slot = (value >> 16) & 0xFF;
+        var material = (value >> 8) & 0xFF;
+        var row = value & 0xFF;
+        return type is MainhandType or OffhandType && slot == 0 && material < MaterialsPerModel && row < ColorTableRows;
+    }
+
     private static readonly string[] GatedComponents = ["Equipment", "Bonus", "Customize", "Parameters"];
     private static readonly string[] Gates = ["Apply", "ApplyStain", "ApplyCrest"];
 
@@ -666,6 +717,7 @@ public static class HumanGlamourerComparison
             var fields = new Fields();
             var unapplied = 0;
             var excluded = 0;
+            var excludedMaterials = 0;
             foreach (var name in mine.Keys.Union(theirs.Keys, StringComparer.Ordinal).Order(StringComparer.Ordinal))
             {
                 var hasMine = mine.TryGetValue(name, out var a);
@@ -673,11 +725,11 @@ public static class HumanGlamourerComparison
                 var before = fields.Total;
                 bool equal;
                 if (!hasMine || !hasTheirs)
-                    equal = name == "Materials" && Materials(hasMine ? a : null, hasTheirs ? b : null, ref unapplied, fields) is true;
+                    equal = name == "Materials" && Materials(hasMine ? a : null, hasTheirs ? b : null, ref unapplied, ref excludedMaterials, fields) is true;
                 else if (GatedComponents.Contains(name, StringComparer.Ordinal))
                     equal = Gated(name, a, b, ref unapplied, ref excluded, fields) is true;
                 else if (name == "Materials")
-                    equal = Materials(a, b, ref unapplied, fields) is true;
+                    equal = Materials(a, b, ref unapplied, ref excludedMaterials, fields) is true;
                 else
                     equal = JsonElement.DeepEquals(a, b);
                 if (!equal)
@@ -688,7 +740,8 @@ public static class HumanGlamourerComparison
                         fields.Add(Name(name));
                 }
             }
-            return new HumanGlamourerComparisonResult(differing, unapplied, fields.Names, fields.Total - fields.Names.Count, excluded);
+            return new HumanGlamourerComparisonResult(differing, unapplied, fields.Names, fields.Total - fields.Names.Count, excluded,
+                excludedMaterials);
         }
         catch (JsonException)
         {
@@ -776,8 +829,12 @@ public static class HumanGlamourerComparison
         return equal;
     }
 
-    /// <summary>The materials: every entry the reference enables equal; no other entry enabled in the readback.</summary>
-    private static bool? Materials(JsonElement? reference, JsonElement? readback, ref int unapplied, Fields fields)
+    /// <summary>
+    /// The materials: every entry the reference enables equal; no other entry
+    /// enabled in the readback. G8 r4: a valid weapon key
+    /// (<see cref="IsWeaponMaterialKey"/>) is left out on both sides and counted.
+    /// </summary>
+    private static bool? Materials(JsonElement? reference, JsonElement? readback, ref int unapplied, ref int excluded, Fields fields)
     {
         var mine = reference is { } r ? Properties(r) : new Dictionary<string, JsonElement>(StringComparer.Ordinal);
         var theirs = readback is { } b ? Properties(b) : new Dictionary<string, JsonElement>(StringComparer.Ordinal);
@@ -786,6 +843,11 @@ public static class HumanGlamourerComparison
         var equal = true;
         foreach (var name in mine.Keys.Union(theirs.Keys, StringComparer.Ordinal).Order(StringComparer.Ordinal))
         {
+            if (IsWeaponMaterialKey(name))
+            {
+                excluded++;
+                continue;
+            }
             var applied = mine.TryGetValue(name, out var a) && Enabled(a);
             var present = theirs.TryGetValue(name, out var c);
             if (!applied)

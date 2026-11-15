@@ -1047,7 +1047,7 @@ public sealed class HumanActorBaseline
         var inWindow = current.Updates - current.RebuiltUpdate < SettleLimit;
         if (!current.PhaseOneConfirmed)
         {
-            if (stage.Confirm(plan.PhaseOneRequired, "Penumbra phase 1 confirmed", out var settling) is { } unconfirmed)
+            if (stage.Confirm(plan.PhaseOneRequired, "Penumbra phase 1 confirmed", out var settling, byFolder: true) is { } unconfirmed)
             {
                 if (!settling || !inWindow)
                     Halt("phase 1", unconfirmed, current);
@@ -1106,7 +1106,7 @@ public sealed class HumanActorBaseline
         var inWindow = current.Updates - current.SettledFrom < SettleLimit;
         if (!current.PhaseTwoConfirmed)
         {
-            if (penumbra!.Confirm(null, again ? "Penumbra reconfirmed after the redraw" : "Penumbra phase 2 confirmed", out var settling) is { } unconfirmed)
+            if (penumbra!.Confirm(null, again ? "Penumbra reconfirmed after the redraw" : "Penumbra phase 2 confirmed", out var settling, byFolder: true) is { } unconfirmed)
             {
                 if (!settling || !inWindow)
                     Halt(again ? "reconfirm phase 2" : "phase 2", unconfirmed, current);

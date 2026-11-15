@@ -417,11 +417,16 @@ public sealed class HumanActorPenumbraStage
     /// HV-5 (BC-4): <see cref="Confirm(out bool)"/> in two phases. With
     /// <paramref name="required"/> (phase 1, before Glamourer), only those
     /// packaged redirects must be reported yet; every packaged path the actor
-    /// reports must still resolve to the package. Without it (phase 2), every
+    /// reports must still resolve to the package. HV-6 G8 r4: with
+    /// <paramref name="byFolder"/> (the spawn from an entry only), the missing
+    /// redirects are also counted by the folder their game path lies in
+    /// (<see cref="FolderCounts"/>): counts only, never a path. A folder names
+    /// where a file lies, not what uses it, so it is a diagnostic only and
+    /// changes no requirement. Without <paramref name="required"/> (phase 2), every
     /// packaged redirect must be reported. <paramref name="label"/> heads the
     /// log line.
     /// </summary>
-    public string? Confirm(IReadOnlySet<string>? required, string label, out bool settling)
+    public string? Confirm(IReadOnlySet<string>? required, string label, out bool settling, bool byFolder = false)
     {
         ArgumentNullException.ThrowIfNull(label);
         settling = false;
@@ -459,6 +464,7 @@ public sealed class HumanActorPenumbraStage
             }
         }
         int missingRedirects = 0, missingSwaps = 0, missingRequired = 0, deferred = 0;
+        List<string> missingPaths = [], requiredPaths = [], deferredPaths = [];
         foreach (var (gamePath, source) in holding.Package.Paths)
         {
             if (seen.Contains(gamePath))
@@ -466,10 +472,17 @@ public sealed class HumanActorPenumbraStage
             if (AppearanceCapturePlanner.IsLocalFile(source))
             {
                 missingRedirects++;
+                missingPaths.Add(gamePath);
                 if (required is null || required.Contains(gamePath))
+                {
                     missingRequired++;
+                    requiredPaths.Add(gamePath);
+                }
                 else
+                {
                     deferred++;
+                    deferredPaths.Add(gamePath);
+                }
             }
             else
             {
@@ -484,18 +497,20 @@ public sealed class HumanActorPenumbraStage
             if (missingRequired > 0)
             {
                 settling = true;
-                return $"{missingRequired} of {requiredCount} required redirect(s) were not reported for the actor after the redraw";
+                return $"{missingRequired} of {requiredCount} required redirect(s) were not reported for the actor after the redraw" +
+                    (byFolder ? $" (missing by folder: {FolderCounts(requiredPaths)})" : "");
             }
             log(prefix + $"{label}: {requiredCount} of {requiredCount} required redirect(s) reported, {seen.Count} of {holding.Package.Paths.Count} " +
                 $"packaged path(s) resolved to the package, 0 elsewhere, {deferred} redirect(s) not yet reported (checked again after Glamourer), " +
-                $"{missingSwaps} swap(s) not reported, {other} other redirect(s); parent -1, temporary collection effective, player's collection unchanged.");
+                $"{missingSwaps} swap(s) not reported, {other} other redirect(s); parent -1, temporary collection effective, player's collection unchanged" +
+                (byFolder && deferred > 0 ? $"; not yet reported by folder: {FolderCounts(deferredPaths)}." : "."));
             return null;
         }
         if (missingRedirects > 0)
         {
             settling = true;
             return $"{missingRedirects} of {holding.Package.Redirects} packaged redirect(s) were not reported for the actor after the redraw " +
-                $"({missingSwaps} swap(s) not reported)";
+                $"({missingSwaps} swap(s) not reported" + (byFolder ? $"; missing by folder: {FolderCounts(missingPaths)})" : ")");
         }
         log(prefix + $"{label}: {seen.Count} of {holding.Package.Paths.Count} packaged path(s) resolved to the package, 0 elsewhere, " +
             $"0 redirect(s) missing, {missingSwaps} swap(s) not reported, {other} other redirect(s); parent -1, temporary collection effective, " +
@@ -606,6 +621,38 @@ public sealed class HumanActorPenumbraStage
         {
             return fallback;
         }
+    }
+
+    /// <summary>HV-6 G8 r4: the folder classes counted, in this order; any other game path is "other".</summary>
+    public static readonly IReadOnlyList<(string Prefix, string Name)> Folders =
+    [
+        ("chara/human/", "human"), ("chara/equipment/", "equipment"), ("chara/accessory/", "accessory"),
+        ("chara/weapon/", "weapon"), ("chara/common/", "common"),
+    ];
+
+    /// <summary>
+    /// HV-6 G8 r4: game paths counted by the folder they lie in, for example
+    /// "equipment 1, other 1": the non-zero classes in a fixed order, or
+    /// "none". Counts only: no path, id or file name. A folder is where a
+    /// file lies, not which part of the character uses it.
+    /// </summary>
+    public static string FolderCounts(IEnumerable<string> gamePaths)
+    {
+        var counts = new int[Folders.Count + 1];
+        foreach (var path in gamePaths)
+        {
+            var index = 0;
+            while (index < Folders.Count && !path.StartsWith(Folders[index].Prefix, StringComparison.OrdinalIgnoreCase))
+                index++;
+            counts[index]++;
+        }
+        var parts = new List<string>();
+        for (var index = 0; index <= Folders.Count; index++)
+        {
+            if (counts[index] > 0)
+                parts.Add(FormattableString.Invariant($"{(index < Folders.Count ? Folders[index].Name : "other")} {counts[index]}"));
+        }
+        return parts.Count == 0 ? "none" : string.Join(", ", parts);
     }
 
     private sealed record Pending(

@@ -986,7 +986,8 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         Assert.Equal(HumanActorPhase.Visible, baseline.Phase);
         Assert.Contains(lines, line => line.Contains("readback equal to the stored reference in every applied field", StringComparison.Ordinal) &&
             line.EndsWith("weapon scope W-1: MainHand and OffHand not compared (2 slot entries left out; Glamourer's weapon compatibility " +
-                "applies); every other equipment slot, meta state and customization strict.", StringComparison.Ordinal));
+                "applies); main- and off-hand material entries not compared (0 valid weapon key(s) left out); every other equipment slot, " +
+                "meta state, material entry and customization strict.", StringComparison.Ordinal));
         // Names and counts only: no item id or other value reaches the log.
         Assert.DoesNotContain(lines, line => line.Contains("ItemId", StringComparison.Ordinal));
     }
@@ -1007,6 +1008,101 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         Assert.DoesNotContain("alpha 200 1", scene.Calls);
         Assert.False(scene.Exists(200));
         Assert.DoesNotContain(lines, line => line.Contains("ItemId\":", StringComparison.Ordinal));
+    }
+
+    // ---------- HV-6 G8 r4: weapon materials under W-1; folder counts in the resource diagnostics ----------
+
+    /// <summary>The weapon reference with one human and one main-hand material, both enabled.</summary>
+    private static readonly string WeaponMaterialReference = WeaponReference[..^1] +
+        ",\"Materials\":{\"01000203\":{\"Enabled\":true,\"DiffuseR\":1},\"02000000\":{\"Enabled\":true,\"DiffuseR\":1}}}";
+
+    [Fact]
+    public void AWeaponMaterialGlamourerLeavesAsTheReceiversIsToleratedAndCountedAndTheActorIsShown()
+    {
+        // The receiver's own weapon: no main-hand material in the readback, another weapon item.
+        glamourer.StateJson = WeaponMaterialReference.Replace("\"ItemId\":101", "\"ItemId\":201", StringComparison.Ordinal)
+            .Replace(",\"02000000\":{\"Enabled\":true,\"DiffuseR\":1}", "", StringComparison.Ordinal);
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(Plan(reference: WeaponMaterialReference)), string.Join(" | ", lines));
+        RunUntil(baseline, HumanActorPhase.Visible);
+        Assert.Null(baseline.Stop);
+        Assert.Equal(HumanActorPhase.Visible, baseline.Phase);
+        Assert.Contains(lines, line => line.Contains("readback equal to the stored reference in every applied field", StringComparison.Ordinal) &&
+            line.Contains("main- and off-hand material entries not compared (1 valid weapon key(s) left out)", StringComparison.Ordinal));
+        // Counts only: no material key reaches the log.
+        Assert.DoesNotContain(lines, line => line.Contains("02000000", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void AHumanMaterialMismatchStillStopsHiddenAndNamesOnlyTheEntry()
+    {
+        glamourer.StateJson = WeaponMaterialReference
+            .Replace("\"01000203\":{\"Enabled\":true,\"DiffuseR\":1}", "\"01000203\":{\"Enabled\":true,\"DiffuseR\":0.5}", StringComparison.Ordinal)
+            .Replace(",\"02000000\":{\"Enabled\":true,\"DiffuseR\":1}", "", StringComparison.Ordinal);
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(Plan(reference: WeaponMaterialReference)));
+        RunUntil(baseline, HumanActorPhase.Visible);
+        Assert.Equal("glamourer: the readback differs from the stored reference in Materials (fields: Materials.01000203); the state is uncertain", baseline.Stop);
+        Assert.DoesNotContain("alpha 200 1", scene.Calls);
+        Assert.False(scene.Exists(200));
+    }
+
+    [Fact]
+    public void AMissingRequiredRedirectInPhaseOneIsCountedByFolderOnly()
+    {
+        penumbra.ActorOmits.Add(FakeHumanActorPenumbra.Skeleton);
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(Plan()));
+        RunUntil(baseline, HumanActorPhase.Dressing);
+        Assert.Equal("phase 1: 1 of 2 required redirect(s) were not reported for the actor after the redraw (missing by folder: human 1)", baseline.Stop);
+    }
+
+    [Fact]
+    public void ADeferredRedirectInPhaseOneIsCountedByFolderAndAPhaseOneWithNoneSaysNothingMore()
+    {
+        penumbra.ActorOmits.Add(FakeHumanActorPenumbra.TopModel);
+        penumbra.ActorOmitsReads = 1;
+        Visible();
+        Assert.Contains(lines, line => line.StartsWith(Prefix + "Penumbra phase 1 confirmed: 2 of 2 required redirect(s) reported", StringComparison.Ordinal) &&
+            line.EndsWith("player's collection unchanged; not yet reported by folder: equipment 1.", StringComparison.Ordinal));
+
+        using var all = new HumanCatalogueSpawnTests();
+        all.Visible();
+        Assert.Contains(all.lines, line => line.StartsWith(Prefix + "Penumbra phase 1 confirmed: 2 of 2 required redirect(s) reported", StringComparison.Ordinal) &&
+            line.EndsWith("player's collection unchanged.", StringComparison.Ordinal));
+        Assert.DoesNotContain(all.lines, line => line.Contains("by folder", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void AMissingRedirectInPhaseTwoIsCountedByFolderAndStillStops()
+    {
+        penumbra.ActorOmits.Add(FakeHumanActorPenumbra.TopModel);
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(Plan()));
+        RunUntil(baseline, HumanActorPhase.Visible);
+        Assert.Equal("phase 2: 1 of 3 packaged redirect(s) were not reported for the actor after the redraw " +
+            "(0 swap(s) not reported; missing by folder: equipment 1)", baseline.Stop);
+        Assert.DoesNotContain("alpha 200 1", scene.Calls);
+        Assert.False(scene.Exists(200));
+    }
+
+    [Fact]
+    public void AWeaponFolderRedirectNeverReportedStillStopsPhaseTwo()
+    {
+        // G8 r4: the redirect requirement is unchanged. A file in a weapon folder may be any part's, so it is still required.
+        const string weaponModel = "chara/weapon/w0101/obj/body/b0001/model/w0101b0001.mdl";
+        var package = new HumanActorPenumbraPackage(
+            new Dictionary<string, string>(Package().Paths, StringComparer.OrdinalIgnoreCase) { [weaponModel] = Blob("wpn") }, 4, 1, 0, 0);
+        var baseline = Baseline(package: () => (package, EntryMeta, null));
+        Assert.True(baseline.Spawn(Plan()), string.Join(" | ", lines));
+        RunUntil(baseline, HumanActorPhase.Visible);
+        Assert.Contains(lines, line => line.StartsWith(Prefix + "Penumbra phase 1 confirmed: 2 of 2 required redirect(s) reported", StringComparison.Ordinal) &&
+            line.EndsWith("player's collection unchanged; not yet reported by folder: weapon 1.", StringComparison.Ordinal));
+        Assert.Equal("phase 2: 1 of 4 packaged redirect(s) were not reported for the actor after the redraw " +
+            "(0 swap(s) not reported; missing by folder: weapon 1)", baseline.Stop);
+        Assert.DoesNotContain("alpha 200 1", scene.Calls);
+        Assert.False(scene.Exists(200));
+        Assert.DoesNotContain(lines, line => line.Contains("w0101", StringComparison.Ordinal));
     }
 
     [Fact]

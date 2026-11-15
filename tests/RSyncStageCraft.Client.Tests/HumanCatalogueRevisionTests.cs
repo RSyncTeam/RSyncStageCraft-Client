@@ -244,6 +244,135 @@ public sealed class HumanCatalogueRevisionTests : IDisposable
         Assert.Equal(["Unknown"], HumanGlamourerComparison.Compare(Reference, With("\"FileVersion\":1,", "\"FileVersion\":1,\"Unknown\":{},"))!.Fields);
     }
 
+    // ---------- HV-6 G8 r4: weapon material keys under W-1, and folder counts ----------
+
+    [Theory]
+    // Main hand and off hand, slot 0, material below 10, row below 32: Glamourer's own validity rules.
+    [InlineData("02000000", true)]
+    [InlineData("03000000", true)]
+    [InlineData("02000900", true)]
+    [InlineData("0200091F", true)]
+    [InlineData("0300091F", true)]
+    [InlineData("03000415", true)]
+    // Just outside each rule: material 10, material 32, row 32, slot 1, type 4, types 0 and 1.
+    [InlineData("02000A00", false)]
+    [InlineData("02002000", false)]
+    [InlineData("02000020", false)]
+    [InlineData("02010000", false)]
+    [InlineData("03010000", false)]
+    [InlineData("04000000", false)]
+    [InlineData("00000000", false)]
+    [InlineData("01000000", false)]
+    [InlineData("01000203", false)]
+    // Not as Glamourer writes a key ({key:X8}): lower case, too short or long, not hexadecimal, signed or spaced.
+    [InlineData("0200091f", false)]
+    [InlineData("0200000", false)]
+    [InlineData("020000000", false)]
+    [InlineData("", false)]
+    [InlineData("0G000000", false)]
+    [InlineData("+2000000", false)]
+    [InlineData(" 2000000", false)]
+    [InlineData("0x020000", false)]
+    public void AWeaponMaterialKeyIsExactlyAValidMainOrOffHandKey(string key, bool weapon)
+    {
+        Assert.Equal(weapon, HumanGlamourerComparison.IsWeaponMaterialKey(key));
+    }
+
+    /// <summary>The reference with a human material and two enabled weapon materials.</summary>
+    private static readonly string WeaponMaterials = With(""Materials":{", ""Materials":{" +
+        ""01000203":{"Enabled":true,"Mode":"Legacy","DiffuseR":1}," +
+        ""02000000":{"Enabled":true,"Mode":"Legacy","DiffuseR":1}," +
+        ""03000105":{"Enabled":true,"Mode":"Legacy","DiffuseR":1},");
+
+    public static TheoryData<string, string, int> WeaponMaterialOmissions => new()
+    {
+        // Glamourer leaves the receiver's weapon: its material values differ.
+        { ""02000000":{"Enabled":true,"Mode":"Legacy","DiffuseR":1}", ""02000000":{"Enabled":true,"Mode":"Legacy","DiffuseR":0.5}", 2 },
+        // A weapon material missing from the readback.
+        { ""03000105":{"Enabled":true,"Mode":"Legacy","DiffuseR":1},", "", 2 },
+        // A weapon material disabled in the readback.
+        { ""02000000":{"Enabled":true,", ""02000000":{", 2 },
+        // A weapon material enabled only in the readback, at the boundary of the rules.
+        { ""Materials":{", ""Materials":{"0200091F":{"Enabled":true,"Mode":"Legacy","DiffuseR":1},", 3 },
+    };
+
+    [Theory]
+    [MemberData(nameof(WeaponMaterialOmissions))]
+    public void AValidWeaponMaterialEntryIsToleratedUnderPolicyW1AndCounted(string from, string to, int excluded)
+    {
+        Assert.Contains(from, WeaponMaterials, StringComparison.Ordinal);
+        var result = HumanGlamourerComparison.Compare(WeaponMaterials, WeaponMaterials.Replace(from, to, StringComparison.Ordinal))!;
+        Assert.Empty(result.Differing);
+        Assert.Empty(result.Fields);
+        Assert.Equal(excluded, result.ExcludedWeaponMaterials);
+        // The weapon materials are neither compared nor counted as unapplied: race and the disabled 00010204 only.
+        Assert.Equal(2, result.Unapplied);
+    }
+
+    public static TheoryData<string, string, string> StrictMaterials => new()
+    {
+        // The human's material: strict, even while the weapon materials differ.
+        { ""01000203":{"Enabled":true,"Mode":"Legacy","DiffuseR":1}", ""01000203":{"Enabled":true,"Mode":"Legacy","DiffuseR":0.5}", "Materials.01000203" },
+        { ""01000203":{"Enabled":true,"Mode":"Legacy","DiffuseR":1},", "", "Materials.01000203" },
+        // A readback-only enabled entry whose key is outside the weapon rules.
+        { ""Materials":{", ""Materials":{"02000A00":{"Enabled":true},", "Materials.02000A00" },
+        { ""Materials":{", ""Materials":{"02000020":{"Enabled":true},", "Materials.02000020" },
+        { ""Materials":{", ""Materials":{"02010000":{"Enabled":true},", "Materials.02010000" },
+        { ""Materials":{", ""Materials":{"04000000":{"Enabled":true},", "Materials.04000000" },
+        { ""Materials":{", ""Materials":{"0200001f":{"Enabled":true},", "Materials.0200001f" },
+        { ""Materials":{", ""Materials":{"01000300":{"Enabled":true},", "Materials.01000300" },
+        // A malformed key is never echoed and never exempt.
+        { ""Materials":{", ""Materials":{"02 00 00 00":{"Enabled":true},", "Materials.?" },
+    };
+
+    [Theory]
+    [MemberData(nameof(StrictMaterials))]
+    public void AHumanOrInvalidMaterialKeyStaysStrictWhileTheWeaponMaterialsDiffer(string from, string to, string field)
+    {
+        Assert.Contains(from, WeaponMaterials, StringComparison.Ordinal);
+        var readback = WeaponMaterials.Replace(""03000105":{"Enabled":true,"Mode":"Legacy","DiffuseR":1},", "", StringComparison.Ordinal)
+            .Replace(from, to, StringComparison.Ordinal);
+        var result = HumanGlamourerComparison.Compare(WeaponMaterials, readback)!;
+        Assert.Equal(["Materials"], result.Differing);
+        Assert.Equal([field], result.Fields);
+        Assert.Equal(2, result.ExcludedWeaponMaterials);
+    }
+
+    [Fact]
+    public void AReferenceEnabledInvalidKeyStaysStrictToo()
+    {
+        // The reference enables a key just outside the rules; the readback leaves it out.
+        var reference = With(""Materials":{", ""Materials":{"02000A00":{"Enabled":true,"DiffuseR":1},");
+        var result = HumanGlamourerComparison.Compare(reference, Reference)!;
+        Assert.Equal(["Materials"], result.Differing);
+        Assert.Equal(["Materials.02000A00"], result.Fields);
+        Assert.Equal(0, result.ExcludedWeaponMaterials);
+    }
+
+    [Fact]
+    public void TheFolderCountsNameOnlyAFolderClassAndACount()
+    {
+        Assert.Equal("none", HumanActorPenumbraStage.FolderCounts(Array.Empty<string>()));
+        string[] paths =
+        [
+            "chara/xls/bonedeformer/human.pbd",
+            "chara/weapon/w0101/obj/body/b0001/model/w0101b0001.mdl",
+            "chara/human/c0101/skeleton/base/b0001/skl_c0101b0001.sklb",
+            "Chara/Equipment/e0002/texture/v01_c0101e0002_top_n.tex",
+            "chara/equipment/e0001/model/c0101e0001_top.mdl",
+            "chara/accessory/a0001/model/c0101a0001_ear.mdl",
+            "chara/common/texture/skin_m.tex",
+            "chara/weaponx/w0101/a.tex",
+            "chara/weapon",
+            "vfx/common/eff/a.avfx",
+        ];
+        var counts = HumanActorPenumbraStage.FolderCounts(paths);
+        Assert.Equal("human 1, equipment 2, accessory 1, weapon 1, common 1, other 4", counts);
+        Assert.DoesNotContain("/", counts, StringComparison.Ordinal);
+        Assert.DoesNotContain("w0101", counts, StringComparison.Ordinal);
+        Assert.Equal(new[] { "human", "equipment", "accessory", "weapon", "common" }, HumanActorPenumbraStage.Folders.Select(folder => folder.Name).ToArray());
+    }
+
     [Fact]
     public void AComponentOnOneSideOnlyDiffersExceptMaterialsWithNothingEnabled()
     {
