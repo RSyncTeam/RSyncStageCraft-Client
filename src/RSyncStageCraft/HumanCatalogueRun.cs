@@ -76,7 +76,7 @@ internal sealed class HumanCatalogueRun
     private readonly Func<int> otherRscActors;
     // Coexistence (HV-6 only): RSC's other Debug puppets (T3-1, HV-1 to HV-4), which a shared human still never shares a scene with.
     private readonly Func<int> otherPuppets;
-    // Coexistence (HV-6 only): the creature host's current places (its owned and its current abandoned actors).
+    // Coexistence (HV-6 only): the creature host's current places, counted as that host admits against them (its owned actors).
     private readonly Func<int> creaturePlaces;
     private readonly HumanCatalogueSpawnRun spawn;
     private readonly HumanSharedActorRun? shared;
@@ -584,8 +584,7 @@ internal sealed class HumanCatalogueRun
     {
         try
         {
-            var places = creaturePlaces();
-            return places < 0 || places >= Core.Protocol.ActorCapacityPolicy.ActiveMaximumActorsPerScene ? HumanCoexistence.SceneFull : null;
+            return HumanCoexistence.HumanAdmissionRefusal(creaturePlaces());
         }
         catch (Exception exception)
         {

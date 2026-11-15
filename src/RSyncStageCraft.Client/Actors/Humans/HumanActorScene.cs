@@ -41,6 +41,29 @@ public static class HumanCoexistence
     public static string? CreaturePlaceRefusal(int humansHere, int creaturesHere) =>
         humansHere > 0 && Full(humansHere, creaturesHere) ? SceneFull : null;
 
+    /// <summary>
+    /// Coexistence: the actor places a shared human host holds now: 1 while a
+    /// human is followed (fetching or preparing, its allocation pending),
+    /// prepared, or held by the baseline in any phase; else 0.
+    /// </summary>
+    public static int HumanPlaces(bool followed, bool prepared, int baselineLive) =>
+        followed || prepared || baselineLive != 0 ? 1 : 0;
+
+    /// <summary>
+    /// Coexistence: whether the desired human is checked against the shared
+    /// limit now. Only one not yet followed is; a followed, prepared or drawn
+    /// human keeps its place and is never re-checked (admission, not occupancy).
+    /// </summary>
+    public static bool NeedsAdmission(bool hasTarget, bool followed) => hasTarget && !followed;
+
+    /// <summary>
+    /// Coexistence: why a new human waits, given the creature host's current
+    /// places (the same count that host admits against: its owned actors);
+    /// null when a place is free. An unusable count waits.
+    /// </summary>
+    public static string? HumanAdmissionRefusal(int creaturePlaces) =>
+        creaturePlaces < 0 || creaturePlaces >= ActorCapacityPolicy.ActiveMaximumActorsPerScene ? SceneFull : null;
+
     private static bool Full(int humansHere, int creaturesHere) =>
         (long)Math.Max(0, humansHere) + Math.Max(0, creaturesHere) >= ActorCapacityPolicy.ActiveMaximumActorsPerScene;
 }

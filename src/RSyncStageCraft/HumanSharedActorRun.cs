@@ -182,12 +182,13 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     {
         get
         {
+            bool followed, isPrepared;
             lock (gate)
             {
-                if (current is not null || prepared is not null)
-                    return 1;
+                followed = current is not null;
+                isPrepared = prepared is not null;
             }
-            return baseline.LiveCount != 0 ? 1 : 0;
+            return HumanCoexistence.HumanPlaces(followed, isPrepared, baseline.LiveCount);
         }
     }
 
@@ -246,7 +247,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         // yet followed is checked against the shared actor limit, and it then
         // waits (reported like a scene exit, never refused, so it is admitted
         // once a place frees up). A followed or drawn human keeps its place.
-        if (target is not null && current is null && SafeAdmissionExit() is { } full)
+        if (HumanCoexistence.NeedsAdmission(target is not null, current is not null) && SafeAdmissionExit() is { } full)
         {
             exit = full;
             target = null;

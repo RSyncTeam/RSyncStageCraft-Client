@@ -1091,7 +1091,8 @@ public sealed class ActorLocalObjectHostTests
         Assert.Contains(host.Unsupported, report => report.ObjectId == refused.ObjectId && report.Reason == ActorLocalObjectHost.LimitReason);
         Assert.Equal(creates, backend.Calls.Count(call => call.StartsWith("Create", StringComparison.Ordinal)));
 
-        // Occupancy is not re-checked: a larger count never drops, hides or redraws a drawn actor.
+        // Occupancy is not re-checked: the count is read only in SpawnOwned's admission (ApplyOwned and Tick never
+        // read it), so a larger count never drops, hides or redraws a drawn actor.
         var before = backend.Calls.Count;
         others = 3;
         host.Tick();
@@ -1109,6 +1110,29 @@ public sealed class ActorLocalObjectHostTests
         Assert.Equal(1, freed);
         Assert.Equal(ApplyPortStatus.AwaitingPayload, host.SpawnOwned(Request(refused)).Status);
         Assert.Equal(ActorCapacityPolicy.ActiveMaximumActorsPerScene, host.OwnedCount);
+    }
+
+    [Fact]
+    public void AbandonedRecordsCountOnNeitherSideOfTheSharedLimit()
+    {
+        // The human's admission counts the creature host's OwnedCount, the same count this host admits against;
+        // a current abandoned record (kept, never reclaimed) takes no place on either side, so arrival order
+        // cannot change the outcome.
+        var backend = new FakeBackend();
+        var host = Host(backend, otherActors: () => 1);
+        var lost = Actor();
+        var lostHandle = Draw(host, backend, lost);
+        backend.Objects.Values.Single(item => item.ObjectHandle == lostHandle.OwnershipId).Name = null;
+        Assert.Throws<InvalidOperationException>(() => host.ApplyOwned(lostHandle, lost with { Revision = new(2), Yaw = 1f }));
+        host.DestroyAll();
+        Assert.Equal(lost.ObjectId, Assert.Single(host.Abandoned).ObjectId);
+        Assert.Equal(0, host.OwnedCount);
+
+        for (var index = 0; index < ActorCapacityPolicy.ActiveMaximumActorsPerScene - 1; index++)
+            Draw(host, backend, Actor());
+        Assert.Equal(ActorCapacityPolicy.ActiveMaximumActorsPerScene - 1, host.OwnedCount);
+        Assert.Equal(ActorLocalObjectHost.LimitReason, host.SpawnOwned(Request(Actor())).Error);
+        Assert.Single(host.Abandoned);
     }
 
     [Theory]

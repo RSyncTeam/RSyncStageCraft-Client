@@ -333,6 +333,38 @@ public sealed class HumanActorsIntegrationTests : IDisposable
         Assert.Equal(expected, HumanCoexistence.CreaturePlaceRefusal(humans, creatures));
     }
 
+    [Theory]
+    [InlineData(false, false, 0, 0)]
+    [InlineData(true, false, 0, 1)] // followed: fetching or preparing, its allocation pending
+    [InlineData(false, true, 0, 1)] // prepared, not yet spawned
+    [InlineData(false, false, 1, 1)] // held by the baseline in any phase
+    [InlineData(true, true, 1, 1)]
+    public void AHumanHoldsOnePlaceFromTheMomentItIsFollowed(bool followed, bool prepared, int baselineLive, int expected)
+    {
+        Assert.Equal(expected, HumanCoexistence.HumanPlaces(followed, prepared, baselineLive));
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false)] // a followed or drawn human keeps its place and is never re-checked
+    [InlineData(false, true, false)]
+    public void OnlyAHumanNotYetFollowedIsCheckedForAPlace(bool hasTarget, bool followed, bool expected)
+    {
+        Assert.Equal(expected, HumanCoexistence.NeedsAdmission(hasTarget, followed));
+    }
+
+    [Theory]
+    [InlineData(0, null)]
+    [InlineData(7, null)] // seven creatures: the human takes the eighth place
+    [InlineData(8, HumanCoexistence.SceneFull)]
+    [InlineData(9, HumanCoexistence.SceneFull)]
+    [InlineData(-1, HumanCoexistence.SceneFull)]
+    public void ANewHumanWaitsOnlyWhileCreaturesHoldEveryPlace(int creaturePlaces, string? expected)
+    {
+        Assert.Equal(expected, HumanCoexistence.HumanAdmissionRefusal(creaturePlaces));
+    }
+
     [Fact]
     public void TheFullSceneTextIsTheExistingActorLimitText()
     {

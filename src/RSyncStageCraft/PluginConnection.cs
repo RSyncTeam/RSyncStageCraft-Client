@@ -330,8 +330,9 @@ internal sealed class PluginConnection
                         (t31?.OccupiedSlots ?? 0) + (hv1?.LiveCount ?? 0) + (hv2?.LiveCount ?? 0) + (hv3?.LiveCount ?? 0) + (hv4?.LiveCount ?? 0),
                     // Coexistence: the shared human still never shares a scene with these Debug puppets...
                     () => (t31?.OccupiedSlots ?? 0) + (hv1?.LiveCount ?? 0) + (hv2?.LiveCount ?? 0) + (hv3?.LiveCount ?? 0) + (hv4?.LiveCount ?? 0),
-                    // ...but shares the actor limit with creatures: the owned ones and the current abandoned records (not the lifetime AbandonedCount).
-                    () => actors.OwnedCount + actors.Abandoned.Count,
+                    // ...but shares the actor limit with creatures, counted exactly as the creature host admits against it: its owned
+                    // actors (neither side counts abandoned records, and never the lifetime AbandonedCount).
+                    () => actors.OwnedCount,
                     () => Service.Status.State is not (ServerConnectionState.Disabled or ServerConnectionState.NotConfigured
                         or ServerConnectionState.SignInRefused or ServerConnectionState.Stopped),
                     log,
@@ -571,9 +572,10 @@ internal sealed class PluginConnection
         {
             // Coexistence: the shared human gave up its place; a creature refused for the actor limit gets its turn (the existing path).
             var places = hv5?.Shared?.Occupied ?? 0;
-            if (places < humanPlaces)
-                Objects.Actors?.OtherActorReleased();
+            var freed = places < humanPlaces;
             humanPlaces = places;
+            if (freed)
+                Objects.Actors?.OtherActorReleased();
         }
         catch (Exception exception)
         {
