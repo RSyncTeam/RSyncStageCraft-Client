@@ -287,7 +287,7 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         Assert.Equal(Expected(CustomizeReferences.TestPlayer(), AuRaRaenFemale), scene.At(200).Customize);
         Assert.Contains(lines, line => line.StartsWith(Prefix + "after the copies: ", StringComparison.Ordinal) &&
             line.EndsWith($"; player {AuRaRaenFemaleBytes}, actor {AuRaRaenFemaleBytes}, entry {HyurMidlanderMale}.", StringComparison.Ordinal));
-        Assert.Contains(Prefix + $"customization: all 26 bytes written to the hidden, undrawn actor from the entry's export and read back " +
+        Assert.Contains(Prefix + $"customization: all 26 bytes written to the hidden, undrawn actor and read back (25 bytes and byte 7's Highlights bit from the entry's export) " +
             $"({AuRaRaenFemaleBytes} after the copies; {HyurMidlanderMale} now); byte 7's unexported bits: policy P7-a, the receiver's own kept, " +
             "not the saved look's; the player was only read.", lines);
         Assert.Equal(HumanActorPhase.AssigningBeforeDraw, baseline.Phase);
@@ -1496,7 +1496,7 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         public HumanPuppetScanEntry? ScanEntry(int globalIndex) => scene.ScanEntry(globalIndex);
         public void WriteName(nint actor, string name) => scene.WriteName(actor, name);
         public void WriteHomeWorld(nint actor, ushort homeWorld) => scene.WriteHomeWorld(actor, homeWorld);
-        public void WriteCustomize(nint actor, byte[] customize) => scene.WriteCustomize(actor, customize);
+        public void WriteAppearance(nint actor, byte[] customize) => scene.WriteAppearance(actor, customize);
         public void CopyCharacter(nint actor, nint source) => scene.CopyCharacter(actor, source);
         public HumanActorPlacement? ReadPlacement(nint address) => scene.ReadPlacement(address);
         public void Place(nint actor, HumanActorPlacement placement) => scene.Place(actor, placement);

@@ -777,20 +777,20 @@ public sealed class ReleaseDebugSeparationTests
         // the synthetic tests, not here.
         const string backend = HumanPuppetNamespace + "IHumanActorBackend";
         var client = typeof(RSyncStageCraft.Core.RSyncStageCraftRuntime).Assembly;
-        Assert.Equal(Debug, client.GetType(backend)?.GetMethod("WriteCustomize") is not null);
+        Assert.Equal(Debug, client.GetType(backend)?.GetMethod("WriteAppearance") is not null);
         Assert.Null(client.GetType(backend)?.GetMethod("WriteIdentity"));
-        Assert.Equal(Debug, Plugin.HasMethod(Hv1NativeType, "WriteCustomize"));
+        Assert.Equal(Debug, Plugin.HasMethod(Hv1NativeType, "WriteAppearance"));
         Assert.False(Plugin.HasMethod(Hv1NativeType, "WriteIdentity"));
-        Assert.Empty(Plugin.ReferenceCallers(target => target.Name == "WriteCustomize"));
+        Assert.Empty(Plugin.ReferenceCallers(target => target.Name == "WriteAppearance"));
         if (!DebugBuild())
         {
-            Assert.Empty(Client.Callers(target => target.Name == "WriteCustomize"));
+            Assert.Empty(Client.Callers(target => target.Name == "WriteAppearance"));
             return;
         }
-        var writer = Assert.Single(Client.Callers(target => target.Type == backend && target.Name == "WriteCustomize"));
+        var writer = Assert.Single(Client.Callers(target => target.Type == backend && target.Name == "WriteAppearance"));
         Assert.StartsWith(Hv1BaselineType, writer.Type, StringComparison.Ordinal);
         Assert.StartsWith("<Spawn>", writer.Name, StringComparison.Ordinal);
-        Assert.Equal(writer, Assert.Single(Client.Callers(target => target.Name == "WriteCustomize")));
+        Assert.Equal(writer, Assert.Single(Client.Callers(target => target.Name == "WriteAppearance")));
     }
 
     private const string Hv6RunType = "RSyncStageCraft.HumanSharedActorRun";

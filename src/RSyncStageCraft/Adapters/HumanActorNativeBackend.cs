@@ -180,7 +180,7 @@ internal sealed unsafe class HumanActorNativeBackend : IHumanActorBackend
         ((GameCharacter*)gameObject)->HomeWorld = homeWorld;
     }
 
-    public void WriteCustomize(nint actor, byte[] customize)
+    public void WriteAppearance(nint actor, byte[] customize)
     {
         // HV-6 G8 r1 only, on RSC's own proven actor before its first draw: the whole 26-byte array. A non-character,
         // one that already has a draw object (the game would not rebuild it from them), or anything but 26 bytes is

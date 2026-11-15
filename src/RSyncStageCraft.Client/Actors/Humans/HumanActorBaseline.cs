@@ -48,13 +48,13 @@ public interface IHumanActorBackend
     void WriteHomeWorld(nint actor, ushort homeWorld);
 
     /// <summary>
-    /// HV-6 G8 r1 only: the whole 26-byte <c>DrawData.CustomizeData</c>, on
+    /// HV-6 G8 r1 only: all 26 bytes of <c>DrawData.CustomizeData</c>, on
     /// RSC's own proven actor, after the copies and before its first draw.
     /// Nothing is written unless <paramref name="customize"/> is exactly 26
     /// bytes and the actor is a character with no draw object. No draw-object
     /// call and no redraw.
     /// </summary>
-    void WriteCustomize(nint actor, byte[] customize);
+    void WriteAppearance(nint actor, byte[] customize);
 
     /// <summary>
     /// <c>CharacterSetup.CopyFromCharacter</c>: the position flag (which
@@ -266,8 +266,8 @@ public interface IHumanActorShowCheck
 /// <para>HV-6 G8 r1: the receiving player need not share the entry's
 /// identity. Before creation the entry's race, clan, gender and body type
 /// must be a playable adult identity, and the entry's stored Glamourer
-/// reference must decode to the whole 26-byte customize array
-/// (<see cref="HumanCustomizeInitialization"/>), or the spawn is refused with
+/// reference must decode to every exported customize field (25 bytes and
+/// byte 7's Highlights bit, <see cref="HumanCustomizeInitialization"/>), or the spawn is refused with
 /// nothing created. After the copies, on the hidden actor that has no draw
 /// object yet, all 26 bytes are written when the copies left anything else
 /// (byte 7's unexported bits follow policy P7-a: the receiver's own are kept;
@@ -546,7 +546,7 @@ public sealed class HumanActorBaseline
             {
                 if (copied.HasHumanModel)
                     return Halt("identity", "the actor already has a draw object before its customization is written", candidate);
-                if (Write(candidate, "customization", owned => backend.WriteCustomize(owned, (byte[])expected.Clone())) is { } lostAtIdentity)
+                if (Write(candidate, "customization", owned => backend.WriteAppearance(owned, (byte[])expected.Clone())) is { } lostAtIdentity)
                     return Lost(lostAtIdentity);
                 if (OwnershipMismatch(candidate) is { } lostAfterIdentity)
                     return Lost("after the customization: " + lostAfterIdentity);
@@ -558,7 +558,7 @@ public sealed class HumanActorBaseline
                 if (!string.Equals(initialized.Name, name, StringComparison.Ordinal) || !initialized.NameTerminated ||
                     initialized.RawKind != PlayerKind || initialized.HasHumanModel)
                     return Halt("identity", "the name, the kind or the undrawn state did not read back after the customization", candidate);
-                log(prefix + $"customization: all 26 bytes written to the hidden, undrawn actor from the entry's export and read back " +
+                log(prefix + $"customization: all 26 bytes written to the hidden, undrawn actor and read back (25 bytes and byte 7's Highlights bit from the entry's export) " +
                     $"({Bytes(afterCopies)} after the copies; {Bytes(read)} now); byte 7's unexported bits: policy " +
                     $"{HumanCustomizeInitialization.Policy}, the receiver's own kept, not the saved look's; the player was only read.");
             }

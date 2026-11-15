@@ -401,7 +401,7 @@ internal sealed class FakeHumanActorScene : IHumanActorBackend
     /// when <see cref="CustomizeWriteIgnored"/> is set. Like the native one, it
     /// writes nothing unless given exactly 26 bytes.
     /// </summary>
-    public void WriteCustomize(nint actor, byte[] customize)
+    public void WriteAppearance(nint actor, byte[] customize)
     {
         var obj = byAddress[actor];
         Calls.Add($"customize {obj.GlobalIndex}");

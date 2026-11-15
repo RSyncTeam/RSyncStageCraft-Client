@@ -4,9 +4,10 @@ using System.Text.Json;
 namespace RSyncStageCraft.Core.Actors.Humans;
 
 /// <summary>
-/// HV-6 G8 r1 (Debug only): the actor's whole 26-byte customize array,
-/// decoded before anything is created from the entry's stored Glamourer
-/// readback reference (C7, <c>GetState</c> as JSON), and written to the
+/// HV-6 G8 r1 (Debug only): the actor's 26-byte customize array (every
+/// exported field; byte 7's unexported bits per policy P7-a), decoded
+/// before anything is created from the entry's stored Glamourer readback
+/// reference (C7, <c>GetState</c> as JSON), and written to the
 /// hidden actor before its first draw.
 /// <para>The reference's <c>"Customize"</c> object is Glamourer 1.7.1.3's
 /// <c>DesignBase.SerializeCustomize</c> for a human: one object per
