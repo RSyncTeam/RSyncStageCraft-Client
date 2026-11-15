@@ -68,6 +68,21 @@ public interface IHumanActorBackend
     /// <summary>Position, default position, rotation and default rotation.</summary>
     void Place(nint actor, HumanActorPlacement placement);
 
+    /// <summary>
+    /// I1 r3: where the actor's current human draw object is drawn (its scene
+    /// position, and the yaw of its rotation), or null when it has no human
+    /// draw object or it cannot be read. Read only.
+    /// </summary>
+    HumanActorPlacement? ReadDrawnPlacement(nint address);
+
+    /// <summary>
+    /// I1 r3, only from <see cref="HumanActorBaseline.Move"/>: the current human
+    /// draw object's scene position and rotation (about the vertical axis),
+    /// directly, with no redraw. Its scale and everything else are left as
+    /// they are. Nothing is written when there is no human draw object.
+    /// </summary>
+    void PlaceDrawn(nint actor, HumanActorPlacement placement);
+
     /// <summary>Clears the targetable bit and hides the nameplate, as RSC's other actors are.</summary>
     void MakeUntargetable(nint actor);
 
@@ -628,6 +643,13 @@ public sealed class HumanActorBaseline
     /// <paramref name="placement"/>, with checks 1–5 before the write and the
     /// placement read back after it. A placement that does not read back is a
     /// stop (the actor is deleted). False when nothing was moved.
+    /// <para>I1 r3: the object's placement alone does not move what is drawn.
+    /// When the actor has a human draw object, that draw object is moved too,
+    /// in the same checked write, and its own placement must read back; the
+    /// object's read-back alone is never a success then. Without a human draw
+    /// object (before the first draw, or while one is being replaced) only the
+    /// object is placed, and the game builds the next draw object there. No
+    /// redraw, no alpha change and no scale write.</para>
     /// </summary>
     public bool Move(HumanActorPlacement placement)
     {
@@ -636,14 +658,36 @@ public sealed class HumanActorBaseline
         if (!float.IsFinite(placement.Position.X) || !float.IsFinite(placement.Position.Y) || !float.IsFinite(placement.Position.Z) ||
             !float.IsFinite(placement.Rotation))
             return Decline("the placement is not finite");
-        if (Write(current, "move", owned => backend.Place(owned, placement)) is { } lost)
+        var drawn = false;
+        if (Write(current, "move", owned =>
+            {
+                backend.Place(owned, placement);
+                drawn = backend.ReadFacts(owned).HasHumanModel;
+                if (drawn)
+                    backend.PlaceDrawn(owned, placement);
+            }) is { } lost)
             return Lost(lost);
         if (backend.ReadPlacement(current.Address) is not { } placed ||
             Vector3.Distance(placed.Position, placement.Position) > PlacementTolerance ||
             MathF.Abs(placed.Rotation - placement.Rotation) > PlacementTolerance)
             return Halt("move", "the placement did not read back", current);
+        if (drawn && (backend.ReadDrawnPlacement(current.Address) is not { } shown ||
+            Vector3.Distance(shown.Position, placement.Position) > PlacementTolerance ||
+            YawDifference(shown.Rotation, placement.Rotation) > PlacementTolerance))
+            return Halt("move", "the drawn model did not move with the placement", current);
         return true;
     }
+
+    /// <summary>I1 r3: a draw object's rotation for a yaw (radians, about the vertical axis), as RSC's creature actors set it.</summary>
+    public static Quaternion DrawnRotation(float yaw) => Quaternion.CreateFromAxisAngle(Vector3.UnitY, yaw);
+
+    /// <summary>I1 r3: the yaw (radians, in (−π, π]) of a draw object's rotation about the vertical axis.</summary>
+    public static float DrawnYaw(Quaternion rotation) =>
+        MathF.Atan2(2f * (rotation.W * rotation.Y + rotation.X * rotation.Z),
+            1f - 2f * (rotation.X * rotation.X + rotation.Y * rotation.Y));
+
+    /// <summary>I1 r3: the smallest angle between two yaws, so −π and π are the same facing.</summary>
+    public static float YawDifference(float a, float b) => MathF.Abs(MathF.IEEERemainder(a - b, MathF.Tau));
 
     /// <summary>Every framework update, on the game thread.</summary>
     public void OnFrameworkUpdate()

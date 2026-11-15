@@ -808,6 +808,8 @@ internal sealed class StickyModelBackend(FakeHumanActorScene scene) : IHumanActo
     public void CopyCharacter(nint actor, nint source) => scene.CopyCharacter(actor, source);
     public HumanActorPlacement? ReadPlacement(nint address) => scene.ReadPlacement(address);
     public void Place(nint actor, HumanActorPlacement placement) => scene.Place(actor, placement);
+    public HumanActorPlacement? ReadDrawnPlacement(nint address) => scene.ReadDrawnPlacement(address);
+    public void PlaceDrawn(nint actor, HumanActorPlacement placement) => scene.PlaceDrawn(actor, placement);
     public void MakeUntargetable(nint actor) => scene.MakeUntargetable(actor);
     public void SetAlpha(nint actor, float alpha) => scene.SetAlpha(actor, alpha);
     public bool IsReadyToDraw(nint actor) => scene.IsReadyToDraw(actor);

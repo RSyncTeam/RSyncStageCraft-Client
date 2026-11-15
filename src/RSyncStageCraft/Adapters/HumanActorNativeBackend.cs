@@ -1,4 +1,5 @@
 #if RSC_DEVELOPMENT
+using System.Numerics;
 using System.Text;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
@@ -226,6 +227,34 @@ internal sealed unsafe class HumanActorNativeBackend : IHumanActorBackend
         gameObject->DefaultPosition = placement.Position;
         gameObject->Rotation = placement.Rotation;
         gameObject->DefaultRotation = placement.Rotation;
+    }
+
+    public HumanActorPlacement? ReadDrawnPlacement(nint address)
+    {
+        try
+        {
+            var gameObject = (GameObjectStruct*)address;
+            if (gameObject == null || !IsHumanDrawObject(gameObject))
+                return null;
+            var drawn = (SceneObject*)gameObject->DrawObject;
+            return new HumanActorPlacement(drawn->Position, HumanActorBaseline.DrawnYaw(drawn->Rotation));
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public void PlaceDrawn(nint actor, HumanActorPlacement placement)
+    {
+        // I1 r3, only from the baseline's checked move: the current human draw object's position and rotation, as
+        // BattleCharaActorBackend.SetTransform sets a creature's. Its scale is not written; no redraw.
+        var gameObject = (GameObjectStruct*)actor;
+        if (gameObject == null || !IsHumanDrawObject(gameObject))
+            return;
+        var drawn = (SceneObject*)gameObject->DrawObject;
+        drawn->Position = placement.Position;
+        drawn->Rotation = HumanActorBaseline.DrawnRotation(placement.Rotation);
     }
 
     public void MakeUntargetable(nint actor)

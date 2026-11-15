@@ -314,6 +314,10 @@ internal sealed class FakeHumanActorScene : IHumanActorBackend
     /// <summary>HV-4: runs inside the home world write, before it lands.</summary>
     public Action? DuringWorldWrite { get; set; }
     public bool DrawAppears { get; set; } = true;
+    /// <summary>I1 r3: the draw object's own placement write is recorded and not applied (what T-I1 observed).</summary>
+    public bool DrawnWriteIgnored { get; set; }
+    /// <summary>I1 r3: a human draw object is reported, but its placement cannot be read.</summary>
+    public bool DrawnReadFails { get; set; }
     /// <summary>Ready-to-draw reads before the first true one.</summary>
     public int ReadyAfter { get; set; }
 
@@ -376,7 +380,7 @@ internal sealed class FakeHumanActorScene : IHumanActorBackend
         if (!byAddress.TryGetValue(address, out var obj))
             return new(-1, 0, 0, -1, null, false, 0, 0, 0, false, null, true);
         return new(obj.GlobalIndex, (ulong)obj.EntityId, obj.EntityId, obj.Kind, obj.Name, obj.Name is not null, obj.World, 0,
-            HumanPuppetFacts.NoOwner, obj.DrawEnabled && (DrawAppears || obj == Player), (byte[]?)obj.Customize?.Clone(), obj.Targetable);
+            HumanPuppetFacts.NoOwner, HasHumanModel(obj), (byte[]?)obj.Customize?.Clone(), obj.Targetable);
     }
 
     public void WriteName(nint actor, string name)
@@ -440,6 +444,25 @@ internal sealed class FakeHumanActorScene : IHumanActorBackend
         obj.Rotation = placement.Rotation;
     }
 
+    /// <summary>I1 r3: the human draw object's placement, separate from the object's; null without one.</summary>
+    public HumanActorPlacement? ReadDrawnPlacement(nint address) =>
+        byAddress.TryGetValue(address, out var obj) && HasHumanModel(obj) && !DrawnReadFails
+            ? new HumanActorPlacement(obj.DrawnPosition, obj.DrawnRotation)
+            : null;
+
+    /// <summary>I1 r3: like the native one, writes nothing without a human draw object.</summary>
+    public void PlaceDrawn(nint actor, HumanActorPlacement placement)
+    {
+        var obj = byAddress[actor];
+        Calls.Add($"place drawn {obj.GlobalIndex}");
+        if (!HasHumanModel(obj) || DrawnWriteIgnored)
+            return;
+        obj.DrawnPosition = placement.Position;
+        obj.DrawnRotation = placement.Rotation;
+    }
+
+    private bool HasHumanModel(Obj obj) => obj.DrawEnabled && (DrawAppears || obj == Player);
+
     public void MakeUntargetable(nint actor)
     {
         var obj = byAddress[actor];
@@ -469,6 +492,9 @@ internal sealed class FakeHumanActorScene : IHumanActorBackend
         var obj = byAddress[actor];
         Calls.Add($"draw on {obj.GlobalIndex}");
         obj.DrawEnabled = true;
+        // I1 r3: the game builds the draw object where the object stands; later object writes do not move it.
+        obj.DrawnPosition = obj.Position;
+        obj.DrawnRotation = obj.Rotation;
         DuringDraw?.Invoke(obj);
     }
 
@@ -504,6 +530,9 @@ internal sealed class FakeHumanActorScene : IHumanActorBackend
         public bool Targetable { get; set; } = true;
         public bool DrawEnabled { get; set; }
         public float Alpha { get; set; } = 1f;
+        /// <summary>I1 r3: where the human draw object is drawn, set when it is built.</summary>
+        public Vector3 DrawnPosition { get; set; }
+        public float DrawnRotation { get; set; }
     }
 }
 #endif

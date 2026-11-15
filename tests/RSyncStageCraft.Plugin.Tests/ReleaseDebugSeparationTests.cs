@@ -793,6 +793,32 @@ public sealed class ReleaseDebugSeparationTests
         Assert.Equal(writer, Assert.Single(Client.Callers(target => target.Name == "WriteAppearance")));
     }
 
+    [Fact]
+    public void TheDrawnMoveExistsOnlyInDebugAndOnlyTheMoveWritesIt()
+    {
+        // I1 r3 (T-I1's movement STOP): positive absence in Release. In Debug, only the baseline's move calls the
+        // draw object's placement write, no plugin method calls it, and only the native adapter implements it, so
+        // the spawn's placement before the first draw never writes a draw object. That the move writes it only
+        // while a human draw object exists, and reads it back, is a runtime branch, proved by the synthetic tests.
+        const string backend = HumanPuppetNamespace + "IHumanActorBackend";
+        var client = typeof(RSyncStageCraft.Core.RSyncStageCraftRuntime).Assembly;
+        Assert.Equal(Debug, client.GetType(backend)?.GetMethod("PlaceDrawn") is not null);
+        Assert.Equal(Debug, client.GetType(backend)?.GetMethod("ReadDrawnPlacement") is not null);
+        Assert.Equal(Debug, Plugin.HasMethod(Hv1NativeType, "PlaceDrawn"));
+        Assert.Equal(Debug, Plugin.HasMethod(Hv1NativeType, "ReadDrawnPlacement"));
+        Assert.Empty(Plugin.ReferenceCallers(target => target.Name == "PlaceDrawn"));
+        if (!DebugBuild())
+        {
+            Assert.Empty(Client.Callers(target => target.Name == "PlaceDrawn"));
+            return;
+        }
+        // The write sits in a lambda inside the move: the caller is the move's compiler-generated method.
+        var writer = Assert.Single(Client.Callers(target => target.Type == backend && target.Name == "PlaceDrawn"));
+        Assert.StartsWith(Hv1BaselineType, writer.Type, StringComparison.Ordinal);
+        Assert.StartsWith("<Move>", writer.Name, StringComparison.Ordinal);
+        Assert.Equal(writer, Assert.Single(Client.Callers(target => target.Name == "PlaceDrawn")));
+    }
+
     private const string Hv6RunType = "RSyncStageCraft.HumanSharedActorRun";
 
     /// <summary>HV-6's Client types: the facts, the package and its builder, the received entry, the preparation and the steps.</summary>
