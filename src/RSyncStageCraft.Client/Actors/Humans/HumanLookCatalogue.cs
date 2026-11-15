@@ -65,6 +65,7 @@ public static class HumanLookCatalogue
 {
     public const string Kind = "Human look";
     public const string CopyDisabled = "A human look is used for human actors; it cannot be copied into Glamourer.";
+    public const string CopyUnclassified = "This entry's format could not be read yet, so Make a Copy is not offered; press Refresh.";
     public const string StillReferenced =
         "A human actor placed from this look still uses it. Delete that actor in Actors first; nothing was changed.";
 

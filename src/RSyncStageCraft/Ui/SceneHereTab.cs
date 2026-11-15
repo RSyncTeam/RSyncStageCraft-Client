@@ -56,8 +56,7 @@ internal sealed class SceneHereTab
             rows = rows.Concat(SceneHere.HumanRows(
                 Core.Actors.Humans.HumanActorsHere.In(connection.Runtime.HumanActors.Read(), place),
                 connection.Service.SelfUserId,
-                connection.HumanLooks.NameOf,
-                connection.Service.OwnerDisplayName)).ToArray();
+                connection.HumanLooks.NameOf)).ToArray();
 #endif
             ImGui.TextDisabled(SceneHere.Counts(rows, ActorCapacityPolicy.ActiveMaximumActorsPerScene));
             DrawRows(rows);

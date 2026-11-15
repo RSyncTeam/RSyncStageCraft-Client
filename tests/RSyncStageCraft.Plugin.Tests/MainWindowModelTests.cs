@@ -388,7 +388,7 @@ public sealed class MainWindowModelTests
         var mine = new HumanActorState(Id(2), new ObjectRevision(1), Me, scene, new string('a', 64), new Vector3State(0, 0, 0), 0);
         var theirs = new HumanActorState(Id(1), new ObjectRevision(1), Other, scene, new string('b', 64), new Vector3State(0, 0, 0), 0);
 
-        var humans = SceneHere.HumanRows([mine, theirs], Me, bundle => "Look " + bundle[..1], _ => null);
+        var humans = SceneHere.HumanRows([mine, theirs], Me, bundle => "Look " + bundle[..1]);
 
         Assert.Equal(
             new[]

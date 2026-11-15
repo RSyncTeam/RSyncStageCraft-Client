@@ -366,10 +366,14 @@ internal sealed class AppearanceWindow
             ImGui.TextDisabled($"by {OwnerLabel(bundle)} · {AppearanceCaptureText.Size(bundle.TotalBytes)}");
 #if RSC_DEVELOPMENT
             // I1: a human look is for human actors; Make a Copy is not offered, with the reason.
-            if (HumanRow(bundle, self).CopyRefusal is { } copyRefusal)
+            // An unread manifest might be a human look: Copy is held back until it is classified (fails closed).
+            if ((formats.ContainsKey(bundle.BundleId) ? HumanRow(bundle, self).CopyRefusal : HumanLookCatalogue.CopyUnclassified) is { } copyRefusal)
             {
-                ImGui.SameLine();
-                ImGui.TextColored(Waiting, HumanLookCatalogue.Kind);
+                if (formats.ContainsKey(bundle.BundleId))
+                {
+                    ImGui.SameLine();
+                    ImGui.TextColored(Waiting, HumanLookCatalogue.Kind);
+                }
                 ImGui.TextDisabled(copyRefusal);
                 continue;
             }

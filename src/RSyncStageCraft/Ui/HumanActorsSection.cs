@@ -156,7 +156,7 @@ internal sealed class HumanActorsSection
         }
         if (!HumanActorsHere.IsEditableBy(selected, self))
         {
-            ImGui.TextDisabled($"Owned by {HumanActorsHere.OwnerLabel(selected, connection.Service.OwnerDisplayName)}: read-only (only its owner can change it).");
+            ImGui.TextDisabled($"Owned by {HumanActorsHere.OwnerLabel(selected)}: read-only (only its owner can change it).");
             return;
         }
         DrawProperties(run, gizmo, view, connected, selected, player, status.Find(selected.ObjectId));
@@ -203,7 +203,9 @@ internal sealed class HumanActorsSection
             switch (result.Status)
             {
                 case FurnitureDraftApplyStatus.Ready:
-                    draftMessage = gizmo.Apply(result.Basis!, result.Position, result.Yaw) ? null : "Another change is in progress; not applied.";
+                    draftMessage = gizmo.Apply(result.Basis!, result.Position, result.Yaw)
+                        ? null
+                        : gizmo.View.Message ?? "Another change is in progress; not applied.";
                     if (draftMessage is not null)
                         draft.Reset();
                     break;
@@ -271,7 +273,7 @@ internal sealed class HumanActorsSection
     }
 
     private string Owner(HumanActorState human, RscUserId? self) =>
-        HumanActorsHere.IsEditableBy(human, self) ? "yours" : $"owned by {HumanActorsHere.OwnerLabel(human, connection.Service.OwnerDisplayName)}";
+        HumanActorsHere.IsEditableBy(human, self) ? "yours" : $"owned by {HumanActorsHere.OwnerLabel(human)}";
 
     private static Vector3 PositionOf(HumanActorState human) => new(human.Position.X, human.Position.Y, human.Position.Z);
 

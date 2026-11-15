@@ -47,12 +47,11 @@ public static class HumanActorsHere
     public static bool IsEditableBy(HumanActorState human, RscUserId? self) =>
         self is { } me && me.IsValid && human.OwnerId == me;
 
-    /// <summary>The owner's label: a display name if one is known, otherwise the stable id (S2: humans get no name annotation).</summary>
-    public static string OwnerLabel(HumanActorState human, Func<RscUserId, string?> nameOf)
+    /// <summary>The owner's label: always the stable id (S2: humans get no name annotation, so no display name is looked up).</summary>
+    public static string OwnerLabel(HumanActorState human)
     {
         ArgumentNullException.ThrowIfNull(human);
-        ArgumentNullException.ThrowIfNull(nameOf);
-        return nameOf(human.OwnerId) ?? human.OwnerId.Value;
+        return human.OwnerId.Value;
     }
 }
 
@@ -126,6 +125,9 @@ public static class HumanHostStatus
     {
         if (inputs.Followed == id)
         {
+            // A STOP latched on the drawn human is reported at once, before the host's next tick ends it.
+            if (inputs.FollowedStarted && inputs.Stop is { } latched)
+                return new(id, HumanHostStatusKind.Stopped, latched);
             if (!inputs.FollowedStarted)
                 return new(id, HumanHostStatusKind.Preparing, null);
             return new(id, inputs.Phase == HumanActorPhase.Visible ? HumanHostStatusKind.Visible : HumanHostStatusKind.Confirming, null);

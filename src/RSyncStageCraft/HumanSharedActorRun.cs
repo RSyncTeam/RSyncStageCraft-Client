@@ -88,6 +88,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     // I1: humans this host drew and removed for the scene rule, while that rule still holds (status only).
     private readonly Dictionary<RscObjectId, string> removed = [];
     private HumanHostStatusSnapshot hostStatus = HumanHostStatusSnapshot.Empty;
+    private bool statusFailed;
     private HumanActorDesiredView latest = HumanActorDesiredView.Empty;
     private Tracked? current;
     private (RscObjectId ObjectId, HumanCatalogueSpawnReady Ready)? prepared;
@@ -240,7 +241,17 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             Follow(shown, target);
         baseline.OnFrameworkUpdate();
         session.Settle();
-        PublishStatus(desired, exit, target);
+        // I1, status only and last: a failure here never touches the steps above; it is logged once.
+        try
+        {
+            PublishStatus(desired, exit, target);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            if (!statusFailed)
+                log(LogPrefix + $"status snapshot failed ({exception.GetType().Name}); the Actors tab shows the last published status.");
+            statusFailed = true;
+        }
     }
 
     /// <summary>

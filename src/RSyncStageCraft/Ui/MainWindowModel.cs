@@ -241,12 +241,12 @@ internal static class SceneOwnership
 
 #if RSC_DEVELOPMENT
     /// <summary>I1: a shared human, by its owner's id (S2: no name annotation for humans).</summary>
-    internal static string ForHuman(HumanActorState human, RscUserId? self, Func<RscUserId, string?> nameOf)
+    internal static string ForHuman(HumanActorState human, RscUserId? self)
     {
         ArgumentNullException.ThrowIfNull(human);
         if (HumanActorsHere.IsEditableBy(human, self))
             return "Yours";
-        var label = HumanActorsHere.OwnerLabel(human, nameOf);
+        var label = HumanActorsHere.OwnerLabel(human);
         return $"{label} (only {label} can change it)";
     }
 #endif
@@ -280,12 +280,11 @@ internal static class SceneHere
     internal static IReadOnlyList<SceneHereRow> HumanRows(
         IReadOnlyList<HumanActorState> humans,
         RscUserId? self,
-        Func<string, string> lookName,
-        Func<RscUserId, string?> ownerName) =>
+        Func<string, string> lookName) =>
         humans
             .OrderBy(human => human.ObjectId.Value)
             .Select(human => new SceneHereRow(human.ObjectId, lookName(human.AppearanceBundleId), HumanKind,
-                SceneOwnership.ForHuman(human, self, ownerName), MainTab.Actors))
+                SceneOwnership.ForHuman(human, self), MainTab.Actors))
             .ToArray();
 #endif
 

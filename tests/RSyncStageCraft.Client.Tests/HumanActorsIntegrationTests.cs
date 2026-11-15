@@ -344,9 +344,8 @@ public sealed class HumanActorsIntegrationTests : IDisposable
         Assert.True(HumanActorsHere.IsEditableBy(mine, PlayerA));
         Assert.False(HumanActorsHere.IsEditableBy(theirs, PlayerA));
         Assert.False(HumanActorsHere.IsEditableBy(mine, null));
-        // S2: no name annotation for humans, so the id is shown unless a name is already known.
-        Assert.Equal(PlayerB.Value, HumanActorsHere.OwnerLabel(theirs, _ => null));
-        Assert.Equal("B", HumanActorsHere.OwnerLabel(theirs, _ => "B"));
+        // S2: no name annotation for humans: the owner is always shown by id.
+        Assert.Equal(PlayerB.Value, HumanActorsHere.OwnerLabel(theirs));
     }
 
     // ---- The host's status snapshot and the notices ----------------------------
@@ -380,6 +379,11 @@ public sealed class HumanActorsIntegrationTests : IDisposable
         Assert.Equal("Visible on this client.", HumanHostStatus.Notice(visible.Find(First)));
         // Only one human is drawn per scene: the other waits, with the host's reason.
         Assert.Equal(new HumanHostObjectStatus(Second, HumanHostStatusKind.Waiting, HumanHostStatus.AnotherFirst), visible.Find(Second));
+
+        // A STOP latched on the drawn human is reported at once (before the next tick ends it).
+        var latchedNow = HumanHostStatus.Build(Inputs(target: First, followed: First, started: true, phase: HumanActorPhase.Settling, stop: "S5 (phase 2)"))
+            .Find(First)!;
+        Assert.Equal(new HumanHostObjectStatus(First, HumanHostStatusKind.Stopped, "S5 (phase 2)"), latchedNow);
 
         var stopped = HumanHostStatus.Build(Inputs(target: First, refused: new() { [First] = "stopped at S3 (phase 1)" }, stop: "S3 (phase 1)")).Find(First)!;
         Assert.Equal(HumanHostStatusKind.Stopped, stopped.Kind);
