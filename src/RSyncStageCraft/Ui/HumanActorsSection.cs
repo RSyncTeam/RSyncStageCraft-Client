@@ -88,7 +88,9 @@ internal sealed class HumanActorsSection
             if (ImGui.Button("Load my human looks"))
                 Load();
         }
-        if (connection.HumanLooks.Rows.Count > 0 && !connection.HumanLooks.IsLoadedFor(self))
+        if (self is not { IsValid: true })
+            ImGui.TextDisabled(HumanLookSelection.NotSignedIn);
+        else if (connection.HumanLooks.Rows.Count > 0 && !connection.HumanLooks.IsLoadedFor(self))
             ImGui.TextDisabled(HumanLookSelection.LoadedForAnother);
         else if (looks.Count == 0)
             ImGui.TextDisabled("Only your own published human looks are listed. Upload and publish one in Appearances first.");

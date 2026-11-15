@@ -27,6 +27,8 @@ internal sealed class AppearanceDebugPanel
         "Save as human look reads your character only while no RSC server session is active or may start (the capture's existing rule): disconnect first.";
     internal const string SaveNeedsIdle =
         "Save as human look waits until no human actor is shown or prepared on this client and no stored files are held.";
+    internal const string LoadBeforeConnecting =
+        "Load saved looks reads this client's local store only while disconnected. After Save as human look, press it before you connect; the list stays shown.";
     internal const string ProfileDisclosure =
         "If included, the profile's proportions are shared with the group when you publish the look. Only your own active profile is read, " +
         "once, on this press; nothing in Customize+ is changed.";
@@ -77,7 +79,8 @@ internal sealed class AppearanceDebugPanel
             ImGui.TextDisabled(saveBlock);
 
         ImGui.Spacing();
-        using (ImRaii.Disabled(view.ActionPending))
+        // Review r1, finding 1: the local store is listed only while disconnected (the list step's existing rule); the list stays shown after connecting.
+        using (ImRaii.Disabled(view.ActionPending || serverSessionPossible))
         {
             if (ImGui.Button("Load saved looks")) run.RequestStep("list");
         }
@@ -95,6 +98,8 @@ internal sealed class AppearanceDebugPanel
             }
             ImGui.EndCombo();
         }
+        if (serverSessionPossible)
+            ImGui.TextDisabled(LoadBeforeConnecting);
         var chosen = view.Entries.FirstOrDefault(entry => entry.Label == entryLabel);
         using (ImRaii.Disabled(chosen is not { HasProfile: true }))
             ImGui.Checkbox("Include the entry's stored Customize+ profile", ref entryProfile);
@@ -104,7 +109,7 @@ internal sealed class AppearanceDebugPanel
             ImGui.TextWrapped(StoredProfileDisclosure);
         var uploadBlock = HumanUploadGate.Refusal(state, connection.Service.SelfUserId) is { } refusal ? "Upload entry: " + refusal + "."
             : !view.SharedAvailable ? "Upload entry: the human host is unavailable on this client."
-            : chosen is null ? "Load saved looks and choose one to upload."
+            : chosen is null ? "Choose a saved look (press Load saved looks while disconnected first)."
             : null;
         using (ImRaii.Disabled(view.ActionPending || uploadBlock is not null))
         {

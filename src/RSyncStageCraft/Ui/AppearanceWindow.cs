@@ -105,6 +105,11 @@ internal sealed class AppearanceWindow
     internal void Entered()
     {
         ProcessCompletions();
+#if RSC_DEVELOPMENT
+        // Review r1, finding 5: this refresh already covers an upload that ended while the tab was hidden.
+        if (connection.HumanShared is { } run)
+            uploadsSeen = run.UploadsEnded;
+#endif
         Refresh();
     }
 

@@ -426,22 +426,25 @@ public sealed class HumanActorsIntegrationTests : IDisposable
 
     // ---- I1 r1: the place block (no create while the host cannot draw a human) --
 
-    public static TheoryData<string?, string?, int, string> LastingConditions() => new()
+    public static TheoryData<string?, string?, int, string, string> LastingConditions() => new()
     {
-        { "the retention journal could not be read", null, 0, HumanPlaceGuard.AfterLoadRefusal },
-        { null, "stopped at phase 1: a resource was not confirmed", 0, HumanPlaceGuard.AfterStop },
-        { null, null, 2, HumanPlaceGuard.WhileHeld },
+        { "spawn and capture are refused until the game restarts", null, 0, HumanPlaceGuard.AfterLoadRefusal, HumanPlaceGuard.LoadRefusalTail },
+        { null, "stopped at phase 1: a resource was not confirmed", 0, HumanPlaceGuard.AfterStop, HumanPlaceGuard.StopTail },
+        { null, null, 2, HumanPlaceGuard.WhileHeld, HumanPlaceGuard.HeldTail },
     };
 
     [Theory]
     [MemberData(nameof(LastingConditions))]
-    public async Task APlaceIsRefusedBeforeAnyCreateWhileTheHostCannotDrawAHuman(string? loadRefusal, string? stop, int retained, string prefix)
+    public async Task APlaceIsRefusedBeforeAnyCreateWhileTheHostCannotDrawAHuman(string? loadRefusal, string? stop, int retained, string prefix, string tail)
     {
         var snapshot = HumanHostStatus.Build(Inputs(stop: stop) with { LoadRefusal = loadRefusal, RetainedHolds = retained });
         var block = HumanPlaceGuard.Block(loadRefusal, snapshot);
         Assert.NotNull(block);
         Assert.StartsWith(prefix, block, StringComparison.Ordinal);
-        Assert.EndsWith(HumanPlaceGuard.UntilUnload, block, StringComparison.Ordinal);
+        // Each condition states its own lifetime; a load refusal never claims to end at unload.
+        Assert.EndsWith(tail, block, StringComparison.Ordinal);
+        if (loadRefusal is not null)
+            Assert.DoesNotContain("until the plugin is unloaded", block, StringComparison.Ordinal);
         Assert.Equal(snapshot.PlaceBlock, block);
         var creates = 0;
         var result = await HumanPlaceGuard.PlaceAsync(block, () =>

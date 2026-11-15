@@ -271,7 +271,8 @@ public static class HumanLookCatalogue
 /// </summary>
 public class HumanLookSelection
 {
-    public const string LoadedForAnother = "The human looks were loaded for another account. Press Load my human looks.";
+    public const string LoadedForAnother = "The human looks were loaded for another account (or before sign-in). Press Load my human looks.";
+    public const string NotSignedIn = "Sign in to the RSC server to use your human looks.";
 
     private readonly object gate = new();
     private IReadOnlyList<HumanLookRow> rows = [];

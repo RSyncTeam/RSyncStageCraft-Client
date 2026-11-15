@@ -124,23 +124,28 @@ public sealed record HumanHostStatusInputs(
 /// I1 r1: the host's lasting conditions under which no human can be drawn on
 /// this client (a load-time journal refusal, a latched STOP, retained holds).
 /// While one holds, a human place is refused before anything is sent, with
-/// the cached reason. Each lasts until unload, as the host's own refusals do.
+/// the cached reason and that condition's own lifetime.
 /// </summary>
 public static class HumanPlaceGuard
 {
     public const string AfterLoadRefusal = "No human actor can be placed: this client's human host refused at load";
     public const string AfterStop = "No human actor can be placed: this client's human host is stopped";
     public const string WhileHeld = "No human actor can be placed: hold(s) are retained after an unconfirmed cleanup on this client";
-    public const string UntilUnload = "Nothing was sent. It stays so until the plugin is unloaded; copy the test report.";
+    public const string NothingSent = "Nothing was sent.";
+    // Each condition's own lifetime (review r1, finding 2): a load refusal says its own; a STOP lasts until unload;
+    // retained holds last until unload and then refuse the next load in this game process.
+    public const string LoadRefusalTail = NothingSent + " The reason above says how long it lasts; copy the test report.";
+    public const string StopTail = NothingSent + " It stays so until the plugin is unloaded; copy the test report.";
+    public const string HeldTail = NothingSent + " It stays so until the plugin is unloaded, and the next load in this game process is refused too; copy the test report.";
 
     /// <summary>The reason, from the host's own state; null when none of the three holds.</summary>
     public static string? Reason(string? loadRefusal, string? stop, int retainedHolds)
     {
         if (loadRefusal is { Length: > 0 })
-            return $"{AfterLoadRefusal} ({loadRefusal.TrimEnd('.')}). {UntilUnload}";
+            return $"{AfterLoadRefusal} ({loadRefusal.TrimEnd('.')}). {LoadRefusalTail}";
         if (stop is { Length: > 0 })
-            return $"{AfterStop} ({stop.TrimEnd('.')}). {UntilUnload}";
-        return retainedHolds > 0 ? $"{WhileHeld} ({retainedHolds}). {UntilUnload}" : null;
+            return $"{AfterStop} ({stop.TrimEnd('.')}). {StopTail}";
+        return retainedHolds > 0 ? $"{WhileHeld} ({retainedHolds}). {HeldTail}" : null;
     }
 
     /// <summary>
