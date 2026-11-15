@@ -158,6 +158,92 @@ public sealed class HumanCatalogueRevisionTests : IDisposable
         Assert.Equal([component], result.Differing);
     }
 
+    // ---------- HV-6 G8 r3: weapon scope W-1 and field names ----------
+
+    /// <summary>The reference with both weapon slots, as Glamourer exports a human's.</summary>
+    private static readonly string Weapons = With("\"Equipment\":{", "\"Equipment\":{" +
+        "\"MainHand\":{\"ItemId\":101,\"Apply\":true,\"ApplyStain\":true,\"Stain\":2,\"Stain2\":0}," +
+        "\"OffHand\":{\"ItemId\":102,\"Crest\":true,\"Apply\":true,\"ApplyStain\":true,\"ApplyCrest\":true,\"Stain\":0,\"Stain2\":0},");
+
+    public static TheoryData<string, string> WeaponOmissions => new()
+    {
+        // Glamourer leaves the receiver's main hand: another item.
+        { "\"ItemId\":101", "\"ItemId\":201" },
+        // Its stain too.
+        { "\"ItemId\":101,\"Apply\":true,\"ApplyStain\":true,\"Stain\":2", "\"ItemId\":201,\"Apply\":true,\"ApplyStain\":true,\"Stain\":5" },
+        // The off hand: another item, no crest.
+        { "\"ItemId\":102,\"Crest\":true", "\"ItemId\":0" },
+        // Different application markers on a weapon slot.
+        { "\"ItemId\":102,\"Crest\":true,\"Apply\":true,\"ApplyStain\":true,\"ApplyCrest\":true", "\"ItemId\":102" },
+        // A weapon slot missing from the readback.
+        { "\"OffHand\":{\"ItemId\":102,\"Crest\":true,\"Apply\":true,\"ApplyStain\":true,\"ApplyCrest\":true,\"Stain\":0,\"Stain2\":0},", "" },
+    };
+
+    [Theory]
+    [MemberData(nameof(WeaponOmissions))]
+    public void AnIntentionalWeaponOmissionIsToleratedUnderPolicyW1(string from, string to)
+    {
+        Assert.Contains(from, Weapons, StringComparison.Ordinal);
+        var result = HumanGlamourerComparison.Compare(Weapons, Weapons.Replace(from, to, StringComparison.Ordinal))!;
+        Assert.Empty(result.Differing);
+        Assert.Empty(result.Fields);
+        Assert.Equal(2, result.ExcludedWeaponSlots);
+        Assert.Equal("W-1", HumanGlamourerComparison.WeaponPolicy);
+        Assert.Equal(["MainHand", "OffHand"], HumanGlamourerComparison.WeaponSlots);
+    }
+
+    public static TheoryData<string, string, string, string> StrictFields => new()
+    {
+        // Hands is an armour slot, not a weapon: strict.
+        { "\"Hands\":{\"ItemId\":8", "\"Hands\":{\"ItemId\":9", "Equipment", "Equipment.Hands.ItemId" },
+        { "\"Stain\":3", "\"Stain\":4", "Equipment", "Equipment.Head.Stain" },
+        { "\"Crest\":true,\"Apply\":true,\"ApplyStain\":true,\"ApplyCrest\":true,\"Stain\":3",
+          "\"Apply\":true,\"ApplyStain\":true,\"ApplyCrest\":true,\"Stain\":3", "Equipment", "Equipment.Head.Crest" },
+        { "\"Hat\":{\"Show\":true", "\"Hat\":{\"Show\":false", "Equipment", "Equipment.Hat.Show" },
+        // The weapon visibility meta state is not a weapon slot: strict.
+        { "\"Hat\":{\"Show\":true,\"Apply\":true}", "\"Hat\":{\"Show\":true,\"Apply\":true},\"Weapon\":{\"Show\":false,\"Apply\":true}", "Equipment", "Equipment.Weapon" },
+        { "\"Clan\":{\"Value\":1,\"Apply\":true}", "\"Clan\":{\"Value\":1}", "Customize", "Customize.Clan.Apply" },
+        { "\"Hairstyle\":{\"Value\":5", "\"Hairstyle\":{\"Value\":6", "Customize", "Customize.Hairstyle.Value" },
+        { "\"BonusId\":0", "\"BonusId\":4", "Bonus", "Bonus.Glasses.BonusId" },
+        { "\"DiffuseR\":1}", "\"DiffuseR\":0.5}", "Materials", "Materials.00010203" },
+        { "\"FileVersion\":1", "\"FileVersion\":2", "FileVersion", "FileVersion" },
+    };
+
+    [Theory]
+    [MemberData(nameof(StrictFields))]
+    public void ANonWeaponMismatchStillDiffersAndNamesOnlyItsField(string from, string to, string component, string field)
+    {
+        // The weapons differ too, and are left out; the other field is still named, and only by name.
+        Assert.Contains(from, Weapons, StringComparison.Ordinal);
+        var readback = Weapons.Replace("\"ItemId\":101", "\"ItemId\":201", StringComparison.Ordinal).Replace(from, to, StringComparison.Ordinal);
+        var result = HumanGlamourerComparison.Compare(Weapons, readback)!;
+        Assert.Equal([component], result.Differing);
+        Assert.Equal([field], result.Fields);
+        Assert.Equal(0, result.MoreFields);
+        Assert.Equal(field, result.FieldList());
+        Assert.DoesNotContain(result.Fields, name => name.Contains("MainHand", StringComparison.Ordinal) || name.Contains("201", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void TheFieldNamesAreBoundedAndCarryNoValueOrUnexpectedText()
+    {
+        // Ten differing armour slots: eight are named, the rest counted.
+        var slots = Enumerable.Range(0, 10).Select(index => $"Slot{index}").ToArray();
+        string Equipment(int item) => "{\"FileVersion\":1,\"Equipment\":{" +
+            string.Join(",", slots.Select(slot => $"\"{slot}\":{{\"ItemId\":{item},\"Apply\":true}}")) + "}}";
+        var result = HumanGlamourerComparison.Compare(Equipment(1), Equipment(2))!;
+        Assert.Equal(["Equipment"], result.Differing);
+        Assert.Equal(HumanGlamourerComparison.MaxFields, result.Fields.Count);
+        Assert.Equal(2, result.MoreFields);
+        Assert.EndsWith(", and 2 more", result.FieldList(), StringComparison.Ordinal);
+        // A member name that is not a plain identifier is never echoed.
+        var odd = HumanGlamourerComparison.Compare("{\"Equipment\":{\"a b\":{\"ItemId\":1,\"Apply\":true}}}",
+            "{\"Equipment\":{\"a b\":{\"ItemId\":2,\"Apply\":true}}}")!;
+        Assert.Equal(["Equipment.?.ItemId"], odd.Fields);
+        // A component only on one side is named by itself.
+        Assert.Equal(["Unknown"], HumanGlamourerComparison.Compare(Reference, With("\"FileVersion\":1,", "\"FileVersion\":1,\"Unknown\":{},"))!.Fields);
+    }
+
     [Fact]
     public void AComponentOnOneSideOnlyDiffersExceptMaterialsWithNothingEnabled()
     {

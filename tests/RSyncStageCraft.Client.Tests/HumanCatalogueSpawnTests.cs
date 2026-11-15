@@ -967,6 +967,48 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         Assert.DoesNotContain("alpha 200 1", stuck.scene.Calls);
     }
 
+    /// <summary>G8 r3: the spawn reference with both weapon slots, as Glamourer exports them for a human.</summary>
+    private static readonly string WeaponReference = Reference.Replace("\"Equipment\":{", "\"Equipment\":{" +
+        "\"MainHand\":{\"ItemId\":101,\"Apply\":true,\"ApplyStain\":true,\"Stain\":0,\"Stain2\":0}," +
+        "\"OffHand\":{\"ItemId\":102,\"Crest\":true,\"Apply\":true,\"ApplyStain\":true,\"ApplyCrest\":true,\"Stain\":0,\"Stain2\":0}," +
+        "\"Hands\":{\"ItemId\":9,\"Apply\":true,\"ApplyStain\":true,\"Stain\":0,\"Stain2\":0},", StringComparison.Ordinal);
+
+    [Fact]
+    public void AWeaponGlamourerLeavesAsTheReceiversIsToleratedUnderPolicyW1AndTheActorIsShown()
+    {
+        // B's job cannot hold A's weapons: Glamourer leaves B's own in both hands and applies everything else.
+        glamourer.StateJson = WeaponReference.Replace("\"ItemId\":101", "\"ItemId\":201", StringComparison.Ordinal)
+            .Replace("\"ItemId\":102,\"Crest\":true", "\"ItemId\":202", StringComparison.Ordinal);
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(Plan(reference: WeaponReference)), string.Join(" | ", lines));
+        RunUntil(baseline, HumanActorPhase.Visible);
+        Assert.Null(baseline.Stop);
+        Assert.Equal(HumanActorPhase.Visible, baseline.Phase);
+        Assert.Contains(lines, line => line.Contains("readback equal to the stored reference in every applied field", StringComparison.Ordinal) &&
+            line.EndsWith("weapon scope W-1: MainHand and OffHand not compared (2 slot entries left out; Glamourer's weapon compatibility " +
+                "applies); every other equipment slot, meta state and customization strict.", StringComparison.Ordinal));
+        // Names and counts only: no item id or other value reaches the log.
+        Assert.DoesNotContain(lines, line => line.Contains("ItemId", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("\"Hands\":{\"ItemId\":9", "\"Hands\":{\"ItemId\":10", "Equipment.Hands.ItemId")]
+    [InlineData("\"Body\":{\"ItemId\":7,\"Apply\":true}", "\"Body\":{\"ItemId\":7}", "Equipment.Body.Apply")]
+    [InlineData("\"Equipment\":{", "\"Equipment\":{\"Feet\":{\"ItemId\":3,\"Apply\":true},", "Equipment.Feet")]
+    public void ANonWeaponEquipmentMismatchStillStopsHiddenAndNamesOnlyTheField(string from, string to, string field)
+    {
+        // Policy W-1 relaxes the weapons only, even when they differ too.
+        glamourer.StateJson = WeaponReference.Replace("\"ItemId\":101", "\"ItemId\":201", StringComparison.Ordinal)
+            .Replace(from, to, StringComparison.Ordinal);
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(Plan(reference: WeaponReference)));
+        RunUntil(baseline, HumanActorPhase.Visible);
+        Assert.Equal($"glamourer: the readback differs from the stored reference in Equipment (fields: {field}); the state is uncertain", baseline.Stop);
+        Assert.DoesNotContain("alpha 200 1", scene.Calls);
+        Assert.False(scene.Exists(200));
+        Assert.DoesNotContain(lines, line => line.Contains("ItemId\":", StringComparison.Ordinal));
+    }
+
     [Fact]
     public void AReadbackThatDiffersIsUncertainNeverShownAndRevertedWithTheEntrysFlags()
     {
@@ -974,7 +1016,7 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         var baseline = Baseline();
         Assert.True(baseline.Spawn(Plan()));
         RunUntil(baseline, HumanActorPhase.Visible);
-        Assert.Equal("glamourer: the readback differs from the stored reference in Equipment; the state is uncertain", baseline.Stop);
+        Assert.Equal("glamourer: the readback differs from the stored reference in Equipment (fields: Equipment.Body.ItemId); the state is uncertain", baseline.Stop);
         Assert.DoesNotContain("alpha 200 1", scene.Calls);
         Assert.Equal(0x06UL, glamourer.Log.Single(entry => entry.Call == "revert").Flags);
         Assert.False(scene.Exists(200));
@@ -1430,7 +1472,7 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
 
     [Theory]
     [InlineData("skeleton", "reconfirm skeleton: the actor's skeleton differs", true)]
-    [InlineData("glamourer", "reconfirm glamourer: the readback differs from the stored reference in Equipment; the state is uncertain", true)]
+    [InlineData("glamourer", "reconfirm glamourer: the readback differs from the stored reference in Equipment (fields: Equipment.Body.ItemId); the state is uncertain", true)]
     [InlineData("deformer", "reconfirm show check: deformer differs from the current one (GAP-K4)", true)]
     [InlineData("resolution", "reconfirm phase 2: ", true)]
     [InlineData("penumbra parent", "reconfirm phase 2: the actor's Penumbra parent is no longer -1", false)]

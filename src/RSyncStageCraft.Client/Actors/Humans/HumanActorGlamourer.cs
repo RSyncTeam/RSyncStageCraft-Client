@@ -443,20 +443,28 @@ public sealed class HumanActorGlamourerStage
         if (HumanGlamourerComparison.Compare(entry.Reference, read.Json) is not { } compared)
             return "glamourer: the readback or the stored reference is not a JSON object; the state is uncertain";
         if (compared.Differing.Count > 0)
-            return $"glamourer: the readback differs from the stored reference in {string.Join(", ", compared.Differing)}; the state is uncertain";
+            return $"glamourer: the readback differs from the stored reference in {string.Join(", ", compared.Differing)} " +
+                $"(fields: {compared.FieldList()}); the state is uncertain";
         State = HumanGlamourerState.Applied;
         if (again)
         {
             log(prefix + $"glamourer: read back again after the redraw (no apply): equal to the stored reference in every applied field " +
-                $"({HumanGlamourerComparison.Components(read.Json)}; {compared.Unapplied} field(s) the entry does not apply not compared).");
+                $"({HumanGlamourerComparison.Components(read.Json)}; {compared.Unapplied} field(s) the entry does not apply not compared); " +
+                WeaponScope(compared));
             return null;
         }
         log(prefix + $"glamourer: API {glamourer.ApiVersion?.Major}.{glamourer.ApiVersion?.Minor}, Glamourer {RequiredGlamourerVersion}, " +
             $"Penumbra {RequiredPenumbraVersion}; parent -1; probe: no state (twice); apply Success (flags 0x{entry.Flags:X2}, unlocked); " +
             $"readback equal to the stored reference in every applied field ({HumanGlamourerComparison.Components(read.Json)}; " +
-            $"{compared.Unapplied} field(s) the entry does not apply not compared).");
+            $"{compared.Unapplied} field(s) the entry does not apply not compared); " + WeaponScope(compared));
         return null;
     }
+
+    /// <summary>HV-6 G8 r3: the weapon scope as logged. Slot names and a count only.</summary>
+    private static string WeaponScope(HumanGlamourerComparisonResult compared) =>
+        $"weapon scope {HumanGlamourerComparison.WeaponPolicy}: {string.Join(" and ", HumanGlamourerComparison.WeaponSlots)} not compared " +
+        $"({compared.ExcludedWeaponSlots} slot entr{(compared.ExcludedWeaponSlots == 1 ? "y" : "ies")} left out; Glamourer's weapon compatibility applies); " +
+        "every other equipment slot, meta state and customization strict.";
 
     private string? Gate()
     {
@@ -569,8 +577,20 @@ public sealed record HumanGlamourerPayload(string State, ulong Flags, string Ref
     public override string ToString() => $"Glamourer payload (flags 0x{Flags:X2})";
 }
 
-/// <summary>The readback comparison: the components that differ in an applied field, and the number of unapplied fields left out.</summary>
-public sealed record HumanGlamourerComparisonResult(IReadOnlyList<string> Differing, int Unapplied);
+/// <summary>
+/// The readback comparison: the components that differ in an applied field,
+/// the number of unapplied fields left out, and (HV-6 G8 r3) the names of
+/// the differing fields (at most <see cref="HumanGlamourerComparison.MaxFields"/>,
+/// component, slot or entry and field names only, never a value or an item
+/// id), how many more differ, and how many weapon slots policy W-1 left out.
+/// </summary>
+public sealed record HumanGlamourerComparisonResult(
+    IReadOnlyList<string> Differing, int Unapplied, IReadOnlyList<string> Fields, int MoreFields, int ExcludedWeaponSlots)
+{
+    /// <summary>The bounded field names for a diagnostic, or an empty string when none differ.</summary>
+    public string FieldList() => Fields.Count == 0 ? ""
+        : string.Join(", ", Fields) + (MoreFields > 0 ? FormattableString.Invariant($", and {MoreFields} more") : "");
+}
 
 /// <summary>
 /// HV-5 M2 (owner decision D10, U-2): the readback compared with the stored
@@ -587,8 +607,19 @@ public sealed record HumanGlamourerComparisonResult(IReadOnlyList<string> Differ
 /// a highlight colour is replaced while highlights are off, and a
 /// customization the design's fix-up drops stays marked. Each of these makes
 /// the readback differ, so the spawn refuses hidden; it never shows a look
-/// other than the stored one. A saved look whose weapons belong to another
-/// job therefore always refuses at the readback.</item>
+/// other than the stored one.</item>
+/// <item>HV-6 G8 r3, weapon scope policy <see cref="WeaponPolicy"/>
+/// (owner-selected): the <c>Equipment</c> entries <c>MainHand</c> and
+/// <c>OffHand</c> (each slot's item, stains, crest and application markers)
+/// are not compared, on either side, so Glamourer's own weapon
+/// compatibility decides what the hands hold (a weapon of another job is
+/// left as the receiver's). Weapon reproduction is not part of the
+/// guaranteed shared appearance. Nothing else is relaxed: every other
+/// <c>Equipment</c> entry (armour, accessories, <c>Hands</c>) and the
+/// <c>Hat</c>, <c>VieraEars</c>, <c>Visor</c> and <c>Weapon</c> (weapon
+/// visibility) meta states stay strict, as do <c>Bonus</c>,
+/// <c>Customize</c>, <c>Parameters</c> and <c>Materials</c>. No job, weapon
+/// write or weapon hiding is involved.</item>
 /// <item>The structured export marks each field's application next to it:
 /// <c>Apply</c> (an item, bonus item, customization value, meta state or
 /// parameter), <c>ApplyStain</c> (<c>Stain</c>, <c>Stain2</c>, …),
@@ -608,6 +639,15 @@ public sealed record HumanGlamourerComparisonResult(IReadOnlyList<string> Differ
 /// </summary>
 public static class HumanGlamourerComparison
 {
+    /// <summary>The owner-selected weapon scope policy.</summary>
+    public const string WeaponPolicy = "W-1";
+
+    /// <summary>The <c>Equipment</c> slots policy W-1 leaves out of the comparison.</summary>
+    public static readonly IReadOnlyList<string> WeaponSlots = ["MainHand", "OffHand"];
+
+    /// <summary>At most this many differing field names are reported.</summary>
+    public const int MaxFields = 8;
+
     private static readonly string[] GatedComponents = ["Equipment", "Bonus", "Customize", "Parameters"];
     private static readonly string[] Gates = ["Apply", "ApplyStain", "ApplyCrest"];
 
@@ -623,24 +663,31 @@ public static class HumanGlamourerComparison
             if (Properties(left.RootElement) is not { } mine || Properties(right.RootElement) is not { } theirs)
                 return null;
             var differing = new List<string>();
+            var fields = new Fields();
             var unapplied = 0;
+            var excluded = 0;
             foreach (var name in mine.Keys.Union(theirs.Keys, StringComparer.Ordinal).Order(StringComparer.Ordinal))
             {
                 var hasMine = mine.TryGetValue(name, out var a);
                 var hasTheirs = theirs.TryGetValue(name, out var b);
+                var before = fields.Total;
                 bool equal;
                 if (!hasMine || !hasTheirs)
-                    equal = name == "Materials" && Materials(hasMine ? a : null, hasTheirs ? b : null, ref unapplied) is true;
+                    equal = name == "Materials" && Materials(hasMine ? a : null, hasTheirs ? b : null, ref unapplied, fields) is true;
                 else if (GatedComponents.Contains(name, StringComparer.Ordinal))
-                    equal = Gated(a, b, ref unapplied) is true;
+                    equal = Gated(name, a, b, ref unapplied, ref excluded, fields) is true;
                 else if (name == "Materials")
-                    equal = Materials(a, b, ref unapplied) is true;
+                    equal = Materials(a, b, ref unapplied, fields) is true;
                 else
                     equal = JsonElement.DeepEquals(a, b);
                 if (!equal)
+                {
                     differing.Add(name);
+                    if (fields.Total == before)
+                        fields.Add(name);
+                }
             }
-            return new HumanGlamourerComparisonResult(differing, unapplied);
+            return new HumanGlamourerComparisonResult(differing, unapplied, fields.Names, fields.Total - fields.Names.Count, excluded);
         }
         catch (JsonException)
         {
@@ -654,38 +701,63 @@ public static class HumanGlamourerComparison
     /// </summary>
     public static IReadOnlyList<string>? Differences(string reference, string readback) => Compare(reference, readback)?.Differing;
 
-    /// <summary>A gated component: each entry's markers equal, then each field the reference applies equal.</summary>
-    private static bool? Gated(JsonElement reference, JsonElement readback, ref int unapplied)
+    /// <summary>
+    /// A gated component: each entry's markers equal, then each field the
+    /// reference applies equal. Policy W-1: the weapon slots of
+    /// <c>Equipment</c> are left out on both sides.
+    /// </summary>
+    private static bool? Gated(string component, JsonElement reference, JsonElement readback, ref int unapplied, ref int excluded, Fields fields)
     {
         if (Properties(reference) is not { } mine || Properties(readback) is not { } theirs)
             return JsonElement.DeepEquals(reference, readback);
-        foreach (var name in mine.Keys.Union(theirs.Keys, StringComparer.Ordinal))
+        var equal = true;
+        foreach (var name in mine.Keys.Union(theirs.Keys, StringComparer.Ordinal).Order(StringComparer.Ordinal))
         {
+            if (component == "Equipment" && WeaponSlots.Contains(name, StringComparer.Ordinal))
+            {
+                excluded++;
+                continue;
+            }
+            var path = component + "." + Name(name);
             if (!mine.TryGetValue(name, out var a) || !theirs.TryGetValue(name, out var b))
-                return false;
+            {
+                fields.Add(path);
+                equal = false;
+                continue;
+            }
             if (a.ValueKind != JsonValueKind.Object || b.ValueKind != JsonValueKind.Object)
             {
                 if (!JsonElement.DeepEquals(a, b))
-                    return false;
+                {
+                    fields.Add(path);
+                    equal = false;
+                }
                 continue;
             }
-            if (Entry(a, b, ref unapplied) is not true)
-                return false;
+            if (Entry(path, a, b, ref unapplied, fields) is not true)
+                equal = false;
         }
-        return true;
+        return equal;
     }
 
-    /// <summary>One entry of a gated component.</summary>
-    private static bool? Entry(JsonElement reference, JsonElement readback, ref int unapplied)
+    /// <summary>One entry of a gated component; each differing marker or applied field is named.</summary>
+    private static bool? Entry(string path, JsonElement reference, JsonElement readback, ref int unapplied, Fields fields)
     {
         if (Properties(reference) is not { } mine || Properties(readback) is not { } theirs)
+        {
+            fields.Add(path);
             return false;
+        }
+        var equal = true;
         foreach (var gate in Gates)
         {
             if (Flag(mine, gate) != Flag(theirs, gate))
-                return false;
+            {
+                fields.Add(path + "." + gate);
+                equal = false;
+            }
         }
-        foreach (var field in mine.Keys.Union(theirs.Keys, StringComparer.Ordinal))
+        foreach (var field in mine.Keys.Union(theirs.Keys, StringComparer.Ordinal).Order(StringComparer.Ordinal))
         {
             if (Gates.Contains(field, StringComparer.Ordinal))
                 continue;
@@ -695,33 +767,69 @@ public static class HumanGlamourerComparison
                 continue;
             }
             if (!mine.TryGetValue(field, out var a) || !theirs.TryGetValue(field, out var b) || !JsonElement.DeepEquals(a, b))
-                return false;
+            {
+                fields.Add(path + "." + Name(field));
+                equal = false;
+            }
         }
-        return true;
+        return equal;
     }
 
     /// <summary>The materials: every entry the reference enables equal; no other entry enabled in the readback.</summary>
-    private static bool? Materials(JsonElement? reference, JsonElement? readback, ref int unapplied)
+    private static bool? Materials(JsonElement? reference, JsonElement? readback, ref int unapplied, Fields fields)
     {
         var mine = reference is { } r ? Properties(r) : new Dictionary<string, JsonElement>(StringComparer.Ordinal);
         var theirs = readback is { } b ? Properties(b) : new Dictionary<string, JsonElement>(StringComparer.Ordinal);
         if (mine is null || theirs is null)
             return false;
-        foreach (var name in mine.Keys.Union(theirs.Keys, StringComparer.Ordinal))
+        var equal = true;
+        foreach (var name in mine.Keys.Union(theirs.Keys, StringComparer.Ordinal).Order(StringComparer.Ordinal))
         {
             var applied = mine.TryGetValue(name, out var a) && Enabled(a);
             var present = theirs.TryGetValue(name, out var c);
             if (!applied)
             {
                 if (present && Enabled(c))
-                    return false;
+                {
+                    fields.Add("Materials." + Name(name));
+                    equal = false;
+                    continue;
+                }
                 unapplied++;
                 continue;
             }
             if (!present || !JsonElement.DeepEquals(a, c))
-                return false;
+            {
+                fields.Add("Materials." + Name(name));
+                equal = false;
+            }
         }
-        return true;
+        return equal;
+    }
+
+    /// <summary>
+    /// A JSON member name as reported: letters and digits only, at most 32,
+    /// as Glamourer's slot, entry and field identifiers are; anything else is
+    /// reported as "?" so no other text reaches a log.
+    /// </summary>
+    private static string Name(string name) =>
+        name.Length is > 0 and <= 32 && name.All(char.IsAsciiLetterOrDigit) ? name : "?";
+
+    /// <summary>The differing field names, bounded; the total counts every one.</summary>
+    private sealed class Fields
+    {
+        private readonly List<string> names = [];
+
+        public IReadOnlyList<string> Names => names;
+
+        public int Total { get; private set; }
+
+        public void Add(string name)
+        {
+            Total++;
+            if (names.Count < MaxFields)
+                names.Add(name);
+        }
     }
 
     private static bool Enabled(JsonElement material) =>
