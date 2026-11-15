@@ -1546,16 +1546,26 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         var humanCalls = scene.Calls.Count;
         var now = HumanPlaces(baseline);
         Assert.Equal(1, now);
-        Assert.False(HumanCoexistence.PlacesFreed(last, now));
+        if (HumanCoexistence.PlacesFreed(last, now))
+            creatures.OtherActorReleased();
         Assert.Equal(0, freed);
         Assert.Equal(ActorLocalObjectHost.LimitReason, creatures.SpawnOwned(ActorLocalObjectHostTests.Request(waiting)).Error);
         Assert.Equal(creates, creatureScene.Calls.Count(call => call.StartsWith("Create", StringComparison.Ordinal)));
         Assert.Equal(7, creatures.OwnedCount);
 
-        // Creatures first: seven creatures and the unresolved human object leave no place for a new human either.
+        // Seven creatures and the unresolved human object leave no place for a new human either.
         Assert.Equal(HumanCoexistence.SceneFull,
             HumanCoexistence.HumanAdmissionRefusal(creatures.OwnedCount + creatures.UnresolvedPlaces, baseline.UnconfirmedDeletions + baseline.Residue));
         Assert.Null(HumanCoexistence.HumanAdmissionRefusal(6, baseline.UnconfirmedDeletions + baseline.Residue));
+
+        // Creatures arriving after the unresolved human object: a fresh creature host admits seven, never eight.
+        var laterScene = new ActorLocalObjectHostTests.FakeBackend();
+        var later = ActorLocalObjectHostTests.Host(laterScene, otherActors: () => HumanPlaces(baseline));
+        for (var index = 0; index < 7; index++)
+            ActorLocalObjectHostTests.Draw(later, laterScene, ActorLocalObjectHostTests.Actor());
+        var laterCreates = laterScene.Calls.Count(call => call.StartsWith("Create", StringComparison.Ordinal));
+        Assert.Equal(ActorLocalObjectHost.LimitReason, later.SpawnOwned(ActorLocalObjectHostTests.Request(ActorLocalObjectHostTests.Actor())).Error);
+        Assert.Equal(laterCreates, laterScene.Calls.Count(call => call.StartsWith("Create", StringComparison.Ordinal)));
 
         // The uncertain object is never written or deleted again.
         Tick(baseline, spawn, 10);
@@ -1583,8 +1593,9 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         spawn.Settle();
         Assert.Equal((0, 0), (baseline.UnconfirmedDeletions, baseline.Residue));
         var now = HumanPlaces(baseline);
-        Assert.True(HumanCoexistence.PlacesFreed(last, now));
-        creatures.OtherActorReleased();
+        Assert.Equal(0, now);
+        if (HumanCoexistence.PlacesFreed(last, now))
+            creatures.OtherActorReleased();
         Assert.Equal(1, freed);
         Assert.Equal(ApplyPortStatus.AwaitingPayload, creatures.SpawnOwned(ActorLocalObjectHostTests.Request(waiting)).Status);
         Assert.Equal(8, creatures.OwnedCount);

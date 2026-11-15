@@ -203,7 +203,8 @@ public sealed class ActorLocalObjectHost :
     /// host's actors hold now, drawn, pending or unresolved. Read only when a
     /// new actor is admitted, never for one already drawn. With it, this host
     /// also counts its own <see cref="UnresolvedPlaces"/> at admission, and a
-    /// prune that forgets a record retries an actor refused for the limit.
+    /// <see cref="PruneAbandoned"/> that forgets a record retries an actor
+    /// refused for the limit (a location change's cleanup does not; its callers reset).
     /// Null (the default) counts neither, which is the behaviour without it.
     /// A failed read admits nothing.
     /// </param>

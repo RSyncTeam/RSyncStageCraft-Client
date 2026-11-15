@@ -173,10 +173,11 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     public int LiveCount => baseline.LiveCount;
 
     /// <summary>
-    /// Coexistence (game thread): the actor places this host holds, 1 while a
+    /// Coexistence (game thread): the actor places this host holds: 1 while a
     /// shared human is followed (fetching or preparing, so its allocation is
-    /// pending), prepared or held by the baseline (any phase), else 0. The
-    /// creature host counts it before admitting a new creature.
+    /// pending), prepared or held by the baseline (any phase), else 0; plus one
+    /// for each unresolved human object (an unconfirmed deletion or residue),
+    /// kept until unload. The creature host counts it before admitting a new creature.
     /// </summary>
     internal int Occupied
     {
