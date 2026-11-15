@@ -167,7 +167,7 @@ public sealed record HumanActorPenumbraPackage(
 /// resources (BC-3); <see cref="ModTag"/> and <see cref="TemporaryCollectionName"/>
 /// name HV-5's own mod and collection (BC-9); <see cref="Split"/> spreads the
 /// collection, the mod and the assignment over three later updates through
-/// <see cref="Advance"/> (BC-8); and <see cref="Confirm(IReadOnlySet{string}?, string, out bool)"/>
+/// <see cref="Advance"/> (BC-8); and <see cref="Confirm(IReadOnlySet{string}?, string, out bool, bool)"/>
 /// confirms in two phases (BC-4). The <c>Redirects == 0</c> refusal is kept.</para>
 /// </summary>
 public sealed class HumanActorPenumbraStage

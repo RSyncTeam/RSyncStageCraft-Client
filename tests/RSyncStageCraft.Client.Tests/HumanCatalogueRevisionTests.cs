@@ -279,21 +279,21 @@ public sealed class HumanCatalogueRevisionTests : IDisposable
     }
 
     /// <summary>The reference with a human material and two enabled weapon materials.</summary>
-    private static readonly string WeaponMaterials = With(""Materials":{", ""Materials":{" +
-        ""01000203":{"Enabled":true,"Mode":"Legacy","DiffuseR":1}," +
-        ""02000000":{"Enabled":true,"Mode":"Legacy","DiffuseR":1}," +
-        ""03000105":{"Enabled":true,"Mode":"Legacy","DiffuseR":1},");
+    private static readonly string WeaponMaterials = With("\"Materials\":{", "\"Materials\":{" +
+        "\"01000203\":{\"Enabled\":true,\"Mode\":\"Legacy\",\"DiffuseR\":1}," +
+        "\"02000000\":{\"Enabled\":true,\"Mode\":\"Legacy\",\"DiffuseR\":1}," +
+        "\"03000105\":{\"Enabled\":true,\"Mode\":\"Legacy\",\"DiffuseR\":1},");
 
     public static TheoryData<string, string, int> WeaponMaterialOmissions => new()
     {
         // Glamourer leaves the receiver's weapon: its material values differ.
-        { ""02000000":{"Enabled":true,"Mode":"Legacy","DiffuseR":1}", ""02000000":{"Enabled":true,"Mode":"Legacy","DiffuseR":0.5}", 2 },
+        { "\"02000000\":{\"Enabled\":true,\"Mode\":\"Legacy\",\"DiffuseR\":1}", "\"02000000\":{\"Enabled\":true,\"Mode\":\"Legacy\",\"DiffuseR\":0.5}", 2 },
         // A weapon material missing from the readback.
-        { ""03000105":{"Enabled":true,"Mode":"Legacy","DiffuseR":1},", "", 2 },
+        { "\"03000105\":{\"Enabled\":true,\"Mode\":\"Legacy\",\"DiffuseR\":1},", "", 2 },
         // A weapon material disabled in the readback.
-        { ""02000000":{"Enabled":true,", ""02000000":{", 2 },
+        { "\"02000000\":{\"Enabled\":true,", "\"02000000\":{", 2 },
         // A weapon material enabled only in the readback, at the boundary of the rules.
-        { ""Materials":{", ""Materials":{"0200091F":{"Enabled":true,"Mode":"Legacy","DiffuseR":1},", 3 },
+        { "\"Materials\":{", "\"Materials\":{\"0200091F\":{\"Enabled\":true,\"Mode\":\"Legacy\",\"DiffuseR\":1},", 3 },
     };
 
     [Theory]
@@ -312,17 +312,17 @@ public sealed class HumanCatalogueRevisionTests : IDisposable
     public static TheoryData<string, string, string> StrictMaterials => new()
     {
         // The human's material: strict, even while the weapon materials differ.
-        { ""01000203":{"Enabled":true,"Mode":"Legacy","DiffuseR":1}", ""01000203":{"Enabled":true,"Mode":"Legacy","DiffuseR":0.5}", "Materials.01000203" },
-        { ""01000203":{"Enabled":true,"Mode":"Legacy","DiffuseR":1},", "", "Materials.01000203" },
+        { "\"01000203\":{\"Enabled\":true,\"Mode\":\"Legacy\",\"DiffuseR\":1}", "\"01000203\":{\"Enabled\":true,\"Mode\":\"Legacy\",\"DiffuseR\":0.5}", "Materials.01000203" },
+        { "\"01000203\":{\"Enabled\":true,\"Mode\":\"Legacy\",\"DiffuseR\":1},", "", "Materials.01000203" },
         // A readback-only enabled entry whose key is outside the weapon rules.
-        { ""Materials":{", ""Materials":{"02000A00":{"Enabled":true},", "Materials.02000A00" },
-        { ""Materials":{", ""Materials":{"02000020":{"Enabled":true},", "Materials.02000020" },
-        { ""Materials":{", ""Materials":{"02010000":{"Enabled":true},", "Materials.02010000" },
-        { ""Materials":{", ""Materials":{"04000000":{"Enabled":true},", "Materials.04000000" },
-        { ""Materials":{", ""Materials":{"0200001f":{"Enabled":true},", "Materials.0200001f" },
-        { ""Materials":{", ""Materials":{"01000300":{"Enabled":true},", "Materials.01000300" },
+        { "\"Materials\":{", "\"Materials\":{\"02000A00\":{\"Enabled\":true},", "Materials.02000A00" },
+        { "\"Materials\":{", "\"Materials\":{\"02000020\":{\"Enabled\":true},", "Materials.02000020" },
+        { "\"Materials\":{", "\"Materials\":{\"02010000\":{\"Enabled\":true},", "Materials.02010000" },
+        { "\"Materials\":{", "\"Materials\":{\"04000000\":{\"Enabled\":true},", "Materials.04000000" },
+        { "\"Materials\":{", "\"Materials\":{\"0200001f\":{\"Enabled\":true},", "Materials.0200001f" },
+        { "\"Materials\":{", "\"Materials\":{\"01000300\":{\"Enabled\":true},", "Materials.01000300" },
         // A malformed key is never echoed and never exempt.
-        { ""Materials":{", ""Materials":{"02 00 00 00":{"Enabled":true},", "Materials.?" },
+        { "\"Materials\":{", "\"Materials\":{\"02 00 00 00\":{\"Enabled\":true},", "Materials.?" },
     };
 
     [Theory]
@@ -330,7 +330,7 @@ public sealed class HumanCatalogueRevisionTests : IDisposable
     public void AHumanOrInvalidMaterialKeyStaysStrictWhileTheWeaponMaterialsDiffer(string from, string to, string field)
     {
         Assert.Contains(from, WeaponMaterials, StringComparison.Ordinal);
-        var readback = WeaponMaterials.Replace(""03000105":{"Enabled":true,"Mode":"Legacy","DiffuseR":1},", "", StringComparison.Ordinal)
+        var readback = WeaponMaterials.Replace("\"03000105\":{\"Enabled\":true,\"Mode\":\"Legacy\",\"DiffuseR\":1},", "", StringComparison.Ordinal)
             .Replace(from, to, StringComparison.Ordinal);
         var result = HumanGlamourerComparison.Compare(WeaponMaterials, readback)!;
         Assert.Equal(["Materials"], result.Differing);
@@ -342,7 +342,7 @@ public sealed class HumanCatalogueRevisionTests : IDisposable
     public void AReferenceEnabledInvalidKeyStaysStrictToo()
     {
         // The reference enables a key just outside the rules; the readback leaves it out.
-        var reference = With(""Materials":{", ""Materials":{"02000A00":{"Enabled":true,"DiffuseR":1},");
+        var reference = With("\"Materials\":{", "\"Materials\":{\"02000A00\":{\"Enabled\":true,\"DiffuseR\":1},");
         var result = HumanGlamourerComparison.Compare(reference, Reference)!;
         Assert.Equal(["Materials"], result.Differing);
         Assert.Equal(["Materials.02000A00"], result.Fields);
