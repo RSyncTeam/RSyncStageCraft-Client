@@ -1502,7 +1502,132 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
     /// plus its unresolved objects (unconfirmed deletions and residue).
     /// </summary>
     private static int HumanPlaces(HumanActorBaseline baseline) =>
-        HumanCoexistence.HumanPlaces(false, false, baseline.LiveCount, baseline.UnconfirmedDeletions + baseline.Residue);
+        HumanCoexistence.HumanPlaces(HumanCoexistence.HumanTracking.None, false, baseline.LiveCount, baseline.UnconfirmedDeletions + baseline.Residue);
+
+    /// <summary>
+    /// C1 r2: the HV-6 run's tracking across frames, as HumanSharedActorRun.Occupied
+    /// reads it, and PluginConnection's per-frame release check on its result.
+    /// </summary>
+    private sealed class HumanFrames(HumanActorBaseline baseline)
+    {
+        private int last;
+        public HumanCoexistence.HumanTracking Tracking { get; set; }
+        public bool Prepared { get; set; }
+        public ActorLocalObjectHost? Creatures { get; set; }
+        public int Notices { get; private set; }
+        public int Places =>
+            HumanCoexistence.HumanPlaces(Tracking, Prepared, baseline.LiveCount, baseline.UnconfirmedDeletions + baseline.Residue);
+
+        /// <summary>One frame's check: the notice only when the places actually drop.</summary>
+        public int Frame()
+        {
+            var now = Places;
+            if (HumanCoexistence.PlacesFreed(last, now))
+            {
+                Notices++;
+                Creatures!.OtherActorReleased();
+            }
+            last = now;
+            return now;
+        }
+    }
+
+    /// <summary>A human followed through fetching and preparing, then spawned, beside seven creatures; one creature waits.</summary>
+    private (HumanFrames Frames, ActorLocalObjectHost Creatures, ActorLocalObjectHostTests.FakeBackend CreatureScene, RSyncStageCraft.Core.Protocol.ActorState Waiting, Func<int> Freed)
+        FollowedThroughSpawn(HumanCatalogueSpawnSession spawn, HumanCatalogueSpawnReady ready, HumanActorBaseline baseline)
+    {
+        var frames = new HumanFrames(baseline) { Tracking = HumanCoexistence.HumanTracking.Pending };
+        var creatureScene = new ActorLocalObjectHostTests.FakeBackend();
+        var creatures = ActorLocalObjectHostTests.Host(creatureScene, otherActors: () => frames.Places);
+        frames.Creatures = creatures;
+        var freed = 0;
+        creatures.CapacityFreed += () => freed++;
+        Assert.Equal(1, frames.Frame()); // fetching: its allocation is pending
+        for (var index = 0; index < 7; index++)
+            ActorLocalObjectHostTests.Draw(creatures, creatureScene, ActorLocalObjectHostTests.Actor());
+        var waiting = ActorLocalObjectHostTests.Actor();
+        Assert.Equal(ActorLocalObjectHost.LimitReason, creatures.SpawnOwned(ActorLocalObjectHostTests.Request(waiting)).Error);
+        frames.Prepared = true;
+        Assert.Equal(1, frames.Frame()); // prepared: still one reservation
+        Assert.Equal(ActorLocalObjectHost.LimitReason, creatures.SpawnOwned(ActorLocalObjectHostTests.Request(waiting)).Error);
+        frames.Prepared = false;
+        frames.Tracking = HumanCoexistence.HumanTracking.Started;
+        Assert.True(spawn.Start(ready, Plan()));
+        for (var update = 0; update < 100; update++)
+        {
+            baseline.OnFrameworkUpdate();
+            spawn.Settle();
+            Assert.Equal(1, frames.Frame());
+        }
+        Assert.Equal(HumanActorPhase.Visible, baseline.Phase);
+        Assert.Equal((0, 0), (frames.Notices, freed));
+        return (frames, creatures, creatureScene, waiting, () => freed);
+    }
+
+    [Theory]
+    [InlineData("ownership lost in the frame")]
+    [InlineData("unconfirmed deletion")]
+    public void AFailedHumanStillTrackedIsCountedOnceSoNoReleaseIsAnnouncedWhenItsRecordClears(string how)
+    {
+        // Codex's sequence: visible (Started, live 1) -> failure while still tracked (live 0, unresolved 1)
+        // -> the next tick clears the record (unresolved 1). The place stays at one in every frame.
+        var (spawn, _, ready, _) = Session(how == "unconfirmed deletion" ? new UndeletableBackend(scene) : null);
+        var baseline = BaselineOf(spawn);
+        var (frames, creatures, creatureScene, waiting, freed) = FollowedThroughSpawn(spawn, ready, baseline);
+        var creates = creatureScene.Calls.Count(call => call.StartsWith("Create", StringComparison.Ordinal));
+
+        if (how == "unconfirmed deletion")
+        {
+            Assert.False(baseline.Remove());
+        }
+        else
+        {
+            scene.Replace(200);
+            baseline.OnFrameworkUpdate();
+        }
+        spawn.Settle();
+        Assert.Equal(0, baseline.LiveCount);
+        Assert.Equal(1, baseline.UnconfirmedDeletions + baseline.Residue);
+        Assert.Equal(HumanCoexistence.HumanTracking.Started, frames.Tracking);
+        Assert.Equal(1, frames.Frame()); // the failure frame: the record and the evidence are the same actor
+
+        var humanCalls = scene.Calls.Count;
+        frames.Tracking = HumanCoexistence.HumanTracking.None; // the next tick's EndedByItself
+        Assert.Equal(1, frames.Frame());
+        for (var update = 0; update < 10; update++)
+        {
+            baseline.OnFrameworkUpdate();
+            spawn.Settle();
+            Assert.Equal(1, frames.Frame());
+        }
+
+        // No false notice, no creature reset, and no allocation against the unresolved last place.
+        Assert.Equal((0, 0), (frames.Notices, freed()));
+        Assert.Equal(ActorLocalObjectHost.LimitReason, creatures.SpawnOwned(ActorLocalObjectHostTests.Request(waiting)).Error);
+        Assert.Equal(creates, creatureScene.Calls.Count(call => call.StartsWith("Create", StringComparison.Ordinal)));
+        Assert.Equal(7, creatures.OwnedCount);
+        // The uncertain human object is never written or deleted again.
+        Assert.Equal(humanCalls, scene.Calls.Count);
+    }
+
+    [Fact]
+    public void AConfirmedDeletionWhileStillTrackedNotifiesOnceAndTheRecordClearingAddsNothing()
+    {
+        var (spawn, _, ready, _) = Session();
+        var baseline = BaselineOf(spawn);
+        var (frames, creatures, _, waiting, freed) = FollowedThroughSpawn(spawn, ready, baseline);
+
+        Assert.True(baseline.Remove());
+        spawn.Settle();
+        Assert.Equal((0, 0, 0), (baseline.LiveCount, baseline.UnconfirmedDeletions, baseline.Residue));
+        Assert.Equal(0, frames.Frame()); // still tracked: the record holds no place of its own
+        Assert.Equal((1, 1), (frames.Notices, freed()));
+        frames.Tracking = HumanCoexistence.HumanTracking.None;
+        Assert.Equal(0, frames.Frame());
+        Assert.Equal((1, 1), (frames.Notices, freed()));
+        Assert.Equal(ApplyPortStatus.AwaitingPayload, creatures.SpawnOwned(ActorLocalObjectHostTests.Request(waiting)).Status);
+        Assert.Equal(8, creatures.OwnedCount);
+    }
 
     [Theory]
     [InlineData("unconfirmed deletion")]

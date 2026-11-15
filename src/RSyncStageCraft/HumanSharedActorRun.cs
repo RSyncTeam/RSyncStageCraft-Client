@@ -174,22 +174,25 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
 
     /// <summary>
     /// Coexistence (game thread): the actor places this host holds: 1 while a
-    /// shared human is followed (fetching or preparing, so its allocation is
-    /// pending), prepared or held by the baseline (any phase), else 0; plus one
-    /// for each unresolved human object (an unconfirmed deletion or residue),
-    /// kept until unload. The creature host counts it before admitting a new creature.
+    /// shared human's allocation is pending (followed but not yet spawned, or
+    /// prepared) or the baseline holds it (any phase), else 0; plus one for each
+    /// unresolved human object (an unconfirmed deletion or residue), kept until
+    /// unload. A spawned human's tracking record adds nothing of its own, so a
+    /// failure seen before the record clears is not counted twice. The creature
+    /// host counts it before admitting a new creature.
     /// </summary>
     internal int Occupied
     {
         get
         {
-            bool followed, isPrepared;
+            HumanCoexistence.HumanTracking tracking;
+            bool isPrepared;
             lock (gate)
             {
-                followed = current is not null;
+                tracking = HumanCoexistence.TrackingOf(current is not null, current?.Started == true);
                 isPrepared = prepared is not null;
             }
-            return HumanCoexistence.HumanPlaces(followed, isPrepared, baseline.LiveCount, Unresolved);
+            return HumanCoexistence.HumanPlaces(tracking, isPrepared, baseline.LiveCount, Unresolved);
         }
     }
 

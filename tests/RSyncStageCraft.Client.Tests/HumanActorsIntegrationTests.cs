@@ -334,19 +334,32 @@ public sealed class HumanActorsIntegrationTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false, false, 0, 0, 0)] // confirmed cleanup: the place is free
-    [InlineData(true, false, 0, 0, 1)] // followed: fetching or preparing, its allocation pending
-    [InlineData(false, true, 0, 0, 1)] // prepared, not yet spawned
-    [InlineData(false, false, 1, 0, 1)] // held by the baseline in any phase
-    [InlineData(true, true, 1, 0, 1)]
-    [InlineData(false, false, 0, 1, 1)] // gone, but its deletion was not confirmed (or it is residue): still reserved
-    [InlineData(true, false, 0, 1, 2)] // a new human followed beside an unresolved object
-    [InlineData(false, false, 0, -1, 0)]
-    [InlineData(false, false, 0, int.MaxValue, 8)]
+    [InlineData(HumanCoexistence.HumanTracking.None, false, 0, 0, 0)] // confirmed cleanup: the place is free
+    [InlineData(HumanCoexistence.HumanTracking.Pending, false, 0, 0, 1)] // followed: fetching or preparing, its allocation pending
+    [InlineData(HumanCoexistence.HumanTracking.None, true, 0, 0, 1)] // prepared, not yet spawned
+    [InlineData(HumanCoexistence.HumanTracking.Pending, true, 0, 0, 1)]
+    [InlineData(HumanCoexistence.HumanTracking.Started, false, 1, 0, 1)] // spawned and held by the baseline in any phase
+    [InlineData(HumanCoexistence.HumanTracking.None, false, 1, 0, 1)]
+    [InlineData(HumanCoexistence.HumanTracking.None, false, 0, 1, 1)] // gone, but its deletion was not confirmed (or it is residue): still reserved
+    [InlineData(HumanCoexistence.HumanTracking.Started, false, 0, 1, 1)] // the same failed actor while still tracked: counted once, not twice
+    [InlineData(HumanCoexistence.HumanTracking.Started, false, 0, 0, 0)] // spawned, then confirmed deleted before the record clears
+    [InlineData(HumanCoexistence.HumanTracking.Pending, false, 0, 1, 2)] // a new human pending beside an unresolved object
+    [InlineData(HumanCoexistence.HumanTracking.None, false, 0, -1, 0)]
+    [InlineData(HumanCoexistence.HumanTracking.None, false, 0, int.MaxValue, 8)]
     public void AHumanHoldsOnePlaceFromTheMomentItIsFollowedAndUnresolvedObjectsKeepTheirs(
-        bool followed, bool prepared, int baselineLive, int unresolved, int expected)
+        HumanCoexistence.HumanTracking tracking, bool prepared, int baselineLive, int unresolved, int expected)
     {
-        Assert.Equal(expected, HumanCoexistence.HumanPlaces(followed, prepared, baselineLive, unresolved));
+        Assert.Equal(expected, HumanCoexistence.HumanPlaces(tracking, prepared, baselineLive, unresolved));
+    }
+
+    [Theory]
+    [InlineData(false, false, HumanCoexistence.HumanTracking.None)]
+    [InlineData(false, true, HumanCoexistence.HumanTracking.None)]
+    [InlineData(true, false, HumanCoexistence.HumanTracking.Pending)]
+    [InlineData(true, true, HumanCoexistence.HumanTracking.Started)]
+    public void TheTrackingStateIsPendingOnlyUntilTheHumanIsSpawned(bool followed, bool started, HumanCoexistence.HumanTracking expected)
+    {
+        Assert.Equal(expected, HumanCoexistence.TrackingOf(followed, started));
     }
 
     [Theory]

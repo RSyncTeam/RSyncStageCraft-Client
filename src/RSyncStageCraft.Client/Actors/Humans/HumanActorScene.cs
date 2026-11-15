@@ -42,16 +42,37 @@ public static class HumanCoexistence
         humansHere > 0 && Full(humansHere, creaturesHere) ? SceneFull : null;
 
     /// <summary>
+    /// Coexistence (C1 r2): how the shared human host tracks its one human.
+    /// <see cref="Pending"/>: followed but not yet spawned (fetching or
+    /// preparing, its allocation pending). <see cref="Started"/>: spawned; its
+    /// actor is then represented only by the baseline, live or as unresolved
+    /// evidence, never by the tracking record itself.
+    /// </summary>
+    public enum HumanTracking
+    {
+        None,
+        Pending,
+        Started,
+    }
+
+    /// <summary>Coexistence (C1 r2): the tracking state of the host's followed human.</summary>
+    public static HumanTracking TrackingOf(bool followed, bool started) =>
+        !followed ? HumanTracking.None : started ? HumanTracking.Started : HumanTracking.Pending;
+
+    /// <summary>
     /// Coexistence: the actor places a shared human host holds now. One while
-    /// a human is followed (fetching or preparing, its allocation pending),
-    /// prepared, or held by the baseline in any phase; plus one for each human
+    /// a human's allocation is pending (followed but not yet spawned, or
+    /// prepared) or the baseline holds it in any phase; plus one for each human
     /// object whose native occupancy is unresolved (<paramref name="unresolved"/>:
     /// the baseline's unconfirmed deletions and residue, the existing
     /// actor-deletion evidence). Those are never cleared before unload, so their
-    /// places stay reserved. A confirmed deletion frees the place.
+    /// places stay reserved. A spawned human's tracking record adds no place of
+    /// its own, so an actor that fails while still tracked is counted once, by
+    /// its evidence, before and after the record is cleared. A confirmed
+    /// deletion frees the place.
     /// </summary>
-    public static int HumanPlaces(bool followed, bool prepared, int baselineLive, int unresolved = 0) =>
-        (followed || prepared || baselineLive != 0 ? 1 : 0) +
+    public static int HumanPlaces(HumanTracking tracking, bool prepared, int baselineLive, int unresolved = 0) =>
+        (tracking == HumanTracking.Pending || prepared || baselineLive != 0 ? 1 : 0) +
         Math.Clamp(unresolved, 0, ActorCapacityPolicy.ActiveMaximumActorsPerScene);
 
     /// <summary>
