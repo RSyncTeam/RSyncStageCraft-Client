@@ -17,7 +17,8 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
     private const string Prefix = "RSC HV-5 ";
     private const string EntryState = "c3RhdGU=";
     private const string EntryMeta = "RU5UUlk=";
-    private const string Reference = "{\"FileVersion\":1,\"Equipment\":{\"Body\":{\"ItemId\":7,\"Apply\":true}},\"Customize\":{\"Race\":{\"Value\":1}}}";
+    /// <summary>G8 r1: the entry's reference carries the whole customization (the test player's, so a matching receiver writes nothing).</summary>
+    private static readonly string Reference = CustomizeReferences.For(CustomizeReferences.TestPlayer());
 
     private static readonly string BlobRoot = OperatingSystem.IsWindows() ? @"X:\rsc-hv5\blobs" : "/rsc-hv5/blobs";
 
@@ -78,9 +79,9 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         new HashSet<string>([FakeHumanActorPenumbra.Skeleton, FakeHumanActorPenumbra.Deformer], StringComparer.OrdinalIgnoreCase);
 
     private HumanActorSpawnPlan Plan(bool testScale = false, byte race = 1, byte tribe = 1, byte sex = 0, byte body = 1,
-        HumanCustomizePlusPayload? profile = null) =>
+        HumanCustomizePlusPayload? profile = null, string? reference = null) =>
         new(race, tribe, sex, body, Group, address => baseSkeleton(address), address => skeleton(address),
-            new HumanGlamourerPayload(EntryState, 0x06, Reference), true, testScale, showCheck, _ => drawObject, profile);
+            new HumanGlamourerPayload(EntryState, 0x06, reference ?? Reference), true, testScale, showCheck, _ => drawObject, profile);
 
     /// <summary>HV-5 M3: the synthetic entry profile, canonical, as a spawn's payload.</summary>
     private static HumanCustomizePlusPayload EntryProfile()
@@ -202,7 +203,7 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         Assert.Empty(penumbra.Live);
     }
 
-    // ---------- HV-6 G8: the identity from the entry, whatever the receiving player is ----------
+    // ---------- HV-6 G8 r1: the whole customization from the entry, and the collection before the first draw ----------
 
     /// <summary>A synthetic Au Ra / Raen / female receiver (race 6, clan 11, gender 1, body 1), with other bytes of its own.</summary>
     private static readonly byte[] AuRaRaenFemale = [6, 1, 1, 50, 11, 2, 7, 0, 3, 4, .. new byte[14], 2, 50];
@@ -221,22 +222,48 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
     /// The receiver is the Au Ra; the default plan is the saved Hyur / Midlander / male. The skeleton reads model the
     /// game: the entry's skeleton is seen only on an actor whose identity is the entry's.
     /// </summary>
-    private void AuRaReceiver()
+    private void AuRaReceiver(string identity = HyurMidlanderMale)
     {
         scene.Player.Customize = (byte[])AuRaRaenFemale.Clone();
-        baseSkeleton = _ => scene.Exists(200) && ActorIdentity() == HyurMidlanderMale ? null : "the base skeleton is another race's";
+        baseSkeleton = _ => scene.Exists(200) && ActorIdentity() == identity ? null : "the base skeleton is another race's";
         skeleton = baseSkeleton;
+    }
+
+    /// <summary>The 26 bytes the entry's export carries for <paramref name="look"/>, with byte 7's bits 0x7F the receiver's (P7-a).</summary>
+    private static byte[] Expected(byte[] look, byte[] receiver)
+    {
+        var bytes = (byte[])look.Clone();
+        bytes[7] = (byte)((look[7] & 0x80) | (receiver[7] & 0x7F));
+        return bytes;
     }
 
     [Fact]
     public void AMatchingReceiverWritesNoIdentity()
     {
-        // The existing matching-character regression: the copies already carry the entry's identity.
+        // The existing matching-character regression: the copies already carry every byte of the entry's export.
         var baseline = Visible();
-        Assert.DoesNotContain(scene.Calls, call => call.StartsWith("identity", StringComparison.Ordinal));
-        Assert.Contains(Prefix + $"identity: the copies already carry the entry's ({HyurMidlanderMale}); nothing written.", lines);
+        Assert.DoesNotContain(scene.Calls, call => call.StartsWith("customize ", StringComparison.Ordinal));
+        Assert.Contains(Prefix + $"customization: the copies already carry every byte ({HyurMidlanderMale}); nothing written; " +
+            "byte 7's unexported bits: policy P7-a.", lines);
         Assert.Contains(Prefix + "match: the actor's race, clan, gender and body type are the entry's.", lines);
         Assert.Null(baseline.Stop);
+    }
+
+    [Fact]
+    public void AMatchingIdentityWithADifferentLookStillWritesTheWholeArray()
+    {
+        var look = CustomizeReferences.TestPlayer();
+        look[5] = 3;
+        look[22] = 4;
+        var reference = CustomizeReferences.For(look);
+        glamourer.StateJson = reference;
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(Plan(reference: reference)), string.Join(" | ", lines));
+        Assert.Single(scene.Calls, call => call == "customize 200");
+        Assert.Equal(look, scene.At(200).Customize);
+        RunUntil(baseline, HumanActorPhase.Visible);
+        Assert.Null(baseline.Stop);
+        Assert.Equal(CustomizeReferences.TestPlayer(), scene.Player.Customize);
     }
 
     [Fact]
@@ -246,71 +273,358 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         var baseline = Baseline();
         Assert.True(baseline.Spawn(Plan()), string.Join(" | ", lines));
 
-        // 1. Created hidden; 2. the identity after the copies, before the world, the placement, any draw and any provider call.
-        var identity = IndexOf("identity 200 1 1 0 1");
+        // 1. Created hidden; 2. all 26 bytes after the copies, before the world, the placement, any draw and any provider call.
+        var written = IndexOf("customize 200");
         Assert.True(IndexOf("alpha 200 0") < IndexOf("copy 200<-0"));
-        Assert.True(IndexOf("copy 200<-200") < identity);
-        Assert.True(identity < IndexOf($"world 200 {HumanActorW3.WorldId}"));
-        Assert.True(identity < IndexOf("place 200"));
-        Assert.DoesNotContain(scene.Calls.Take(identity), call => call.StartsWith("draw on", StringComparison.Ordinal) ||
+        Assert.True(IndexOf("copy 200<-200") < written);
+        Assert.True(written < IndexOf($"world 200 {HumanActorW3.WorldId}"));
+        Assert.True(written < IndexOf("place 200"));
+        Assert.DoesNotContain(scene.Calls.Take(written), call => call.StartsWith("draw on", StringComparison.Ordinal) ||
             call.StartsWith("penumbra", StringComparison.Ordinal) || call.StartsWith("glamourer", StringComparison.Ordinal) ||
             call.StartsWith("customize+", StringComparison.Ordinal));
-        Assert.Single(scene.Calls, call => call.StartsWith("identity", StringComparison.Ordinal));
-        Assert.Equal(HyurMidlanderMale, ActorIdentity());
-        // Only the four identity bytes were written; every other byte is what the copies left.
-        var actor = scene.At(200).Customize!;
-        Assert.All(Enumerable.Range(0, HumanPuppetFacts.CustomizeLength).Where(index => index is not (0 or 1 or 2 or 4)),
-            index => Assert.Equal(AuRaRaenFemale[index], actor[index]));
+        Assert.Single(scene.Calls, call => call.StartsWith("customize ", StringComparison.Ordinal));
+        // The saved look, whole: no byte the copies left survives except byte 7's unexported bits (P7-a).
+        Assert.Equal(Expected(CustomizeReferences.TestPlayer(), AuRaRaenFemale), scene.At(200).Customize);
         Assert.Contains(lines, line => line.StartsWith(Prefix + "after the copies: ", StringComparison.Ordinal) &&
             line.EndsWith($"; player {AuRaRaenFemaleBytes}, actor {AuRaRaenFemaleBytes}, entry {HyurMidlanderMale}.", StringComparison.Ordinal));
-        Assert.Contains(Prefix + $"identity: written to the hidden, undrawn actor ({AuRaRaenFemaleBytes} after the copies; " +
-            $"written {HyurMidlanderMale}; read back {HyurMidlanderMale}); the player was only read.", lines);
+        Assert.Contains(Prefix + $"customization: all 26 bytes written to the hidden, undrawn actor from the entry's export and read back " +
+            $"({AuRaRaenFemaleBytes} after the copies; {HyurMidlanderMale} now); byte 7's unexported bits: policy P7-a, the receiver's own kept, " +
+            "not the saved look's; the player was only read.", lines);
+        Assert.Equal(HumanActorPhase.AssigningBeforeDraw, baseline.Phase);
 
-        // 3.–5. Penumbra and the rebuild, phase 1 on the entry's skeleton, Glamourer, phase 2, the show last.
+        // 3.–5. The collection before the first draw, the rebuild, phase 1 on the entry's skeleton, Glamourer, phase 2, the show last.
         RunUntil(baseline, HumanActorPhase.Visible);
         Assert.Null(baseline.Stop);
         Assert.Equal(HumanActorPhase.Visible, baseline.Phase);
-        Assert.True(identity < IndexOf("draw on 200"));
+        Assert.True(written < IndexOf("penumbra assign 200"));
+        Assert.True(IndexOf("penumbra assign 200") < IndexOf("draw on 200"));
         Assert.True(IndexOf("glamourer apply 200") < IndexOf("alpha 200 1"));
         Assert.Single(scene.Calls, call => call == "alpha 200 1");
         Assert.Equal(HyurMidlanderMale, ActorIdentity());
         // Player isolation: the receiver was only read.
         Assert.Equal(AuRaRaenFemale, scene.Player.Customize);
-        Assert.DoesNotContain(scene.Calls, call => call.StartsWith("identity 0", StringComparison.Ordinal) || call == "alpha 0 0" ||
+        Assert.DoesNotContain(scene.Calls, call => call.StartsWith("customize 0", StringComparison.Ordinal) || call == "alpha 0 0" ||
             call.StartsWith("world 0", StringComparison.Ordinal));
     }
 
-    [Fact]
-    public void AnIdentityWriteThatDoesNotReadBackStopsHiddenBeforeAnyDrawAndDeletesTheActor()
+    [Theory]
+    [InlineData(1, 1, 0)]
+    [InlineData(1, 1, 1)]
+    [InlineData(1, 2, 0)]
+    [InlineData(1, 2, 1)]
+    [InlineData(2, 3, 0)]
+    [InlineData(2, 3, 1)]
+    [InlineData(2, 4, 0)]
+    [InlineData(2, 4, 1)]
+    [InlineData(3, 5, 0)]
+    [InlineData(3, 5, 1)]
+    [InlineData(3, 6, 0)]
+    [InlineData(3, 6, 1)]
+    [InlineData(4, 7, 0)]
+    [InlineData(4, 7, 1)]
+    [InlineData(4, 8, 0)]
+    [InlineData(4, 8, 1)]
+    [InlineData(5, 9, 0)]
+    [InlineData(5, 9, 1)]
+    [InlineData(5, 10, 0)]
+    [InlineData(5, 10, 1)]
+    [InlineData(6, 11, 0)]
+    [InlineData(6, 11, 1)]
+    [InlineData(6, 12, 0)]
+    [InlineData(6, 12, 1)]
+    [InlineData(7, 13, 0)]
+    [InlineData(7, 13, 1)]
+    [InlineData(7, 14, 0)]
+    [InlineData(7, 14, 1)]
+    [InlineData(8, 15, 0)]
+    [InlineData(8, 15, 1)]
+    [InlineData(8, 16, 0)]
+    [InlineData(8, 16, 1)]
+    public void EveryAcceptedIdentityIsInitializedWholeHiddenAndFirstDrawnUnderItsCollection(byte race, byte tribe, byte sex)
+    {
+        // Synthetic only: every (race, clan, gender) AppearanceRaceCodes accepts, received by the Au Ra Raen female.
+        AuRaReceiver(FormattableString.Invariant($"race {race} clan {tribe} gender {sex} body 1"));
+        var look = CustomizeReferences.Identity(race, tribe, sex);
+        var reference = CustomizeReferences.For(look);
+        glamourer.StateJson = reference;
+        var assignedAtDraw = new List<Guid?>();
+        scene.DuringDraw = obj => assignedAtDraw.Add(obj.GlobalIndex == 200 ? penumbra.AssignedTo(200) : null);
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(Plan(race: race, tribe: tribe, sex: sex, reference: reference)), string.Join(" | ", lines));
+        Assert.Equal(Expected(look, AuRaRaenFemale), scene.At(200).Customize);
+        RunUntil(baseline, HumanActorPhase.Visible);
+        Assert.Null(baseline.Stop);
+        Assert.Equal(HumanActorPhase.Visible, baseline.Phase);
+        // Written hidden before any provider call; assigned before the first draw; every draw under the collection.
+        Assert.True(IndexOf("customize 200") < IndexOf("penumbra parent 200 -1"));
+        Assert.True(IndexOf("penumbra assign 200") < IndexOf("draw on 200"));
+        Assert.Equal(2, assignedAtDraw.Count);
+        Assert.All(assignedAtDraw, id => Assert.NotNull(id));
+        Assert.Single(scene.Calls, call => call == "penumbra create");
+        Assert.Equal(Expected(look, AuRaRaenFemale), scene.At(200).Customize);
+        Assert.Equal(AuRaRaenFemale, scene.Player.Customize);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AnInitializationThatDoesNotReadBackExactlyStopsHiddenBeforeAnyDraw(bool ignored)
     {
         AuRaReceiver();
-        scene.IdentityWriteIgnored = true;
+        if (ignored)
+            scene.CustomizeWriteIgnored = true;
+        else
+            scene.CustomizeWriteAlsoChanges = 5;
         var baseline = Baseline();
         Assert.False(baseline.Spawn(Plan()));
-        Assert.Equal($"identity: the actor's race is not the entry's (the actor {AuRaRaenFemaleBytes}; entry {HyurMidlanderMale})", baseline.Stop);
+        Assert.Equal($"identity: customize byte {(ignored ? 0 : 5)} did not read back as written", baseline.Stop);
         Assert.False(scene.Exists(200));
         Assert.Contains("delete 200", scene.Calls);
         Assert.DoesNotContain(scene.Calls, call => call.StartsWith("draw on", StringComparison.Ordinal) || call == "alpha 200 1" ||
             call.StartsWith("penumbra", StringComparison.Ordinal) || call.StartsWith("glamourer", StringComparison.Ordinal) ||
             call.StartsWith("customize+", StringComparison.Ordinal) || call.StartsWith("world", StringComparison.Ordinal) ||
             call.StartsWith("place", StringComparison.Ordinal));
-        Assert.Contains(Prefix + $"STOP at identity: the actor's race is not the entry's (the actor {AuRaRaenFemaleBytes}; entry {HyurMidlanderMale}); " +
-            "deleted, slot empty yes.", lines);
+        Assert.Contains(Prefix + $"STOP at identity: customize byte {(ignored ? 0 : 5)} did not read back as written; deleted, slot empty yes.", lines);
         // Latched: nothing is retried until unload.
         Assert.False(baseline.Spawn(Plan()));
         Assert.Single(scene.Calls, call => call == "create");
     }
 
     [Fact]
-    public void AnIdentityWriteThatChangesAnotherByteStopsHidden()
+    public void TheUnexportedHighlightBitsFollowPolicyP7aAndOnlyThePolicyIsLogged()
+    {
+        // The receiver's byte 7 carries bits 0x7F the export does not (0x5B) and its own Highlights bit (0x80).
+        var receiver = (byte[])AuRaRaenFemale.Clone();
+        receiver[7] = 0xDB;
+        scene.Player.Customize = receiver;
+        baseSkeleton = _ => scene.Exists(200) && ActorIdentity() == HyurMidlanderMale ? null : "the base skeleton is another race's";
+        skeleton = baseSkeleton;
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(Plan()), string.Join(" | ", lines));
+        // The entry's Highlights bit (0) and the receiver's own bits 0x7F: the receiver's data, not the saved look's.
+        Assert.Equal(0x5B, scene.At(200).Customize![7]);
+        RunUntil(baseline, HumanActorPhase.Visible);
+        Assert.Null(baseline.Stop);
+        Assert.Contains(lines, line => line.Contains("byte 7's unexported bits: policy P7-a, the receiver's own kept, not the saved look's", StringComparison.Ordinal));
+        // Only the policy is logged: never the bits themselves, in any form.
+        var stated = lines.Where(line => line.Contains("customization", StringComparison.Ordinal) || line.Contains("byte 7", StringComparison.Ordinal)).ToList();
+        Assert.NotEmpty(stated);
+        Assert.DoesNotContain(stated, line => line.Contains("91", StringComparison.Ordinal) || line.Contains("219", StringComparison.Ordinal) ||
+            line.Contains("5B", StringComparison.OrdinalIgnoreCase) || line.Contains("DB", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void ThePlanPathAssignsTheCollectionBeforeTheFirstDraw()
     {
         AuRaReceiver();
-        scene.IdentityWriteAlsoChanges = 5;
+        var assignedAtFirstDraw = (Guid?)null;
+        var draws = 0;
+        scene.DuringDraw = obj =>
+        {
+            if (obj.GlobalIndex == 200 && draws++ == 0)
+                assignedAtFirstDraw = penumbra.AssignedTo(200);
+        };
         var baseline = Baseline();
-        Assert.False(baseline.Spawn(Plan()));
-        Assert.Equal("identity: customize byte 5 changed, which the identity write never writes", baseline.Stop);
-        Assert.False(scene.Exists(200));
+        Assert.True(baseline.Spawn(Plan()));
+        RunUntil(baseline, HumanActorPhase.Visible);
+        Assert.Null(baseline.Stop);
+        // The customization, then the parent, the probes, the collection, the mod and the assignment, then the first draw.
+        var order = new[]
+        {
+            "customize 200", "penumbra parent 200 -1", "customize+ setparent 200 -1", "glamourer unlock 200", "penumbra create",
+            "penumbra mod", "penumbra assign 200", "draw on 200",
+        }.Select(call => IndexOf(call)).ToArray();
+        Assert.Equal(order.Order().ToArray(), order);
+        Assert.NotNull(assignedAtFirstDraw);
+        Assert.Equal(penumbra.Created.Single(), assignedAtFirstDraw);
+        var assigned = lines.IndexOf(Prefix + "assigned before the first draw: the hidden actor has never been drawn; its first draw object is " +
+            "built under the collection.");
+        var ready = lines.FindIndex(line => line.StartsWith(Prefix + "ready to draw after ", StringComparison.Ordinal) &&
+            line.EndsWith("draw requested at alpha 0, under the assigned collection.", StringComparison.Ordinal));
+        Assert.True(assigned >= 0 && assigned < ready, string.Join(" | ", lines));
+        Assert.Contains(lines, line => line.EndsWith("player's collection unchanged; the actor is undrawn; drawing under it.", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ThePlanPathDoesNotApplyPenumbraAgainAtTheFirstModel()
+    {
+        var keys = 0;
+        var baseline = Baseline();
+        glamourerStage!.KeySource = () =>
+        {
+            keys++;
+            return Key;
+        };
+        Assert.True(baseline.Spawn(Plan()));
+        RunUntil(baseline, HumanActorPhase.Visible);
+        Assert.Null(baseline.Stop);
+        // The explicit already-assigned path: one apply, one collection, one assignment, one key.
+        Assert.Single(scene.Calls, call => call == "penumbra create");
+        Assert.Single(scene.Calls, call => call == "penumbra assign 200");
+        Assert.DoesNotContain(lines, line => line.Contains("already held", StringComparison.Ordinal));
+        Assert.Equal(1, keys);
+        // The early probe, then the probe after the first draw, both with the spawn's key; the rebuild follows it.
+        var probes = glamourer.Log.Where(entry => entry.Call == "unlock").ToList();
+        Assert.True(probes.Count >= 2);
+        Assert.All(probes, probe => Assert.Equal((200, Key), (probe.Index, probe.Key)));
+        var firstDraw = lines.IndexOf(Prefix + "first draw: built under the assigned collection with the initialized customization; no Glamourer " +
+            "state appeared (the spawn's key and plugin generation); all 26 bytes read back; rebuilding under the same collection.");
+        Assert.True(firstDraw >= 0, string.Join(" | ", lines));
+        Assert.True(IndexOf("draw on 200") < IndexOf("draw off 200"));
+        Assert.True(IndexOf("draw off 200") < LastIndexOf("draw on 200"));
+    }
+
+    [Fact]
+    public void APenumbraRefusalBeforeTheFirstDrawStopsHiddenWithNoDrawRequested()
+    {
+        penumbra.AssignAnswer = HumanAssignmentResult.Failed;
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(Plan()));
+        RunUntil(baseline, HumanActorPhase.Visible);
+        Assert.StartsWith("penumbra: the assignment failed", baseline.Stop, StringComparison.Ordinal);
         Assert.DoesNotContain(scene.Calls, call => call.StartsWith("draw on", StringComparison.Ordinal) || call == "alpha 200 1");
+        Assert.False(scene.Exists(200));
+        Assert.Empty(penumbra.Live);
+    }
+
+    [Fact]
+    public void ACollectionNoLongerEffectiveJustBeforeTheFirstDrawStopsHiddenAndReleases()
+    {
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(Plan()));
+        RunUntil(baseline, HumanActorPhase.WaitingForReady);
+        Assert.Equal(HumanActorPhase.WaitingForReady, baseline.Phase);
+        Assert.DoesNotContain(scene.Calls, call => call.StartsWith("draw on", StringComparison.Ordinal));
+        // Penumbra would now identify the actor by a cutscene parent: the collection no longer resolves for it alone.
+        penumbra.Parents[200] = 0;
+        RunUntil(baseline, HumanActorPhase.Visible);
+        Assert.Equal("first draw: the actor's Penumbra parent is no longer -1", baseline.Stop);
+        Assert.DoesNotContain(scene.Calls, call => call.StartsWith("draw on", StringComparison.Ordinal) || call == "alpha 200 1");
+        Assert.False(scene.Exists(200));
+        Assert.Empty(penumbra.Live);
+    }
+
+    [Fact]
+    public void AnActorDrawnBeforeItsCollectionStopsHidden()
+    {
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(Plan()));
+        // Something other than RSC draws the hidden actor before its collection exists.
+        scene.At(200).DrawEnabled = true;
+        baseline.OnFrameworkUpdate();
+        Assert.Equal("first draw: the actor was drawn before its collection was assigned", baseline.Stop);
+        Assert.DoesNotContain(scene.Calls, call => call.StartsWith("penumbra create", StringComparison.Ordinal) || call == "alpha 200 1");
+        Assert.False(scene.Exists(200));
+    }
+
+    [Fact]
+    public void ThePathWithoutAPlanKeepsItsDrawOrder()
+    {
+        // HV-4's sequence: drawn first, then the Penumbra apply after the first draw, then the rebuild.
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(), string.Join(" | ", lines));
+        Assert.Equal(HumanActorPhase.WaitingForReady, baseline.Phase);
+        RunUntil(baseline, HumanActorPhase.Visible);
+        Assert.Null(baseline.Stop);
+        Assert.True(IndexOf("draw on 200") < IndexOf("penumbra parent 200 -1"));
+        Assert.True(IndexOf("draw on 200") < IndexOf("penumbra create"));
+        Assert.DoesNotContain(scene.Calls, call => call.StartsWith("customize ", StringComparison.Ordinal));
+        Assert.DoesNotContain(lines, line => line.Contains("before the first draw", StringComparison.Ordinal));
+        Assert.Contains(lines, line => line.EndsWith("player's collection unchanged; undrawing to rebuild under it.", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("state")]
+    [InlineData("byte")]
+    [InlineData("generation")]
+    public void AGlamourerStateAByteChangeOrAPluginChangeAtTheFirstDrawStopsHidden(string how)
+    {
+        var draws = 0;
+        scene.DuringDraw = obj =>
+        {
+            if (obj.GlobalIndex != 200 || draws++ != 0)
+                return;
+            switch (how)
+            {
+                case "state":
+                    glamourer.States[glamourer.IdentityAt(200)!.Value] = new FakeHumanActorGlamourer.State(0);
+                    break;
+                case "byte":
+                    obj.Customize![5]++;
+                    break;
+                default:
+                    glamourer.Generation++;
+                    break;
+            }
+        };
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(Plan()));
+        RunUntil(baseline, HumanActorPhase.Visible);
+        Assert.Equal(how switch
+        {
+            "state" => "glamourer: a Glamourer state already exists for the actor (after the first draw); not touched",
+            "byte" => "first draw: customize byte 5 changed during the first draw",
+            _ => "glamourer: a plugin loaded or unloaded since the gate",
+        }, baseline.Stop);
+        // Stopped hidden on the first draw object: no rebuild, no apply, never shown.
+        Assert.Single(scene.Calls, call => call == "draw on 200");
+        Assert.Single(scene.Calls, call => call == "draw off 200");
+        Assert.True(IndexOf("draw off 200") < IndexOf("delete 200"));
+        Assert.DoesNotContain(glamourer.Log, entry => entry.Call == "apply");
+        Assert.DoesNotContain("alpha 200 1", scene.Calls);
+        Assert.False(scene.Exists(200));
+        Assert.Empty(penumbra.Live);
+    }
+
+    [Theory]
+    [InlineData("lost receipt")]
+    [InlineData("mod refused")]
+    [InlineData("assignment refused")]
+    [InlineData("not effective")]
+    public void APartialPenumbraFailureBeforeTheFirstDrawCleansUpWithNoDraw(string how)
+    {
+        switch (how)
+        {
+            case "lost receipt":
+                penumbra.CreateWithoutAnswer = true;
+                break;
+            case "mod refused":
+                penumbra.ModAnswer = false;
+                break;
+            case "assignment refused":
+                penumbra.AssignAnswer = HumanAssignmentResult.Refused;
+                break;
+            default:
+                penumbra.AssignmentReachesPlayer = true;
+                break;
+        }
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(Plan()));
+        RunUntil(baseline, HumanActorPhase.Visible);
+        Assert.StartsWith(how switch
+        {
+            "lost receipt" => "penumbra: no temporary collection id came back",
+            "mod refused" => "penumbra: the temporary mod was refused",
+            "assignment refused" => "penumbra: the assignment was refused",
+            _ => "penumbra: the player's collection changed with the assignment",
+        }, baseline.Stop, StringComparison.Ordinal);
+        // Never drawn, never shown, deleted; the Customize+ parent is never restored.
+        Assert.DoesNotContain(scene.Calls, call => call.StartsWith("draw on", StringComparison.Ordinal) || call == "alpha 200 1");
+        Assert.False(scene.Exists(200));
+        Assert.Single(scene.Calls, call => call.StartsWith("customize+ setparent 200", StringComparison.Ordinal));
+        if (how == "lost receipt")
+        {
+            // The existing lost-receipt limitation: a collection made without its id cannot be named, so it is not
+            // removed and no clean release is claimed for it.
+            Assert.Single(penumbra.Live);
+            Assert.DoesNotContain(scene.Calls, call => call == "penumbra delete");
+        }
+        else
+        {
+            // Confirmed: the collection RSC holds by its id is deleted.
+            Assert.Contains("penumbra delete", scene.Calls);
+            Assert.Empty(penumbra.Live);
+        }
     }
 
     [Fact]
@@ -384,6 +698,32 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         // Not latched: a playable entry spawns afterwards.
         Assert.True(baseline.Spawn(Plan()), string.Join(" | ", lines));
         Assert.Null(baseline.LastSpawnRefusal);
+    }
+
+    [Theory]
+    [InlineData("missing", "the entry's Customize has no Face")]
+    [InlineData("outside its field", "the entry's SmallIris has bits outside its field")]
+    [InlineData("contradicts", "the entry's Customize (race 6 clan 11 gender 1 body 1) contradicts its identity (race 1 clan 1 gender 0 body 1)")]
+    public void AnIncompleteOrContradictoryExportIsRefusedBeforeCreationWithoutAStop(string how, string why)
+    {
+        var player = CustomizeReferences.TestPlayer();
+        var reference = how switch
+        {
+            "missing" => CustomizeReferences.For(player, replace: name => name == "Face" ? "" : null),
+            "outside its field" => CustomizeReferences.For(player, replace: name => name == "SmallIris" ? "\"SmallIris\":{\"Value\":1}" : null),
+            _ => CustomizeReferences.For(AuRaRaenFemale),
+        };
+        var baseline = Baseline();
+        Assert.False(baseline.Spawn(Plan(reference: reference)));
+        Assert.Null(baseline.Stop);
+        Assert.Equal(why, baseline.LastSpawnRefusal);
+        Assert.Contains(Prefix + "refused: " + why + ".", lines);
+        // Nothing created and no provider called: no default was filled.
+        Assert.DoesNotContain("create", scene.Calls);
+        Assert.DoesNotContain(scene.Calls, call => call.StartsWith("glamourer", StringComparison.Ordinal) ||
+            call.StartsWith("penumbra", StringComparison.Ordinal) || call.StartsWith("customize", StringComparison.Ordinal));
+        // Not latched: a complete export spawns afterwards.
+        Assert.True(baseline.Spawn(Plan()), string.Join(" | ", lines));
     }
 
     [Fact]
@@ -548,7 +888,7 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
     [Fact]
     public void AReadbackThatDiffersIsUncertainNeverShownAndRevertedWithTheEntrysFlags()
     {
-        glamourer.StateJson = "{\"FileVersion\":1,\"Equipment\":{\"Body\":{\"ItemId\":8,\"Apply\":true}},\"Customize\":{\"Race\":{\"Value\":1}}}";
+        glamourer.StateJson = Reference.Replace("\"ItemId\":7", "\"ItemId\":8", StringComparison.Ordinal);
         var baseline = Baseline();
         Assert.True(baseline.Spawn(Plan()));
         RunUntil(baseline, HumanActorPhase.Visible);
@@ -935,7 +1275,7 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         if (atTheIdentity)
         {
             AuRaReceiver();
-            scene.IdentityWriteIgnored = true;
+            scene.CustomizeWriteIgnored = true;
         }
         var (spawn, holds, ready, journal) = Session();
         Assert.False(spawn.Start(ready, atTheIdentity ? Plan() : Plan(race: 2)));
@@ -1156,7 +1496,7 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         public HumanPuppetScanEntry? ScanEntry(int globalIndex) => scene.ScanEntry(globalIndex);
         public void WriteName(nint actor, string name) => scene.WriteName(actor, name);
         public void WriteHomeWorld(nint actor, ushort homeWorld) => scene.WriteHomeWorld(actor, homeWorld);
-        public void WriteIdentity(nint actor, byte race, byte tribe, byte sex, byte bodyType) => scene.WriteIdentity(actor, race, tribe, sex, bodyType);
+        public void WriteCustomize(nint actor, byte[] customize) => scene.WriteCustomize(actor, customize);
         public void CopyCharacter(nint actor, nint source) => scene.CopyCharacter(actor, source);
         public HumanActorPlacement? ReadPlacement(nint address) => scene.ReadPlacement(address);
         public void Place(nint actor, HumanActorPlacement placement) => scene.Place(actor, placement);

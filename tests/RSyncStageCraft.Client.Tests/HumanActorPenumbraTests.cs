@@ -610,6 +610,8 @@ internal sealed class FakeHumanActorPenumbra(FakeHumanActorScene scene) : IHuman
     public bool ParentWriteIgnored { get; set; }
     public HashSet<int> IndividualFor { get; } = [];
     public bool CreateAnswers { get; set; } = true;
+    /// <summary>G8 r1: the lost receipt: a collection is made, but its id does not come back.</summary>
+    public bool CreateWithoutAnswer { get; set; }
     public bool ModAnswer { get; set; } = true;
     public HumanAssignmentResult? AssignAnswer { get; set; }
     public bool AssignmentReachesPlayer { get; set; }
@@ -694,6 +696,11 @@ internal sealed class FakeHumanActorPenumbra(FakeHumanActorScene scene) : IHuman
         CollectionName = name;
         if (!CreateAnswers)
             return null;
+        if (CreateWithoutAnswer)
+        {
+            collections[Guid.NewGuid()] = null;
+            return null;
+        }
         var id = Guid.NewGuid();
         collections[id] = null;
         Created.Add(id);
@@ -789,7 +796,7 @@ internal sealed class StickyModelBackend(FakeHumanActorScene scene) : IHumanActo
     public void WriteName(nint actor, string name) => scene.WriteName(actor, name);
 
     public void WriteHomeWorld(nint actor, ushort homeWorld) => scene.WriteHomeWorld(actor, homeWorld);
-    public void WriteIdentity(nint actor, byte race, byte tribe, byte sex, byte bodyType) => scene.WriteIdentity(actor, race, tribe, sex, bodyType);
+    public void WriteCustomize(nint actor, byte[] customize) => scene.WriteCustomize(actor, customize);
     public void CopyCharacter(nint actor, nint source) => scene.CopyCharacter(actor, source);
     public HumanActorPlacement? ReadPlacement(nint address) => scene.ReadPlacement(address);
     public void Place(nint actor, HumanActorPlacement placement) => scene.Place(actor, placement);

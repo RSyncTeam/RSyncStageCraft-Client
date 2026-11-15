@@ -229,6 +229,34 @@ public sealed class HumanActorGlamourerStage
         }
     }
 
+    /// <summary>
+    /// HV-6 G8 r1, once, when the first human draw object of an actor whose
+    /// collection was assigned before its first draw appears: the probe again,
+    /// with the key the early probe drew and against the plugin generation its
+    /// gate recorded. Nothing is gated, keyed or reset again, so an early probe
+    /// is required first and nothing may be applied yet. Null when no
+    /// Glamourer state exists for the actor's identity.
+    /// </summary>
+    public string? ProbeAfterFirstDraw(int objectIndex, string? unowned)
+    {
+        if (Enter() is { } reentered)
+            return "glamourer: " + reentered;
+        try
+        {
+            if (unowned is not null)
+                return "glamourer: " + unowned;
+            if (State != HumanGlamourerState.None || key == 0)
+                return "glamourer: the probe after the first draw is not in order";
+            if (Changed() is { } changed)
+                return "glamourer: " + changed;
+            return Probe(objectIndex, "after the first draw");
+        }
+        finally
+        {
+            busy = false;
+        }
+    }
+
     /// <summary>Step 3: null when applied and read back; otherwise why not (the state is then None, Uncertain or Applied).</summary>
     public string? Apply(int objectIndex, string? unowned)
     {

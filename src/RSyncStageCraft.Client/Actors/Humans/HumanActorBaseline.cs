@@ -48,12 +48,13 @@ public interface IHumanActorBackend
     void WriteHomeWorld(nint actor, ushort homeWorld);
 
     /// <summary>
-    /// HV-6 G8 only: the identity bytes of <c>DrawData.CustomizeData</c> (race
-    /// 0, gender 1, body type 2, clan 4) and nothing else, on RSC's own proven
-    /// actor, after the copies and before its first draw. No other customize
-    /// byte, no draw-object call and no redraw.
+    /// HV-6 G8 r1 only: the whole 26-byte <c>DrawData.CustomizeData</c>, on
+    /// RSC's own proven actor, after the copies and before its first draw.
+    /// Nothing is written unless <paramref name="customize"/> is exactly 26
+    /// bytes and the actor is a character with no draw object. No draw-object
+    /// call and no redraw.
     /// </summary>
-    void WriteIdentity(nint actor, byte race, byte tribe, byte sex, byte bodyType);
+    void WriteCustomize(nint actor, byte[] customize);
 
     /// <summary>
     /// <c>CharacterSetup.CopyFromCharacter</c>: the position flag (which
@@ -112,6 +113,13 @@ public enum HumanActorPhase
     /// shown again. Nothing is applied again.
     /// </summary>
     Reconfirming,
+
+    /// <summary>
+    /// HV-6 G8 r1 only: a spawn from an entry, hidden and never drawn; the
+    /// Penumbra apply (parent, readings, probes, package) and then its
+    /// collection, mod and assignment, one per update, before the first draw.
+    /// </summary>
+    AssigningBeforeDraw,
 }
 
 /// <summary>
@@ -255,18 +263,28 @@ public interface IHumanActorShowCheck
 /// at alpha 0, the entry's Glamourer state; then phase 2 (every packaged
 /// redirect) and the skeleton again within the settle bound; then the
 /// optional test scale; and the show last (BC-7). Cleanup is HV-4's.</para>
-/// <para>HV-6 G8: the receiving player need not share the entry's identity.
-/// Before creation the entry's race, clan, gender and body type must be a
-/// playable adult identity. After the copies, on the hidden actor that has no
-/// draw object yet, the four identity bytes (race 0, gender 1, body type 2,
-/// clan 4) are written from the plan when the copies left others, with checks
-/// 1–5 before the write and after it; the whole customize array is read back
-/// (no other byte may change) and HV-5's match then holds on the read-back,
-/// or the actor stops hidden and is deleted. The first draw, the Penumbra
-/// rebuild and phase 1 therefore build the entry's skeleton group. Every
-/// other customize byte stays as the copies left it until the entry's
-/// Glamourer state applies (design exception E1). The identity is read again
-/// before every show. The player is only read.</para>
+/// <para>HV-6 G8 r1: the receiving player need not share the entry's
+/// identity. Before creation the entry's race, clan, gender and body type
+/// must be a playable adult identity, and the entry's stored Glamourer
+/// reference must decode to the whole 26-byte customize array
+/// (<see cref="HumanCustomizeInitialization"/>), or the spawn is refused with
+/// nothing created. After the copies, on the hidden actor that has no draw
+/// object yet, all 26 bytes are written when the copies left anything else
+/// (byte 7's unexported bits follow policy P7-a: the receiver's own are kept;
+/// only the policy is logged), with checks 1–5 before the write and after
+/// it; the whole array must read back exactly and HV-5's match then holds, or
+/// the actor stops hidden and is deleted. The Penumbra apply (the parent, the
+/// readings, the Customize+ detach, the Glamourer early probe and the
+/// package) and its collection, mod and assignment then run while the actor
+/// is still undrawn, so the first draw object is built under the collection
+/// with the saved customization. Immediately before the first draw the actor
+/// must still be undrawn, the collection still effective for it alone and
+/// the 26 bytes unchanged. When its first human draw object appears, Penumbra
+/// is not applied again: Glamourer is probed again with the spawn's key and
+/// plugin generation, the 26 bytes are read back again, and RSC's rebuild,
+/// phase 1 and the rest follow unchanged. The identity is read again before
+/// every show. The player is only read. HV-1 to HV-4 draw first, as
+/// before.</para>
 /// <para>HV-5 M2 r2 (U-4): while the actor is visible, each framework update
 /// compares its human draw object with the one the confirmations held on.
 /// When it is lost or replaced the actor is hidden on that update (after the
@@ -315,6 +333,12 @@ public sealed class HumanActorBaseline
 
     /// <summary>The draw is never requested on the spawn's own update, as in the posing tool's sequence.</summary>
     public const int FirstReadyCheck = 2;
+
+    /// <summary>
+    /// HV-6 G8 r1: updates from the Penumbra apply before the first draw to
+    /// its assignment. The split apply takes three; this bound is defensive.
+    /// </summary>
+    public const int AssignLimit = 30;
 
     public const float Distance = 2f;
 
@@ -435,6 +459,16 @@ public sealed class HumanActorBaseline
         // is created; the receiving player's own identity may differ (the actor is initialized from the entry).
         if (plan is not null && IdentityRefusal(plan) is { } notPlayable)
             return Refuse(notPlayable);
+        // HV-6 G8 r1: the whole customize array from the entry's stored reference, before anything is created;
+        // anything incomplete, malformed or contradictory refuses here and no default is filled.
+        HumanCustomizeInitialization? initialization = null;
+        if (plan is not null)
+        {
+            var (decoded, undecodable) = HumanCustomizeInitialization.Decode(plan.Glamourer.Reference, plan.Race, plan.Tribe, plan.Sex, plan.BodyType);
+            if (decoded is null)
+                return Refuse(undecodable ?? "the entry's customization could not be decoded");
+            initialization = decoded;
+        }
         // HV-5 only: the entry's Glamourer state, flags and reference, set while nothing is applied.
         if (plan is not null && glamourer!.UseEntry(plan.Glamourer) is { } notReady)
             return Refuse(notReady);
@@ -497,37 +531,43 @@ public sealed class HumanActorBaseline
             return Halt("copy", "the copies changed the name", candidate);
         if (!customizeFilled)
             return Halt("copy", "the copies left no appearance", candidate);
-        // HV-6 G8: the identity from the entry, still hidden, never drawn, before any provider call. Only the
-        // four identity bytes are written, and only when the copies left others; ownership is checked again
-        // and the whole customize array read back. HV-5's match then holds on the read-back (never removed).
+        // HV-6 G8 r1: the whole customize array from the entry, still hidden, never drawn, before any provider call.
+        // Written only when the copies left anything else; ownership is checked again and the whole array must read
+        // back exactly. HV-5's match then holds on the read-back (never removed). Byte 7's unexported bits follow
+        // policy P7-a: the receiver's own, as the copies left them; only the policy is logged.
         if (plan is not null)
         {
             var initialized = copied;
-            if (MatchRefusal(copied.Customize!, plan) is not null)
+            // A copy of what the copies left, so the read-back is compared whatever the backend returns.
+            var afterCopies = (byte[])copied.Customize!.Clone();
+            if (initialization!.Complete(afterCopies) is not { } expected)
+                return Halt("identity", "the actor's appearance could not be read after the copies", candidate);
+            if (HumanCustomizeInitialization.FirstDifference(expected, afterCopies) is not null)
             {
-                // A copy of what the copies left, so the read-back is compared with it whatever the backend returns.
-                var afterCopies = (byte[])copied.Customize!.Clone();
                 if (copied.HasHumanModel)
-                    return Halt("identity", "the actor already has a draw object before its identity is written", candidate);
-                if (Write(candidate, "identity", owned => backend.WriteIdentity(owned, plan.Race, plan.Tribe, plan.Sex, plan.BodyType)) is { } lostAtIdentity)
+                    return Halt("identity", "the actor already has a draw object before its customization is written", candidate);
+                if (Write(candidate, "customization", owned => backend.WriteCustomize(owned, (byte[])expected.Clone())) is { } lostAtIdentity)
                     return Lost(lostAtIdentity);
                 if (OwnershipMismatch(candidate) is { } lostAfterIdentity)
-                    return Lost("after the identity: " + lostAfterIdentity);
+                    return Lost("after the customization: " + lostAfterIdentity);
                 initialized = backend.ReadFacts(address);
                 if (initialized.Customize is not { Length: HumanPuppetFacts.CustomizeLength } read)
-                    return Halt("identity", "the actor's appearance did not read back after the identity", candidate);
-                if (OtherBytesChanged(afterCopies, read) is { } changed)
-                    return Halt("identity", $"customize byte {changed} changed, which the identity write never writes", candidate);
+                    return Halt("identity", "the actor's appearance did not read back after the customization", candidate);
+                if (HumanCustomizeInitialization.FirstDifference(expected, read) is { } differs)
+                    return Halt("identity", $"customize byte {differs} did not read back as written", candidate);
                 if (!string.Equals(initialized.Name, name, StringComparison.Ordinal) || !initialized.NameTerminated ||
                     initialized.RawKind != PlayerKind || initialized.HasHumanModel)
-                    return Halt("identity", "the name, the kind or the undrawn state did not read back after the identity", candidate);
-                log(prefix + $"identity: written to the hidden, undrawn actor ({Bytes(afterCopies)} after the copies; " +
-                    $"written {Bytes(plan)}; read back {Bytes(read)}); the player was only read.");
+                    return Halt("identity", "the name, the kind or the undrawn state did not read back after the customization", candidate);
+                log(prefix + $"customization: all 26 bytes written to the hidden, undrawn actor from the entry's export and read back " +
+                    $"({Bytes(afterCopies)} after the copies; {Bytes(read)} now); byte 7's unexported bits: policy " +
+                    $"{HumanCustomizeInitialization.Policy}, the receiver's own kept, not the saved look's; the player was only read.");
             }
             else
             {
-                log(prefix + $"identity: the copies already carry the entry's ({Bytes(plan)}); nothing written.");
+                log(prefix + $"customization: the copies already carry every byte ({Bytes(plan)}); nothing written; byte 7's unexported bits: " +
+                    $"policy {HumanCustomizeInitialization.Policy}.");
             }
+            candidate.Initialized = expected;
             if (MatchRefusal(initialized.Customize!, plan) is { } mismatch)
                 return Halt("identity", mismatch, candidate);
             candidate.Plan = plan;
@@ -576,9 +616,10 @@ public sealed class HumanActorBaseline
         if (backend.ReadFacts(address).Targetable)
             return Halt("untargetable", "the actor is still targetable", candidate);
 
-        candidate.Phase = HumanActorPhase.WaitingForReady;
+        // HV-6 G8 r1: a spawn from an entry assigns its collection before the first draw; HV-1 to HV-4 draw first, as before.
+        candidate.Phase = plan is null ? HumanActorPhase.WaitingForReady : HumanActorPhase.AssigningBeforeDraw;
         log(prefix + $"spawned at global index {candidate.GlobalIndex}: named, player kind, {(plan?.Placement is null ? "placed beside you" : "placed where it was shared")}, untargetable, " +
-            "alpha 0; waiting to draw.");
+            (plan is null ? "alpha 0; waiting to draw." : "alpha 0; its collection is assigned before the first draw."));
         return true;
     }
 
@@ -617,16 +658,51 @@ public sealed class HumanActorBaseline
         }
         switch (current.Phase)
         {
+            case HumanActorPhase.AssigningBeforeDraw:
+                // HV-6 G8 r1: Penumbra before the first draw, on the hidden actor that has never been drawn.
+                if (backend.ReadFacts(current.Address).HasHumanModel)
+                {
+                    Halt("first draw", "the actor was drawn before its collection was assigned", current);
+                    break;
+                }
+                if (!current.ApplyStarted)
+                {
+                    current.ApplyStarted = true;
+                    current.ApplyUpdate = current.Updates;
+                    if (!ApplyPenumbra(current, beforeFirstDraw: true))
+                        break;
+                    if (!penumbra!.Assigning)
+                        AssignedBeforeDraw(current);
+                    break;
+                }
+                if (penumbra!.Advance(out var assignedFirst) is { } refusedFirst)
+                {
+                    Halt("penumbra", refusedFirst, current);
+                    break;
+                }
+                if (assignedFirst)
+                    AssignedBeforeDraw(current);
+                else if (current.Updates - current.ApplyUpdate > AssignLimit)
+                    Halt("penumbra", $"the collection was not assigned within {AssignLimit} updates", current);
+                break;
             case HumanActorPhase.WaitingForReady:
+                // G8 r1: after an assignment before the draw, the ready bound runs from the assignment, not from the spawn.
+                var readyFrom = current.AssignedBeforeDraw ? current.AssignedUpdate : 0;
                 if (current.Updates >= FirstReadyCheck && backend.IsReadyToDraw(current.Address))
                 {
+                    if (current.AssignedBeforeDraw && BeforeFirstDrawRefusal(current) is { } notReady)
+                    {
+                        Halt("first draw", notReady, current);
+                        break;
+                    }
                     backend.SetAlpha(current.Address, 0f);
                     backend.EnableDraw(current.Address);
                     current.DrawUpdate = current.Updates;
                     current.Phase = HumanActorPhase.WaitingForModel;
-                    log(prefix + $"ready to draw after {current.Updates} update(s); draw requested at alpha 0.");
+                    log(prefix + $"ready to draw after {current.Updates} update(s); draw requested at alpha 0" +
+                        (current.AssignedBeforeDraw ? ", under the assigned collection." : "."));
                 }
-                else if (current.Updates > ReadyLimit)
+                else if (current.Updates - readyFrom > ReadyLimit)
                 {
                     Halt("draw", $"not ready to draw within {ReadyLimit} updates", current);
                 }
@@ -637,32 +713,19 @@ public sealed class HumanActorBaseline
                     if (penumbra is not null)
                     {
                         log(prefix + $"drawn: human model after {current.Updates - current.DrawUpdate} update(s), still alpha 0.");
-                        var player = backend.ReadFacts(backend.LocalPlayer).GlobalIndex;
-                        if (player < 0 || player == current.GlobalIndex)
+                        // G8 r1: the explicit already-assigned path. Penumbra is never applied a second time.
+                        if (current.AssignedBeforeDraw)
                         {
-                            Halt("penumbra", "the local player's index cannot be read", current);
+                            AfterFirstDraw(current);
                             break;
                         }
-                        var probe = glamourer is null ? null
-                            : customizePlus is null
-                                ? new Func<string?>(() => glamourer.EarlyProbe(current.GlobalIndex, GlamourerChecks(current)))
-                                : new Func<string?>(() => customizePlus.Detach(current.GlobalIndex, GlamourerChecks(current)) ??
-                                    glamourer.EarlyProbe(current.GlobalIndex, GlamourerChecks(current)));
-                        if (penumbra.Apply(current.GlobalIndex, player, probe) is { } refused)
+                        if (current.Plan is not null)
                         {
-                            if (refused.StartsWith(CustomizePlusPrefix, StringComparison.Ordinal))
-                                Halt("customize+", refused[CustomizePlusPrefix.Length..], current);
-                            else if (refused.StartsWith(GlamourerPrefix, StringComparison.Ordinal))
-                                Halt("glamourer", refused[GlamourerPrefix.Length..], current);
-                            else
-                                Halt("penumbra", refused, current);
+                            Halt("penumbra", "a spawn from an entry was drawn without its collection assigned first", current);
                             break;
                         }
-                        if (OwnershipMismatch(current) is { } lostAtApply)
-                        {
-                            Lost(lostAtApply);
+                        if (!ApplyPenumbra(current, beforeFirstDraw: false))
                             break;
-                        }
                         // HV-5 (BC-8): the collection, the mod and the assignment follow, one per update.
                         if (penumbra.Assigning)
                         {
@@ -835,7 +898,120 @@ public sealed class HumanActorBaseline
         (penumbra is null ? "." : $", temporary collection {(penumbra.Holding ? "held" : "none")}, collection residue {penumbra.Residue}" +
             (glamourer is null ? "." : $", {glamourer.Status()}" + (customizePlus is null ? "." : $", {customizePlus.Status()}.")));
 
-    /// <summary>RSC's own redraw: the first draw object was built before the assignment, so it is released and a new one is built under it.</summary>
+    /// <summary>
+    /// HV-2 to HV-4's Penumbra apply after the first draw, and HV-6 G8 r1's
+    /// before it: the local player's index, the probes (the Customize+ detach
+    /// and the Glamourer early probe, which keys the spawn and records the
+    /// plugin generation once), then the apply; ownership again after it.
+    /// True when applied; false after a halt or a loss.
+    /// </summary>
+    private bool ApplyPenumbra(Actor current, bool beforeFirstDraw)
+    {
+        var stage = penumbra!;
+        var player = backend.ReadFacts(backend.LocalPlayer).GlobalIndex;
+        if (player < 0 || player == current.GlobalIndex)
+        {
+            Halt("penumbra", "the local player's index cannot be read", current);
+            return false;
+        }
+        var probe = glamourer is null ? null
+            : customizePlus is null
+                ? new Func<string?>(() => glamourer.EarlyProbe(current.GlobalIndex, GlamourerChecks(current)))
+                : new Func<string?>(() => customizePlus.Detach(current.GlobalIndex, GlamourerChecks(current)) ??
+                    glamourer.EarlyProbe(current.GlobalIndex, GlamourerChecks(current)));
+        if (stage.Apply(current.GlobalIndex, player, probe, beforeFirstDraw) is { } refused)
+        {
+            if (refused.StartsWith(CustomizePlusPrefix, StringComparison.Ordinal))
+                Halt("customize+", refused[CustomizePlusPrefix.Length..], current);
+            else if (refused.StartsWith(GlamourerPrefix, StringComparison.Ordinal))
+                Halt("glamourer", refused[GlamourerPrefix.Length..], current);
+            else
+                Halt("penumbra", refused, current);
+            return false;
+        }
+        if (OwnershipMismatch(current) is { } lostAtApply)
+        {
+            Lost(lostAtApply);
+            return false;
+        }
+        return true;
+    }
+
+    /// <summary>HV-6 G8 r1: the collection is assigned and the actor still undrawn; the first draw follows.</summary>
+    private void AssignedBeforeDraw(Actor current)
+    {
+        if (backend.ReadFacts(current.Address).HasHumanModel)
+        {
+            Halt("first draw", "the actor was drawn before its collection was assigned", current);
+            return;
+        }
+        current.AssignedBeforeDraw = true;
+        current.AssignedUpdate = current.Updates;
+        current.Phase = HumanActorPhase.WaitingForReady;
+        log(prefix + "assigned before the first draw: the hidden actor has never been drawn; its first draw object is built under " +
+            "the collection.");
+    }
+
+    /// <summary>
+    /// HV-6 G8 r1, read-only, immediately before the first draw: still
+    /// undrawn, the collection still effective for the actor alone (parent
+    /// −1, the player's reading unchanged), and all 26 bytes as written.
+    /// Ownership was checked at the start of the update. Null when all hold.
+    /// </summary>
+    private string? BeforeFirstDrawRefusal(Actor current)
+    {
+        var facts = backend.ReadFacts(current.Address);
+        if (facts.HasHumanModel)
+            return "the actor was drawn before its collection was assigned";
+        if (penumbra!.StillAssigned(current.GlobalIndex) is { } unassigned)
+            return unassigned;
+        if (facts.Customize is not { Length: HumanPuppetFacts.CustomizeLength } customize)
+            return "the actor's appearance cannot be read before the first draw";
+        if (HumanCustomizeInitialization.FirstDifference(current.Initialized!, customize) is { } changed)
+            return $"customize byte {changed} changed before the first draw";
+        return null;
+    }
+
+    /// <summary>
+    /// HV-6 G8 r1, once, when the first human draw object appears: ownership,
+    /// then Glamourer probed again with the spawn's key and the plugin
+    /// generation the early probe recorded (nothing is gated or keyed again),
+    /// then all 26 bytes read back (a provider subscribed to the creation
+    /// could have changed them inside it); then RSC's rebuild, unchanged.
+    /// </summary>
+    private void AfterFirstDraw(Actor current)
+    {
+        if (OwnershipMismatch(current) is { } lost)
+        {
+            Lost(lost);
+            return;
+        }
+        if (glamourer!.ProbeAfterFirstDraw(current.GlobalIndex, GlamourerChecks(current)) is { } refused)
+        {
+            Halt("glamourer", refused.StartsWith(GlamourerPrefix, StringComparison.Ordinal) ? refused[GlamourerPrefix.Length..] : refused, current);
+            return;
+        }
+        if (backend.ReadFacts(current.Address).Customize is not { Length: HumanPuppetFacts.CustomizeLength } customize)
+        {
+            Halt("first draw", "the actor's appearance cannot be read after the first draw", current);
+            return;
+        }
+        if (HumanCustomizeInitialization.FirstDifference(current.Initialized!, customize) is { } changed)
+        {
+            Halt("first draw", $"customize byte {changed} changed during the first draw", current);
+            return;
+        }
+        log(prefix + "first draw: built under the assigned collection with the initialized customization; no Glamourer state appeared " +
+            "(the spawn's key and plugin generation); all 26 bytes read back; rebuilding under the same collection.");
+        BeginRebuild(current);
+    }
+
+    /// <summary>
+    /// RSC's own redraw: the first draw object is released and a new one is
+    /// built under the assignment. HV-2 to HV-4 drew it before the assignment;
+    /// HV-6 G8 r1 already drew it under the assignment and keeps this rebuild
+    /// unchanged.
+    /// </summary>
     private void BeginRebuild(Actor current)
     {
         backend.DisableDraw(current.Address);
@@ -848,9 +1024,9 @@ public sealed class HumanActorBaseline
     /// HV-5, on the rebuilt draw object: phase 1 (the base skeleton's and the
     /// deformer's redirects reported, nothing packaged resolved elsewhere),
     /// then the actor's base partial skeleton, each re-read within the settle
-    /// bound; then Glamourer next. The actor has the entry's identity (G8) but
-    /// otherwise still wears the copied player's look here, so its face, hair
-    /// and gear are checked only in phase 2.
+    /// bound; then Glamourer next. The actor carries the entry's customization
+    /// (G8 r1) but still wears the copied player's gear here, so the face,
+    /// hair and gear redirects are checked only in phase 2.
     /// </summary>
     private void PhaseOne(Actor current, HumanActorPenumbraStage stage, HumanActorSpawnPlan plan)
     {
@@ -1114,9 +1290,6 @@ public sealed class HumanActorBaseline
     /// <summary>HV-5: the copied customize bytes against the entry's (race 0, gender 1, body type 2, clan 4). Null when all match.</summary>
     private static string? MatchRefusal(byte[] customize, HumanActorSpawnPlan plan) => Mismatch("the actor", customize, plan);
 
-    /// <summary>The customize indices of the identity: race 0, gender 1, body type 2, clan 4.</summary>
-    private static readonly int[] IdentityIndices = [0, 1, 2, 4];
-
     /// <summary>
     /// G8, before creation: the entry's identity must be a playable race, clan
     /// and gender (<see cref="AppearanceRaceCodes"/>) with the adult body type
@@ -1126,17 +1299,6 @@ public sealed class HumanActorBaseline
         AppearanceRaceCodes.TryFromCustomize(plan.Race, plan.Tribe, plan.Sex, out _) && plan.BodyType == 1
             ? null
             : $"the entry's identity ({Bytes(plan)}) is not a playable race, clan, gender and adult body type";
-
-    /// <summary>G8: the first customize index outside the identity whose byte differs, or null.</summary>
-    private static int? OtherBytesChanged(byte[] before, byte[] after)
-    {
-        for (var index = 0; index < HumanPuppetFacts.CustomizeLength; index++)
-        {
-            if (Array.IndexOf(IdentityIndices, index) < 0 && before[index] != after[index])
-                return index;
-        }
-        return null;
-    }
 
     /// <summary>G8, before the show: the actor's identity is still the entry's (Glamourer applies the race with the clan). Null when it is.</summary>
     private string? IdentityDrift(Actor owned) =>
@@ -1440,6 +1602,14 @@ public sealed class HumanActorBaseline
         public int RedrawnUpdate { get; set; }
         public int Reconfirmations { get; set; }
         public bool Reread { get; set; }
+
+        /// <summary>G8 r1: the 26 bytes written (or already carried) before the first draw.</summary>
+        public byte[]? Initialized { get; set; }
+
+        public bool ApplyStarted { get; set; }
+        public int ApplyUpdate { get; set; }
+        public bool AssignedBeforeDraw { get; set; }
+        public int AssignedUpdate { get; set; }
     }
 }
 #endif

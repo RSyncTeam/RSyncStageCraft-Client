@@ -294,10 +294,12 @@ internal sealed class FakeHumanActorScene : IHumanActorBackend
     /// <summary>The COM index the allocator reports instead of the first free one.</summary>
     public int? CreateReturnsIndex { get; set; }
     public bool CopyCopiesKind { get; set; } = true;
-    /// <summary>G8: the identity write is recorded and not applied.</summary>
-    public bool IdentityWriteIgnored { get; set; }
-    /// <summary>G8: the identity write also changes this customize index (a write outside the identity).</summary>
-    public int? IdentityWriteAlsoChanges { get; set; }
+    /// <summary>G8 r1: the customize write is recorded and not applied.</summary>
+    public bool CustomizeWriteIgnored { get; set; }
+    /// <summary>G8 r1: after the customize write, this index reads back one higher than written.</summary>
+    public int? CustomizeWriteAlsoChanges { get; set; }
+    /// <summary>G8 r1: runs inside a draw request, as a provider subscribed to the creation would (the object is the drawn one).</summary>
+    public Action<Obj>? DuringDraw { get; set; }
     public bool CopyCopiesName { get; set; }
     public bool NameWriteFails { get; set; }
     /// <summary>
@@ -394,19 +396,20 @@ internal sealed class FakeHumanActorScene : IHumanActorBackend
             obj.World = homeWorld;
     }
 
-    /// <summary>G8: the identity write is recorded, and ignored (never applied) when <see cref="IdentityWriteIgnored"/> is set.</summary>
-    public void WriteIdentity(nint actor, byte race, byte tribe, byte sex, byte bodyType)
+    /// <summary>
+    /// G8 r1: the whole customize write, recorded, and ignored (never applied)
+    /// when <see cref="CustomizeWriteIgnored"/> is set. Like the native one, it
+    /// writes nothing unless given exactly 26 bytes.
+    /// </summary>
+    public void WriteCustomize(nint actor, byte[] customize)
     {
         var obj = byAddress[actor];
-        Calls.Add($"identity {obj.GlobalIndex} {race} {tribe} {sex} {bodyType}");
-        if (IdentityWriteIgnored || obj.Customize is not { } customize)
+        Calls.Add($"customize {obj.GlobalIndex}");
+        if (CustomizeWriteIgnored || customize is not { Length: HumanPuppetFacts.CustomizeLength })
             return;
-        customize[0] = race;
-        customize[1] = sex;
-        customize[2] = bodyType;
-        customize[4] = tribe;
-        if (IdentityWriteAlsoChanges is { } index)
-            customize[index]++;
+        obj.Customize = (byte[])customize.Clone();
+        if (CustomizeWriteAlsoChanges is { } index)
+            obj.Customize[index]++;
     }
 
     public void CopyCharacter(nint actor, nint source)
@@ -466,6 +469,7 @@ internal sealed class FakeHumanActorScene : IHumanActorBackend
         var obj = byAddress[actor];
         Calls.Add($"draw on {obj.GlobalIndex}");
         obj.DrawEnabled = true;
+        DuringDraw?.Invoke(obj);
     }
 
     public void DisableDraw(nint actor)

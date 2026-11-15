@@ -180,18 +180,18 @@ internal sealed unsafe class HumanActorNativeBackend : IHumanActorBackend
         ((GameCharacter*)gameObject)->HomeWorld = homeWorld;
     }
 
-    public void WriteIdentity(nint actor, byte race, byte tribe, byte sex, byte bodyType)
+    public void WriteCustomize(nint actor, byte[] customize)
     {
-        // HV-6 G8 only, on RSC's own proven actor before its first draw: these four bytes. A non-character, or one
-        // that already has a draw object (the game would not rebuild it from them), is not written, so the read-back stops.
+        // HV-6 G8 r1 only, on RSC's own proven actor before its first draw: the whole 26-byte array. A non-character,
+        // one that already has a draw object (the game would not rebuild it from them), or anything but 26 bytes is
+        // not written, so the read-back stops.
         var gameObject = (GameObjectStruct*)actor;
-        if (gameObject == null || !gameObject->IsCharacter() || gameObject->DrawObject != null)
+        if (gameObject == null || !gameObject->IsCharacter() || gameObject->DrawObject != null ||
+            customize is not { Length: HumanPuppetFacts.CustomizeLength })
             return;
-        var customize = (byte*)&((GameCharacter*)gameObject)->DrawData.CustomizeData;
-        customize[0] = race;
-        customize[1] = sex;
-        customize[2] = bodyType;
-        customize[4] = tribe;
+        var target = (byte*)&((GameCharacter*)gameObject)->DrawData.CustomizeData;
+        for (var index = 0; index < HumanPuppetFacts.CustomizeLength; index++)
+            target[index] = customize[index];
     }
 
     public void CopyCharacter(nint actor, nint source)

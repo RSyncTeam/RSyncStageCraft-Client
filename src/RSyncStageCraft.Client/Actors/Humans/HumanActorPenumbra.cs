@@ -237,8 +237,11 @@ public sealed class HumanActorPenumbraStage
     /// otherwise why not (anything made is then released). HV-3 passes
     /// <paramref name="beforeCollection"/>, run once the parent reads −1 and
     /// before anything is created: a non-null answer refuses with nothing made.
+    /// HV-6 G8 r1 passes <paramref name="beforeFirstDraw"/> for an actor that
+    /// has never been drawn; only the log differs (no rebuild is needed for
+    /// the first draw object to be built under the collection).
     /// </summary>
-    public string? Apply(int actorIndex, int playerIndex, Func<string?>? beforeCollection = null)
+    public string? Apply(int actorIndex, int playerIndex, Func<string?>? beforeCollection = null, bool beforeFirstDraw = false)
     {
         if (held is not null || pending is not null)
             return "a temporary collection is already held";
@@ -294,7 +297,7 @@ public sealed class HumanActorPenumbraStage
         }
         if (package.Redirects == 0)
             return $"the package has no redirect to a file beneath the mod folder ({package.Outside} left out), so nothing could be confirmed";
-        var step = new Pending(actorIndex, playerIndex, player, parent.Value, package, meta);
+        var step = new Pending(actorIndex, playerIndex, player, parent.Value, package, meta, beforeFirstDraw);
         if (Split)
         {
             pending = step;
@@ -377,7 +380,26 @@ public sealed class HumanActorPenumbraStage
         log(prefix + $"Penumbra: parent {(step.Parent == -1 ? "-1" : $"{step.Parent}, now -1")}, package {package.Redirects} redirect(s), " +
             $"{package.Swaps} swap(s), {package.Vanilla} vanilla, {package.Outside} outside the mod folder left out, manipulations " +
             $"{(step.Meta.Length == 0 ? "none" : "yes")}; temporary collection assigned to this actor only, player's collection unchanged; " +
-            "undrawing to rebuild under it.");
+            (step.BeforeFirstDraw ? "the actor is undrawn; drawing under it." : "undrawing to rebuild under it."));
+        return null;
+    }
+
+    /// <summary>
+    /// HV-6 G8 r1, read-only, immediately before the first draw: null when
+    /// the assignment is complete, the actor's Penumbra parent still reads −1,
+    /// the actor still resolves to the held collection and the player's
+    /// reading is unchanged; otherwise why not. Nothing is written.
+    /// </summary>
+    public string? StillAssigned(int actorIndex)
+    {
+        if (pending is not null || held is not { ModAdded: true, AssignAttempted: true } holding || holding.ActorIndex != actorIndex)
+            return "the temporary collection is not assigned";
+        if (Safe(() => penumbra.GetParent(actorIndex), null) != -1)
+            return "the actor's Penumbra parent is no longer -1";
+        if (Safe(() => penumbra.CollectionFor(actorIndex), null) is not { ObjectValid: true } actor || actor.EffectiveCollection != holding.Collection)
+            return "the actor no longer resolves to the temporary collection";
+        if (Safe(() => penumbra.CollectionFor(holding.PlayerIndex), null) != holding.Player)
+            return "the player's collection changed";
         return null;
     }
 
@@ -587,7 +609,8 @@ public sealed class HumanActorPenumbraStage
     }
 
     private sealed record Pending(
-        int ActorIndex, int PlayerIndex, HumanCollectionReading Player, int Parent, HumanActorPenumbraPackage Package, string Meta);
+        int ActorIndex, int PlayerIndex, HumanCollectionReading Player, int Parent, HumanActorPenumbraPackage Package, string Meta,
+        bool BeforeFirstDraw);
 
     private sealed class Held(Guid collection, int actorIndex, int playerIndex, HumanCollectionReading player, HumanActorPenumbraPackage package)
     {

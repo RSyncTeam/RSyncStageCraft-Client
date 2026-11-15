@@ -693,6 +693,7 @@ public sealed class ReleaseDebugSeparationTests
         HumanPuppetNamespace + "HumanCatalogueSkeletonSummary", HumanPuppetNamespace + "IHumanActorShowCheck",
         HumanPuppetNamespace + "HumanCatalogueDeformerRecheck", HumanPuppetNamespace + "HumanCatalogueSpawnCommand",
         HumanPuppetNamespace + "HumanCatalogueRetentionMarker", HumanPuppetNamespace + "HumanGlamourerComparisonResult",
+        HumanPuppetNamespace + "HumanCustomizeInitialization",
     ];
 
     [Fact]
@@ -769,22 +770,27 @@ public sealed class ReleaseDebugSeparationTests
     [Fact]
     public void TheIdentityWriteExistsOnlyInDebugAndOnlyTheSpawnWrites()
     {
-        // HV-6 G8: positive absence in Release. In Debug, only the baseline's spawn calls the identity write, no plugin
-        // method calls it and only the native adapter implements it. That it runs only with a plan, after the copies and
-        // before the first draw, is a runtime branch, proved by the synthetic tests, not here.
+        // HV-6 G8 r1: positive absence in Release. In Debug, only the baseline's spawn calls the whole-customize write,
+        // no plugin method calls it and only the native adapter implements it. The name is matched on the HV-1 backend
+        // and the native adapter only: the stage-3 puppet's own WriteIdentity (another port) is a different method.
+        // That it runs only with a plan, after the copies and before the first draw, is a runtime branch, proved by
+        // the synthetic tests, not here.
         const string backend = HumanPuppetNamespace + "IHumanActorBackend";
         var client = typeof(RSyncStageCraft.Core.RSyncStageCraftRuntime).Assembly;
-        Assert.Equal(Debug, client.GetType(backend)?.GetMethod("WriteIdentity") is not null);
-        Assert.Equal(Debug, Plugin.HasMethod(Hv1NativeType, "WriteIdentity"));
-        Assert.Empty(Plugin.ReferenceCallers(target => target.Name == "WriteIdentity"));
+        Assert.Equal(Debug, client.GetType(backend)?.GetMethod("WriteCustomize") is not null);
+        Assert.Null(client.GetType(backend)?.GetMethod("WriteIdentity"));
+        Assert.Equal(Debug, Plugin.HasMethod(Hv1NativeType, "WriteCustomize"));
+        Assert.False(Plugin.HasMethod(Hv1NativeType, "WriteIdentity"));
+        Assert.Empty(Plugin.ReferenceCallers(target => target.Name == "WriteCustomize"));
         if (!DebugBuild())
         {
-            Assert.Empty(Client.Callers(target => target.Name == "WriteIdentity"));
+            Assert.Empty(Client.Callers(target => target.Name == "WriteCustomize"));
             return;
         }
-        var writer = Assert.Single(Client.Callers(target => target.Name == "WriteIdentity"));
+        var writer = Assert.Single(Client.Callers(target => target.Type == backend && target.Name == "WriteCustomize"));
         Assert.StartsWith(Hv1BaselineType, writer.Type, StringComparison.Ordinal);
         Assert.StartsWith("<Spawn>", writer.Name, StringComparison.Ordinal);
+        Assert.Equal(writer, Assert.Single(Client.Callers(target => target.Name == "WriteCustomize")));
     }
 
     private const string Hv6RunType = "RSyncStageCraft.HumanSharedActorRun";
