@@ -407,10 +407,16 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         Assert.Null(baseline.Stop);
         Assert.Contains(lines, line => line.Contains("byte 7's unexported bits: policy P7-a, the receiver's own kept, not the saved look's", StringComparison.Ordinal));
         // Only the policy is logged: never the bits themselves, in any form.
-        var stated = lines.Where(line => line.Contains("customization", StringComparison.Ordinal) || line.Contains("byte 7", StringComparison.Ordinal)).ToList();
-        Assert.NotEmpty(stated);
+        // G8 r5: the dedicated customization (P7-a) messages only. Other lines may say "customization"
+        // (the Glamourer weapon scope does) and hold words such as "readback" that contain "db".
+        var stated = lines.Where(line => line.StartsWith(Prefix + "customization: ", StringComparison.Ordinal) ||
+            line.Contains("byte 7", StringComparison.Ordinal) || line.Contains("P7-a", StringComparison.Ordinal)).ToList();
+        var written = Assert.Single(stated);
+        Assert.StartsWith(Prefix + "customization: all 26 bytes written", written, StringComparison.Ordinal);
         Assert.DoesNotContain(stated, line => line.Contains("91", StringComparison.Ordinal) || line.Contains("219", StringComparison.Ordinal) ||
             line.Contains("5B", StringComparison.OrdinalIgnoreCase) || line.Contains("DB", StringComparison.OrdinalIgnoreCase));
+        // Nowhere in the log as a hexadecimal byte either.
+        Assert.DoesNotContain(lines, line => line.Contains("0x5B", StringComparison.OrdinalIgnoreCase) || line.Contains("0xDB", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]
