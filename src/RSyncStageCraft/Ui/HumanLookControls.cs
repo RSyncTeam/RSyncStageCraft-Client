@@ -37,7 +37,8 @@ internal sealed class HumanLookControls
     internal const string StepUpload = "2. Upload a saved look";
     internal const string StepPublish = "3. Publish it and choose it for Actors";
     internal const string StepPublishNote =
-        "An uploaded look is listed under My appearances and starts private. Publish it there, then press Use in Actors.";
+        "An uploaded look is listed under My appearances. A new upload starts private; content that was already uploaded keeps its publication state. " +
+        "If it is private, Publish it there; then press Use in Actors.";
     internal const string SaveNeedsDisconnected =
         "Save as human look reads your character only while no RSC server session is active or may start (the capture's existing rule): disconnect first.";
     internal const string SaveNeedsIdle =

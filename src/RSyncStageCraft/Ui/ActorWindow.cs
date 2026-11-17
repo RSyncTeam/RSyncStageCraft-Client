@@ -27,7 +27,7 @@ namespace RSyncStageCraft.Ui;
 /// <para>
 /// UI 1 layout: one Actors here list on top (humans first, then creatures,
 /// labelled Non-Human) with the combined count against the scene's actor
-/// limit, then the selected actor's properties; then Place a human (Debug
+/// limit, then the selected actor's properties; then Human actors (Debug
 /// only); then the creature browser under a Non-Human header, initially
 /// collapsed. Selection, ownership, edit, gizmo and placement paths are the
 /// existing ones.

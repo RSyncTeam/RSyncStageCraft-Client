@@ -14,7 +14,7 @@ namespace RSyncStageCraft.Ui;
 /// <summary>
 /// I1 (Debug only): shared human actors in the Actors tab. UI 1: the Actors
 /// tab composes these parts itself (human rows first in its one Actors here
-/// list, the selected human's properties, then Place a human). The steps and
+/// list, the selected human's properties, then Human actors). The steps and
 /// sends are unchanged. Place one of the
 /// owner's own published human looks where the player stands; list the
 /// scene's humans with the host's own status; edit the owner's human
@@ -64,10 +64,10 @@ internal sealed class HumanActorsSection
             ImGui.TextWrapped(text);
     }
 
-    /// <summary>The Place a human part: look choice, Load my human looks and Place human here (unchanged checks).</summary>
+    /// <summary>The Human actors part (UI 1 r1: titled as the requested order): look choice, Load my human looks and Place human here (unchanged checks).</summary>
     internal void DrawPlace(bool connected, SceneLocation? here, int creaturesHere)
     {
-        ImGui.TextUnformatted("Place a human");
+        ImGui.TextUnformatted("Human actors");
         if (connection.HumanShared is not { } run || connection.HumanGizmo is not { } gizmo)
         {
             ImGui.TextColored(Bad, HumanHostStatus.HostUnavailable);

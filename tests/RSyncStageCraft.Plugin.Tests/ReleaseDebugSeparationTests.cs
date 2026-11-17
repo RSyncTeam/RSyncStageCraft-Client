@@ -949,11 +949,11 @@ public sealed class ReleaseDebugSeparationTests
         Assert.Equal(Debug, Plugin.HasField("RSyncStageCraft.Ui.PluginUi", "humanGizmoOverlay"));
         Assert.Equal(Debug, Plugin.HasMethod(Hv6RunType, "PlaceLookAsync"));
         Assert.Equal(Debug, Plugin.HasMethod(Hv6RunType, "get_HostStatus"));
-        foreach (var text in new[] { "Place a human", "Place human here", "Upload entry", "Use in Actors", "Load my human looks",
+        foreach (var text in new[] { "Human actors", "Place human here", "Upload entry", "Use in Actors", "Load my human looks",
                      "Save as human look", "Load saved looks" })
             Assert.Equal(Debug, Plugin.UserStrings.Contains(text));
-        // UI 1: the "(Debug)" section titles are gone from both builds.
-        foreach (var text in new[] { "Human actors (Debug)", "Human looks (Debug)" })
+        // UI 1: the "(Debug)" section titles and the r0 title "Place a human" are gone from both builds.
+        foreach (var text in new[] { "Human actors (Debug)", "Human looks (Debug)", "Place a human" })
             Assert.False(Plugin.UserStrings.Contains(text), text);
         // Release keeps its upload path's default manifest read (format 1 only) and its unavailable human host.
         if (!DebugBuild())
