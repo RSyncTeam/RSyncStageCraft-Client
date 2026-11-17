@@ -965,7 +965,9 @@ public sealed class ReleaseDebugSeparationTests
     {
         // UI 1: the creature browser is drawn only under the Non-Human header (both builds).
         const string actors = "RSyncStageCraft.Ui.ActorWindow";
-        Assert.Contains(Plugin.Callers(target => target.Name == "CollapsingHeader"), caller => caller.Type == actors && caller.Name == "Draw");
+        // ImGui is an external API: its calls are member references, read through ReferenceCallers.
+        Assert.Contains(Plugin.ReferenceCallers(target => target.Type == "Dalamud.Bindings.ImGui.ImGui" && target.Name == "CollapsingHeader"),
+            caller => caller.Type == actors && caller.Name == "Draw");
         Assert.Contains(Plugin.Callers(target => target.Type == actors && target.Name == "DrawCatalogue"),
             caller => caller.Type == actors && caller.Name == "Draw");
         Assert.Contains(Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.ActorsHereCounts" && target.Name == "Text"),
@@ -979,8 +981,9 @@ public sealed class ReleaseDebugSeparationTests
             Assert.Contains(Plugin.Callers(target => target.Type == section && target.Name == part),
                 method => method.Type == actors && method.Name == caller);
         // In the Actors tab the human gizmo's pump is called from Begin only (the overlay keeps its own call).
+        // The controller is in the Client assembly: its calls are member references, read through ReferenceCallers.
         Assert.Equal(new[] { new MethodName(section, "Begin") },
-            Plugin.Callers(target => target.Type == HumanPuppetNamespace + "HumanGizmoController" && target.Name == "Pump")
+            Plugin.ReferenceCallers(target => target.Type == HumanPuppetNamespace + "HumanGizmoController" && target.Name == "Pump")
                 .Where(method => method.Type.StartsWith(section, StringComparison.Ordinal) || method.Type.StartsWith(actors, StringComparison.Ordinal))
                 .Distinct().ToArray());
     }
