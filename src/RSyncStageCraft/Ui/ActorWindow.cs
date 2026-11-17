@@ -24,11 +24,22 @@ namespace RSyncStageCraft.Ui;
 /// clearing a loop. RSC has no freeze and no look-at.
 /// The main window draws the connection and location banner, clears the
 /// selection when the tab is left, and lists what is not drawn in Scene here.
+/// <para>
+/// UI 1 layout: one Actors here list on top (humans first, then creatures,
+/// labelled Non-Human) with the combined count against the scene's actor
+/// limit, then the selected actor's properties; then Place a human (Debug
+/// only); then the creature browser under a Non-Human header, initially
+/// collapsed. Selection, ownership, edit, gizmo and placement paths are the
+/// existing ones.
+/// </para>
 /// </summary>
 internal sealed class ActorWindow
 {
     private const float CatalogueRow = 22f;
     private const float PlacedRow = 22f;
+    internal const string ActorsHereTitle = "Actors here";
+    internal const string NonHumanTitle = "Non-Human";
+    internal const string NonHumanKind = "Non-Human";
     private static readonly Vector4 Good = new(0.45f, 0.85f, 0.45f, 1f);
     private static readonly Vector4 Waiting = new(0.95f, 0.8f, 0.35f, 1f);
     private static readonly Vector4 Bad = new(0.95f, 0.45f, 0.4f, 1f);
@@ -66,22 +77,30 @@ internal sealed class ActorWindow
     {
         var connected = connection.Service.Status.IsConnected;
         var here = location()?.Scene;
+#if RSC_DEVELOPMENT
+        humans.Begin();
+#endif
         if (Volatile.Read(ref pending) > 0)
             ImGui.TextDisabled("Sending...");
         if (message is { } text)
             ImGui.TextWrapped(text);
+#if RSC_DEVELOPMENT
+        humans.DrawStatus();
+#endif
 
-        ImGui.Spacing();
-        ImGui.Separator();
-        DrawCatalogue(connected, here);
         ImGui.Spacing();
         ImGui.Separator();
         DrawPlaced(connected, here);
 #if RSC_DEVELOPMENT
         ImGui.Spacing();
         ImGui.Separator();
-        humans.Draw(connected, here, CreaturesHere(here));
+        humans.DrawPlace(connected, here, CreaturesHere(here));
 #endif
+        ImGui.Spacing();
+        ImGui.Separator();
+        // Initially collapsed (ImGui keeps it open or closed for the session once toggled).
+        if (ImGui.CollapsingHeader(NonHumanTitle + "##actors-non-human"))
+            DrawCatalogue(connected, here);
         DrawNotDrawnLink();
     }
 
@@ -95,7 +114,7 @@ internal sealed class ActorWindow
 
     private void DrawCatalogue(bool connected, SceneLocation? here)
     {
-        ImGui.TextUnformatted("Creatures");
+        ImGui.TextDisabled("Base-game monsters and demihumans.");
         ImGui.SetNextItemWidth(240);
         ImGui.InputTextWithHint("##actor-search", "Name, model (m0024) or #row", ref search, 64);
         if (!string.Equals(search, appliedSearch, StringComparison.Ordinal))
@@ -188,7 +207,7 @@ internal sealed class ActorWindow
 
     private void DrawPlaced(bool connected, SceneLocation? here)
     {
-        ImGui.TextUnformatted("Actors here");
+        ImGui.TextUnformatted(ActorsHereTitle);
         if (here is not { } place)
         {
             ImGui.TextDisabled("Unknown location.");
@@ -201,9 +220,17 @@ internal sealed class ActorWindow
             .OrderBy(actor => actor.ObjectId.Value)
             .ToArray();
         var self = connection.Service.SelfUserId;
-        ImGui.TextDisabled(
-            $"{placed.Length} of at most {ActorCapacityPolicy.ActiveMaximumActorsPerScene}; " +
-            $"{connection.Objects.Actors?.OwnedCount ?? 0} drawn on this client.");
+#if RSC_DEVELOPMENT
+        var humansHere = humans.Here(here);
+        // Rows and the selected human only with the human host composed (as before); the count is the scene's either way.
+        IReadOnlyList<HumanActorState> humanRows = humans.Available ? humansHere : Array.Empty<HumanActorState>();
+        humans.SyncSelection(humanRows);
+        ImGui.TextDisabled(ActorsHereCounts.Text(humansHere.Count, placed.Length));
+#else
+        ImGui.TextDisabled(ActorsHereCounts.Text(placed.Length));
+#endif
+        // This client's drawing is reported apart from the scene's counts.
+        ImGui.TextDisabled($"{connection.Objects.Actors?.OwnedCount ?? 0} non-human drawn on this client.");
         if (ActorNotices.Hidden(connection.CurrentSuppression) is { } hidden)
             ImGui.TextColored(Waiting, hidden);
         if (ActorNotices.LeftUntouched(connection.Objects.Actors?.Abandoned.Count ?? 0) is { } orphaned)
@@ -212,16 +239,25 @@ internal sealed class ActorWindow
         if (gizmo.Selected is { } chosen && placed.All(actor => actor.ObjectId != chosen) &&
             connection.Runtime.DesiredLocalObjects().OfType<ActorState>().Any(actor => actor.ObjectId == chosen))
             connection.Gizmo.Select(null);
-        if (placed.Length == 0)
+#if RSC_DEVELOPMENT
+        var lines = humanRows.Count * 2 + placed.Length;
+#else
+        var lines = placed.Length;
+#endif
+        if (lines == 0)
             return;
 
         var player = pose();
-        var height = Math.Min(placed.Length, 8) * (PlacedRow + ImGui.GetStyle().ItemSpacing.Y) +
+        // Every row fits: at most one human (two lines) and the rest of the actor limit.
+        var height = Math.Min(lines, ActorCapacityPolicy.ActiveMaximumActorsPerScene + 1) * (PlacedRow + ImGui.GetStyle().ItemSpacing.Y) +
             ImGui.GetStyle().WindowPadding.Y * 2;
         using (var list = ImRaii.Child("##actor-placed", new Vector2(-1, height), true))
         {
             if (list.Success)
             {
+#if RSC_DEVELOPMENT
+                humans.DrawRows(humanRows, player);
+#endif
                 foreach (var actor in placed)
                 {
                     using var id = ImRaii.PushId(actor.ObjectId.Value.ToString("N"));
@@ -239,18 +275,26 @@ internal sealed class ActorWindow
 #endif
                     }
                     ImGui.SameLine();
-                    ImGui.TextDisabled($"{detail}, {owner}");
+                    ImGui.TextDisabled($"{NonHumanKind} · {detail}, {owner}");
                 }
             }
         }
 
-        var selected = placed.FirstOrDefault(actor => actor.ObjectId == gizmo.Selected);
         ImGui.Spacing();
+        var humanShown = false;
+#if RSC_DEVELOPMENT
+        // The selected human's part first, as its rows come first (both may be selected, as before: each part is drawn).
+        humanShown = humans.DrawSelected(connected, humanRows, player);
+#endif
+        var selected = placed.FirstOrDefault(actor => actor.ObjectId == gizmo.Selected);
         if (selected is null)
         {
-            ImGui.TextDisabled("Select an actor above to edit it.");
+            if (!humanShown)
+                ImGui.TextDisabled("Select an actor above to edit it.");
             return;
         }
+        if (humanShown)
+            ImGui.Spacing();
         if (!IsMine(selected, self))
         {
             ImGui.TextUnformatted(NameOf(selected));
@@ -466,4 +510,21 @@ internal sealed class ActorWindow
                 : ServerCommandResult.NotSentText;
         }, TaskScheduler.Default);
     }
+}
+
+/// <summary>
+/// UI 1: the Actors here count line. The scene's desired actors only (humans
+/// and creatures share the actor limit); this client's drawing, pending or
+/// unresolved places are reported separately and never change these numbers.
+/// </summary>
+internal static class ActorsHereCounts
+{
+#if RSC_DEVELOPMENT
+    internal static string Text(int humans, int nonHumans) =>
+        $"{humans + nonHumans} of at most {ActorCapacityPolicy.ActiveMaximumActorsPerScene} actors · " +
+        $"Human {humans} of {HumanActorLimits.MaximumHumansPerScene} · {ActorWindow.NonHumanKind} {nonHumans}";
+#else
+    internal static string Text(int nonHumans) =>
+        $"{nonHumans} of at most {ActorCapacityPolicy.ActiveMaximumActorsPerScene} actors · {ActorWindow.NonHumanKind} {nonHumans}";
+#endif
 }

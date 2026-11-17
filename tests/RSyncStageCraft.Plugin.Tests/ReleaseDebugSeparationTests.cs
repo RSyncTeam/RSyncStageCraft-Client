@@ -929,6 +929,7 @@ public sealed class ReleaseDebugSeparationTests
     private static readonly string[] I1UiTypes =
     [
         "RSyncStageCraft.Ui.HumanActorsSection", "RSyncStageCraft.Ui.HumanGizmoOverlay", "RSyncStageCraft.Ui.HumanLookChoice",
+        "RSyncStageCraft.Ui.HumanLookControls",
     ];
 
     [Fact]
@@ -948,12 +949,40 @@ public sealed class ReleaseDebugSeparationTests
         Assert.Equal(Debug, Plugin.HasField("RSyncStageCraft.Ui.PluginUi", "humanGizmoOverlay"));
         Assert.Equal(Debug, Plugin.HasMethod(Hv6RunType, "PlaceLookAsync"));
         Assert.Equal(Debug, Plugin.HasMethod(Hv6RunType, "get_HostStatus"));
-        foreach (var text in new[] { "Human actors (Debug)", "Place human here", "Upload entry", "Use in Actors", "Load my human looks",
+        foreach (var text in new[] { "Place a human", "Place human here", "Upload entry", "Use in Actors", "Load my human looks",
                      "Save as human look", "Load saved looks" })
             Assert.Equal(Debug, Plugin.UserStrings.Contains(text));
+        // UI 1: the "(Debug)" section titles are gone from both builds.
+        foreach (var text in new[] { "Human actors (Debug)", "Human looks (Debug)" })
+            Assert.False(Plugin.UserStrings.Contains(text), text);
         // Release keeps its upload path's default manifest read (format 1 only) and its unavailable human host.
         if (!DebugBuild())
             Assert.Empty(Plugin.ReferenceCallers(target => target.Name is "PlaceHumanAsync" or "SetHumanTransformAsync"));
+    }
+
+    [Fact]
+    public void TheActorsTabComposesOneActorsHereListThenPlaceAHumanThenTheCollapsedNonHumanBrowser()
+    {
+        // UI 1: the creature browser is drawn only under the Non-Human header (both builds).
+        const string actors = "RSyncStageCraft.Ui.ActorWindow";
+        Assert.Contains(Plugin.Callers(target => target.Name == "CollapsingHeader"), caller => caller.Type == actors && caller.Name == "Draw");
+        Assert.Contains(Plugin.Callers(target => target.Type == actors && target.Name == "DrawCatalogue"),
+            caller => caller.Type == actors && caller.Name == "Draw");
+        Assert.Contains(Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.ActorsHereCounts" && target.Name == "Text"),
+            caller => caller.Type == actors && caller.Name == "DrawPlaced");
+        // The old separate human section is gone; its parts are drawn by the Actors tab (Debug only).
+        Assert.False(Plugin.HasMethod("RSyncStageCraft.Ui.HumanActorsSection", "Draw"));
+        if (!DebugBuild()) return;
+        const string section = "RSyncStageCraft.Ui.HumanActorsSection";
+        foreach (var (part, caller) in new[] { ("Begin", "Draw"), ("DrawStatus", "Draw"), ("DrawPlace", "Draw"),
+                     ("SyncSelection", "DrawPlaced"), ("DrawRows", "DrawPlaced"), ("DrawSelected", "DrawPlaced") })
+            Assert.Contains(Plugin.Callers(target => target.Type == section && target.Name == part),
+                method => method.Type == actors && method.Name == caller);
+        // In the Actors tab the human gizmo's pump is called from Begin only (the overlay keeps its own call).
+        Assert.Equal(new[] { new MethodName(section, "Begin") },
+            Plugin.Callers(target => target.Type == HumanPuppetNamespace + "HumanGizmoController" && target.Name == "Pump")
+                .Where(method => method.Type.StartsWith(section, StringComparison.Ordinal) || method.Type.StartsWith(actors, StringComparison.Ordinal))
+                .Distinct().ToArray());
     }
 
     [Fact]
@@ -964,7 +993,6 @@ public sealed class ReleaseDebugSeparationTests
             I1UiTypes.Any(type => caller.Type.StartsWith(type, StringComparison.Ordinal)) ||
             caller.Type.StartsWith("RSyncStageCraft.Ui.ActorWindow", StringComparison.Ordinal) ||
             caller.Type.StartsWith("RSyncStageCraft.Ui.AppearanceWindow", StringComparison.Ordinal) ||
-            caller.Type.StartsWith("RSyncStageCraft.Ui.AppearanceDebugPanel", StringComparison.Ordinal) ||
             caller.Type.StartsWith("RSyncStageCraft.Ui.SceneHereTab", StringComparison.Ordinal);
         var calls = Plugin.CalledBy(InUi).ToArray();
         // No human create or transform is sent from the UI itself (the HV-6 run is the only sender, as before).
@@ -1015,14 +1043,19 @@ public sealed class ReleaseDebugSeparationTests
     [Fact]
     public void TheAppearancesHumanLooksQueueTheExistingStepsAndRefreshAfterAnUpload()
     {
-        // I1 r1: Save as human look and Upload entry are the panel's queued capture and upload steps (their own checks run again there).
+        // I1 r1: Save as human look and Upload entry are the queued capture and upload steps (their own checks run again there).
+        // UI 1: they live in the human-look controls, separated from the removed test panel.
         if (!DebugBuild()) return;
-        const string panel = "RSyncStageCraft.Ui.AppearanceDebugPanel";
+        const string controls = "RSyncStageCraft.Ui.HumanLookControls";
         const string window = "RSyncStageCraft.Ui.AppearanceWindow";
-        Assert.Contains(Plugin.Callers(target => target.Type == panel && target.Name == "DrawHumanLooks"),
+        Assert.Contains(Plugin.Callers(target => target.Type == controls && target.Name == "Draw"),
             caller => caller.Type == window && caller.Name == "Draw");
-        Assert.Contains(Plugin.Callers(target => target.Type == Hv5RunType && target.Name == "RequestStep"),
-            caller => caller.Type == panel && caller.Name == "DrawHumanLooks");
+        var steps = Plugin.Callers(target => target.Type == Hv5RunType && target.Name == "RequestStep").ToArray();
+        Assert.Contains(steps, caller => caller.Type == controls && caller.Name == "DrawSave");
+        Assert.Contains(steps, caller => caller.Type == controls && caller.Name == "DrawUpload");
+        // The runner publishes its status only when asked: the controls ask while they are drawn, as the removed panel did.
+        Assert.Contains(Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.AppearanceDebugState" && target.Name == "RequestStatus"),
+            caller => caller.Type == controls && caller.Name == "Draw");
         // After an upload ends, Appearances reloads its list (no other request). The ended-upload count is read
         // exactly there and in Entered (which absorbs an upload that ended while the tab was hidden), in any order.
         Assert.Equal(
@@ -1037,21 +1070,27 @@ public sealed class ReleaseDebugSeparationTests
     }
 
     [Fact]
-    public void TheAppearanceDebugPanelAndItsStateAreAbsentFromRelease()
+    public void TheDebugTestPanelIsGoneAndTheHumanLookControlsAndTheirStateAreAbsentFromRelease()
     {
-        foreach (var type in new[] { "AppearanceDebugPanel", "AppearanceDebugState", "AppearanceDebugSnapshot", "AppearanceDebugEntry", "AppearanceDebugLine" })
+        // UI 1: the test panel (role selector, share and local-simulation buttons, report and event list) is removed from both builds.
+        Assert.False(Plugin.HasType("RSyncStageCraft.Ui.AppearanceDebugPanel"));
+        Assert.False(Plugin.HasField("RSyncStageCraft.Ui.AppearanceWindow", "humanDebug"));
+        foreach (var text in new[] { "Human appearance test (Debug)", "Copy test report", "Receiver (B)", "Owner (A)", "Share entry", "Place shared actor",
+                     "Unshare entry", "Spawn saved look locally", "Spawn at test scale", "Recent test events", "Local simulation (disconnected)" })
+            Assert.False(Plugin.UserStrings.Contains(text), text);
+        foreach (var type in new[] { "HumanLookControls", "AppearanceDebugState", "AppearanceDebugSnapshot", "AppearanceDebugEntry", "AppearanceDebugLine" })
             Assert.Equal(Debug, Plugin.HasType("RSyncStageCraft.Ui." + type));
-        Assert.Equal(Debug, Plugin.HasField("RSyncStageCraft.Ui.AppearanceWindow", "humanDebug"));
+        Assert.Equal(Debug, Plugin.HasField("RSyncStageCraft.Ui.AppearanceWindow", "humanLooks"));
         Assert.Equal(Debug, Plugin.HasMethod("RSyncStageCraft.PluginConnection", "get_HumanAppearanceDebug"));
-        Assert.Equal(Debug, Plugin.UserStrings.Contains("Human appearance test (Debug)"));
-        Assert.Equal(Debug, Plugin.UserStrings.Contains("Copy test report"));
+        // The runner's state keeps its report text (no UI offers it any more).
+        Assert.Equal(Debug, Plugin.UserStrings.Contains("RSC human appearance test (Debug)\n"));
     }
 
     [Fact]
     public void AppearanceButtonsUseTheConsoleQueueAndNeverCallProvidersOrNativeSpawns()
     {
         if (!DebugBuild()) return;
-        const string panel = "RSyncStageCraft.Ui.AppearanceDebugPanel";
+        const string panel = "RSyncStageCraft.Ui.HumanLookControls";
         var callers = Plugin.Callers(target => target.Type == Hv5RunType && target.Name == "RequestStep").ToArray();
         Assert.Contains(callers, caller => caller.Type == Hv5RunType && caller.Name == "OnCommand");
         Assert.Contains(callers, caller => caller.Type == panel);

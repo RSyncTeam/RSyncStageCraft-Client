@@ -46,7 +46,8 @@ internal sealed class AppearanceWindow
     private readonly Func<AppearanceGate> gate;
     private readonly Action<string>? log;
 #if RSC_DEVELOPMENT
-    private readonly AppearanceDebugPanel humanDebug = new();
+    // UI 1: the human-look controls, separated from the removed debug test panel.
+    private readonly HumanLookControls humanLooks = new();
     // I1: each listed bundle's manifest format (immutable per bundle id), read with AllowHumanPackages.
     private readonly Dictionary<ContentHash, int> formats = [];
     // I1 r1: the HV-6 run's count of ended uploads last seen (null until first seen).
@@ -117,9 +118,6 @@ internal sealed class AppearanceWindow
     {
         ProcessCompletions();
         allowed = gate();
-#if RSC_DEVELOPMENT
-        humanDebug.Draw(connection);
-#endif
         if (connection.Appearance is not { } authoring)
         {
             ImGui.TextColored(Bad, "Appearances are unavailable: the appearance cache folder could not be prepared.");
@@ -155,15 +153,43 @@ internal sealed class AppearanceWindow
         DrawUsage();
         ImGui.Spacing();
         ImGui.Separator();
+#if RSC_DEVELOPMENT
+        // UI 1: human looks first (save, upload, then publish and choose in My appearances below),
+        // the older capture last, collapsed, so it is never presented as a full modded look with Customize+.
+        humanLooks.Draw(connection);
+        RefreshAfterHumanUpload();
+        DrawEntries(authoring, self);
+        ImGui.Spacing();
+        ImGui.Separator();
+        DrawOlderCapture(authoring);
+#else
         DrawCapture(authoring);
         ImGui.Spacing();
         ImGui.Separator();
-#if RSC_DEVELOPMENT
-        humanDebug.DrawHumanLooks(connection);
-        RefreshAfterHumanUpload();
-#endif
         DrawEntries(authoring, self);
+#endif
     }
+
+#if RSC_DEVELOPMENT
+    internal const string OlderCaptureTitle = "Other appearance entries (no Customize+, not for human actors)";
+    internal const string OlderCaptureNote =
+        "These are the older appearance entries. Capture my current character reads your Penumbra files and Glamourer state. " +
+        "A saved Glamourer design is captured as Glamourer state only. Neither one includes Customize+, and neither can be placed as a human actor. " +
+        "To place your look in Actors, use Human looks above.";
+
+    /// <summary>UI 1: the existing capture, unchanged, under a collapsed header (kept open while a capture is under review).</summary>
+    private void DrawOlderCapture(AppearanceAuthoring authoring)
+    {
+        if (plan is not null)
+            ImGui.SetNextItemOpen(true, ImGuiCond.Always);
+        if (!ImGui.CollapsingHeader(OlderCaptureTitle + "##appearance-older"))
+            return;
+        ImGui.PushTextWrapPos(0f);
+        ImGui.TextDisabled(OlderCaptureNote);
+        ImGui.PopTextWrapPos();
+        DrawCapture(authoring);
+    }
+#endif
 
 #if RSC_DEVELOPMENT
     /// <summary>
@@ -604,7 +630,7 @@ internal sealed class AppearanceWindow
             if (ImGui.Button("Use in Actors"))
             {
                 connection.HumanLooks.Choose(bundle.BundleId);
-                message = $"\"{HumanLookChoice.Name(human)}\" is chosen for Actors: open Actors, Human actors, and press Place human here.";
+                message = $"\"{HumanLookChoice.Name(human)}\" is chosen for Actors: open Actors and press Place human here.";
             }
         }
         if (usedHere)

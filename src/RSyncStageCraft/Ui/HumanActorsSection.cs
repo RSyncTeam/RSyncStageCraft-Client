@@ -12,7 +12,10 @@ using RSyncStageCraft.Core.Protocol;
 namespace RSyncStageCraft.Ui;
 
 /// <summary>
-/// I1 (Debug only): shared human actors in the Actors tab. Place one of the
+/// I1 (Debug only): shared human actors in the Actors tab. UI 1: the Actors
+/// tab composes these parts itself (human rows first in its one Actors here
+/// list, the selected human's properties, then Place a human). The steps and
+/// sends are unchanged. Place one of the
 /// owner's own published human looks where the player stands; list the
 /// scene's humans with the host's own status; edit the owner's human
 /// (position and facing, Move to me, Apply, the gizmo's Move and Rotate) and
@@ -46,23 +49,31 @@ internal sealed class HumanActorsSection
     internal IReadOnlyList<HumanActorState> Here(SceneLocation? here) =>
         HumanActorsHere.In(connection.Runtime.HumanActors.Read(), here);
 
-    internal void Draw(bool connected, SceneLocation? here, int creaturesHere)
+    /// <summary>Whether the HV-6 run and the human gizmo are composed (otherwise no human row or control is offered).</summary>
+    internal bool Available => connection.HumanShared is not null && connection.HumanGizmo is not null;
+
+    /// <summary>Once per frame, before any other part: the gizmo's pump, as the old section's Draw did first.</summary>
+    internal void Begin() => connection.HumanGizmo?.Pump();
+
+    /// <summary>This section's own sending line and last result.</summary>
+    internal void DrawStatus()
     {
-        ImGui.TextUnformatted("Human actors (Debug)");
+        if (Volatile.Read(ref pending) > 0)
+            ImGui.TextDisabled("Sending...");
+        if (message is { } text)
+            ImGui.TextWrapped(text);
+    }
+
+    /// <summary>The Place a human part: look choice, Load my human looks and Place human here (unchanged checks).</summary>
+    internal void DrawPlace(bool connected, SceneLocation? here, int creaturesHere)
+    {
+        ImGui.TextUnformatted("Place a human");
         if (connection.HumanShared is not { } run || connection.HumanGizmo is not { } gizmo)
         {
             ImGui.TextColored(Bad, HumanHostStatus.HostUnavailable);
             return;
         }
-        gizmo.Pump();
-        if (Volatile.Read(ref pending) > 0)
-            ImGui.TextDisabled("Sending...");
-        if (message is { } text)
-            ImGui.TextWrapped(text);
-        var humans = Here(here);
-        DrawPlace(run, gizmo.View, connected, here, humans.Count, creaturesHere);
-        ImGui.Spacing();
-        DrawPlaced(run, gizmo, connected, here, humans);
+        DrawPlace(run, gizmo.View, connected, here, Here(here).Count, creaturesHere);
     }
 
     private void DrawPlace(HumanSharedActorRun run, HumanGizmoView gizmo, bool connected, SceneLocation? here, int humansHere, int creaturesHere)
@@ -112,30 +123,32 @@ internal sealed class HumanActorsSection
             ImGui.SetTooltip($"Where you stand, facing your way. At most one human actor per scene; with creatures, at most {ActorCapacityPolicy.ActiveMaximumActorsPerScene} actors in all.");
     }
 
-    private void DrawPlaced(HumanSharedActorRun run, HumanGizmoController gizmo, bool connected, SceneLocation? here,
-        IReadOnlyList<HumanActorState> humans)
+    /// <summary>
+    /// The shared selection rules, unchanged: a human picked in Scene here is
+    /// taken over from the creature gizmo, and a selected human no longer here
+    /// is cleared.
+    /// </summary>
+    internal void SyncSelection(IReadOnlyList<HumanActorState> humans)
     {
-        if (here is null)
+        if (connection.HumanGizmo is not { } gizmo)
             return;
-        var view = gizmo.View;
-        // A row picked in Scene here selects the human through the shared selection: take it over.
         if (connection.Gizmo.View.Selected is { } picked && humans.Any(human => human.ObjectId == picked))
         {
             connection.Gizmo.Select(null);
             gizmo.Select(picked);
-            view = gizmo.View;
         }
-        if (view.Selected is { } chosen && humans.All(human => human.ObjectId != chosen))
-        {
+        if (gizmo.View.Selected is { } chosen && humans.All(human => human.ObjectId != chosen))
             gizmo.Select(null);
-            view = gizmo.View;
-        }
-        ImGui.TextDisabled(humans.Count == 1 ? "1 human actor here" : $"{humans.Count} human actors here");
-        if (humans.Count == 0)
+    }
+
+    /// <summary>The human rows of the Actors here list (each with the host's own status line).</summary>
+    internal void DrawRows(IReadOnlyList<HumanActorState> humans, PlayerPose? player)
+    {
+        if (connection.HumanShared is not { } run || connection.HumanGizmo is not { } gizmo)
             return;
+        var view = gizmo.View;
         var self = connection.Service.SelfUserId;
         var status = run.HostStatus;
-        var player = pose();
         foreach (var human in humans)
         {
             using var id = ImRaii.PushId(human.ObjectId.Value.ToString("N"));
@@ -154,20 +167,29 @@ internal sealed class HumanActorsSection
                 : notice?.Kind is HumanHostStatusKind.Stopped or HumanHostStatusKind.Removed ? Bad : Waiting,
                 "  " + HumanHostStatus.Notice(notice));
         }
+    }
 
+    /// <summary>
+    /// The selected human's part, when a human is selected: read-only for
+    /// another owner, otherwise its properties. False when no human is selected.
+    /// </summary>
+    internal bool DrawSelected(bool connected, IReadOnlyList<HumanActorState> humans, PlayerPose? player)
+    {
+        if (connection.HumanShared is not { } run || connection.HumanGizmo is not { } gizmo)
+            return false;
+        var view = gizmo.View;
         var selected = humans.FirstOrDefault(human => human.ObjectId == view.Selected);
-        ImGui.Spacing();
         if (selected is null)
-        {
-            ImGui.TextDisabled("Select a human actor above to edit it.");
-            return;
-        }
+            return false;
+        var self = connection.Service.SelfUserId;
         if (!HumanActorsHere.IsEditableBy(selected, self))
         {
+            ImGui.TextUnformatted(connection.HumanLooks.NameOf(selected.AppearanceBundleId));
             ImGui.TextDisabled($"Owned by {HumanActorsHere.OwnerLabel(selected)}: read-only (only its owner can change it).");
-            return;
+            return true;
         }
-        DrawProperties(run, gizmo, view, connected, selected, player, status.Find(selected.ObjectId));
+        DrawProperties(run, gizmo, view, connected, selected, player, run.HostStatus.Find(selected.ObjectId));
+        return true;
     }
 
     private void DrawProperties(HumanSharedActorRun run, HumanGizmoController gizmo, HumanGizmoView view, bool connected,
