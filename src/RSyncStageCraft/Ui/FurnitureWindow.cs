@@ -510,7 +510,7 @@ internal sealed class FurnitureWindow
             ImGuiColorEditFlags.Float | ImGuiColorEditFlags.DisplayRgb | ImGuiColorEditFlags.InputRgb);
         // UI 3 r2: the colour picker opens a popup; while the mouse is held there, the colour edit is still going.
         EditControls.RecordField("light-colour", colourChanged,
-            ImGui.IsItemActive() || ImGui.IsMouseDown(ImGuiMouseButton.Left), ImGui.IsItemHovered());
+            ImGui.IsItemActive() || ImGui.IsMouseDown(ImGuiMouseButton.Left), ImGui.IsItemHovered(), wheel: false);
 
         float intensity = lightDraft.Intensity, range = lightDraft.Range;
         ImGui.TextUnformatted("Brightness");

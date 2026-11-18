@@ -30,6 +30,7 @@ internal static class EditControls
 
     // UI 3 r2: the current editor's own fields this frame (ImGui draws on one thread).
     private static string? changedField;
+    private static bool changedByWheel;
     private static readonly HashSet<string> ActiveFields = new(StringComparer.Ordinal);
     private static readonly HashSet<string> HoveredFields = new(StringComparer.Ordinal);
 
@@ -37,6 +38,7 @@ internal static class EditControls
     internal static void BeginFields()
     {
         changedField = null;
+        changedByWheel = false;
         ActiveFields.Clear();
         HoveredFields.Clear();
     }
@@ -44,11 +46,16 @@ internal static class EditControls
     /// <summary>
     /// UI 3 r2: one of the editor's fields, right after it was drawn: whether
     /// its value changed, is still being edited, or is under the pointer.
+    /// UI 3 r3: <paramref name="wheel"/> is true only when this frame's change
+    /// came from the mouse wheel over that field.
     /// </summary>
-    internal static void RecordField(string field, bool changed, bool active, bool hovered)
+    internal static void RecordField(string field, bool changed, bool active, bool hovered, bool wheel)
     {
-        if (changed)
-            changedField ??= field;
+        if (changed && changedField is null)
+        {
+            changedField = field;
+            changedByWheel = wheel;
+        }
         if (active)
             ActiveFields.Add(field);
         if (hovered)
@@ -60,7 +67,8 @@ internal static class EditControls
     /// after they were drawn. Escape is read in every frame an edit can commit.
     /// </summary>
     internal static EditSignals EndFields() =>
-        new(changedField, ActiveFields.ToArray(), HoveredFields.ToArray(), ImGui.IsKeyPressed(ImGuiKey.Escape));
+        new(changedField, ActiveFields.ToArray(), HoveredFields.ToArray(), ImGui.IsKeyPressed(ImGuiKey.Escape),
+            changedByWheel);
 
     /// <summary>
     /// Undo and Redo for the selected object, in its action row. Each is

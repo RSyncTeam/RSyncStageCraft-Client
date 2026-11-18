@@ -20,13 +20,16 @@ public readonly record struct EditContext(
 /// the field whose value changed (if any), the fields still active (typing,
 /// dragging, a colour picker held), the fields under the pointer, and whether
 /// Escape was pressed. Field ids are the editor's own; other controls never
-/// appear here.
+/// appear here. UI 3 r3: <c>Wheel</c> is true only when the
+/// changed value came from a mouse-wheel step of that field, never because
+/// a value was reported while the field was inactive (Enter).
 /// </summary>
 public readonly record struct EditSignals(
     string? Changed,
     IReadOnlyCollection<string> Active,
     IReadOnlyCollection<string> Hovered,
-    bool Escape);
+    bool Escape,
+    bool Wheel);
 
 public enum EditDecision
 {
@@ -63,8 +66,10 @@ public readonly record struct EditStep(EditDecision Decision, bool ApplyChange)
 /// </para>
 /// <para>
 /// Completion is the edited field's own: it is complete when that field is no
-/// longer active (Enter, Tab, clicking away, releasing its drag) and, after a
-/// mouse-wheel change, once the pointer has left that field. Another field
+/// longer active (Enter, Tab, clicking away, releasing its drag) and, after an
+/// actual mouse-wheel change of that field, once the pointer has left it. A
+/// final value reported on Enter with the pointer still over the field is
+/// not a wheel change, so it commits at once. Another field
 /// becoming active (Tab) does not hold it back, and a change in another field
 /// is never merged into it: that change is dropped from the draft until the
 /// committed update is answered. ImGui's deactivated-after-edit flag and
@@ -121,7 +126,7 @@ public sealed class EditCommitSession
                 return EditStep.Cancelled;
             open = current;
             field = changed;
-            wheel = !signals.Active.Contains(changed);
+            wheel = signals.Wheel;
             apply = true;
         }
         else
@@ -132,7 +137,7 @@ public sealed class EditCommitSession
                 return EditStep.Cancelled;
             }
             apply = signals.Changed == field;
-            if (apply && !signals.Active.Contains(field!))
+            if (apply && signals.Wheel)
                 wheel = true;
         }
 

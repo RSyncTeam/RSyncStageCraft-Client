@@ -255,8 +255,9 @@ public sealed class EditCommitSessionTests
     private const string Y = "position-y";
     private static readonly EditContext Here = new(new RscObjectId(Guid.NewGuid()), TestLocations.Default, 1, 1, new ObjectRevision(3));
 
-    private static EditSignals Frame(string? changed = null, string[]? active = null, string[]? hovered = null, bool escape = false) =>
-        new(changed, active ?? [], hovered ?? [], escape);
+    private static EditSignals Frame(string? changed = null, string[]? active = null, string[]? hovered = null, bool escape = false,
+        bool wheel = false) =>
+        new(changed, active ?? [], hovered ?? [], escape, wheel);
 
     /// <summary>One drawn frame: the per-frame observation, then the editor's step.</summary>
     private static EditStep Drawn(EditCommitSession session, EditSignals signals, EditContext? context = null)
@@ -289,13 +290,14 @@ public sealed class EditCommitSessionTests
         Assert.Equal(X, session.Field);
 
         // Tab: X is no longer active and Y is. X is complete although another field is active.
-        Assert.Equal(new EditStep(EditDecision.Commit, true), Drawn(session, Frame(active: [Y])));
+        // No new change in this frame: the retained draft commits.
+        Assert.Equal(new EditStep(EditDecision.Commit, false), Drawn(session, Frame(active: [Y])));
         Assert.False(session.IsOpen);
 
         // Y's own edit opens and commits separately, exactly once.
         Assert.Equal(new EditStep(EditDecision.None, true), Drawn(session, Frame(Y, active: [Y])));
         Assert.Equal(Y, session.Field);
-        Assert.Equal(new EditStep(EditDecision.Commit, true), Drawn(session, Frame()));
+        Assert.Equal(new EditStep(EditDecision.Commit, false), Drawn(session, Frame()));
         Assert.Equal(EditStep.Nothing, Drawn(session, Frame()));
     }
 
@@ -405,11 +407,26 @@ public sealed class EditCommitSessionTests
     }
 
     [Fact]
+    public void AFinalValueOnEnterWithThePointerOverTheFieldCommitsAtOnce()
+    {
+        // Typed into X, then Enter with the pointer still over X: not a wheel change.
+        var session = new EditCommitSession();
+        Assert.Equal(new EditStep(EditDecision.None, true), Drawn(session, Frame(X, active: [X], hovered: [X])));
+        Assert.Equal(new EditStep(EditDecision.Commit, true), Drawn(session, Frame(X, hovered: [X])));
+        Assert.False(session.IsOpen);
+        Assert.Equal(EditStep.Nothing, Drawn(session, Frame(hovered: [X])));
+
+        // A typed value first reported on Enter, with the pointer over X, also commits at once.
+        Assert.Equal(new EditStep(EditDecision.Commit, true), Drawn(session, Frame(X, hovered: [X])));
+        Assert.Equal(EditStep.Nothing, Drawn(session, Frame(hovered: [X])));
+    }
+
+    [Fact]
     public void AWheelEditCommitsOnceThePointerLeavesThatField()
     {
         var session = new EditCommitSession();
-        Assert.Equal(new EditStep(EditDecision.None, true), Drawn(session, Frame(X, hovered: [X])));
-        Assert.Equal(new EditStep(EditDecision.None, true), Drawn(session, Frame(X, hovered: [X])));
+        Assert.Equal(new EditStep(EditDecision.None, true), Drawn(session, Frame(X, hovered: [X], wheel: true)));
+        Assert.Equal(new EditStep(EditDecision.None, true), Drawn(session, Frame(X, hovered: [X], wheel: true)));
         Assert.Equal(new EditStep(EditDecision.None, false), Drawn(session, Frame(hovered: [X])));
         // The pointer moved to Y: X is complete.
         Assert.Equal(new EditStep(EditDecision.Commit, false), Drawn(session, Frame(hovered: [Y])));

@@ -83,7 +83,7 @@ internal static class ScrubControls
                 hovered = true;
                 ImGui.SetTooltip(tooltip);
             }
-            EditControls.RecordField(id, changed, active, hovered);
+            EditControls.RecordField(id, changed, active, hovered, wheel: false);
         }
         return changed;
     }
@@ -134,6 +134,7 @@ internal static class ScrubControls
         }
 
         var hovered = ImGui.IsItemHovered();
+        var wheeled = false;
         if (hovered)
         {
             AnyHovered = true;
@@ -146,11 +147,13 @@ internal static class ScrubControls
                 {
                     value = next;
                     changed = true;
+                    wheeled = true;
                 }
             }
         }
         // UI 3 r2: each scrub field is its own field for apply-on-release.
-        EditControls.RecordField(id, changed, ImGui.IsItemActive(), hovered);
+        // UI 3 r3: only an actual wheel step counts as a wheel change.
+        EditControls.RecordField(id, changed, ImGui.IsItemActive(), hovered, wheeled);
         return changed;
     }
 }
