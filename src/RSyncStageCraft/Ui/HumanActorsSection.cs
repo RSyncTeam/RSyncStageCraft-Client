@@ -145,6 +145,10 @@ internal sealed class HumanActorsSection
             gizmo.Select(null);
     }
 
+    /// <summary>UI 2 r1: the human gizmo's selection-change path for Confirm delete (see <see cref="ActorWindow.ObserveSelection"/>).</summary>
+    internal void ObserveSelection(SceneLocation? scene) =>
+        deletion.ObserveSelection(connection.HumanGizmo?.View.Selected, scene);
+
     /// <summary>UI 2: the selected human among these rows, if any (the human gizmo's selection).</summary>
     internal HumanActorState? Selected(IReadOnlyList<HumanActorState> humans) =>
         connection.HumanGizmo is { } gizmo ? humans.FirstOrDefault(human => human.ObjectId == gizmo.View.Selected) : null;

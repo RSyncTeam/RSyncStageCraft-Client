@@ -141,6 +141,20 @@ internal sealed class ActorWindow
 #endif
     }
 
+    /// <summary>
+    /// UI 2 r1: every frame, from the plugin's draw whether or not any editor
+    /// is drawn: a selection or scene change disarms Confirm delete (the
+    /// non-human's and, in Debug, the human's).
+    /// </summary>
+    internal void ObserveSelection()
+    {
+        var scene = location()?.Scene;
+        deletion.ObserveSelection(connection.Gizmo.View.Selected, scene);
+#if RSC_DEVELOPMENT
+        humans.ObserveSelection(scene);
+#endif
+    }
+
     private void DrawMessages()
     {
         if (Volatile.Read(ref pending) > 0)

@@ -1035,9 +1035,18 @@ public sealed class ReleaseDebugSeparationTests
         Assert.True(Plugin.UserStrings.Contains("Confirm delete"));
         Assert.Contains(Plugin.Callers(target => target.Type == confirmation && target.Name == "Draw"),
             caller => caller.Type == "RSyncStageCraft.Ui.ActorWindow" && caller.Name == "DrawProperties");
+        // UI 2 r1: the selection-change path disarms it every frame from the plugin's draw, whichever editor is drawn.
+        Assert.Contains(Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.ActorWindow" && target.Name == "ObserveSelection"),
+            caller => caller.Type == "RSyncStageCraft.Ui.PluginUi" && caller.Name == "Draw");
+        Assert.Contains(Plugin.Callers(target => target.Type == confirmation && target.Name == "ObserveSelection"),
+            caller => caller.Type == "RSyncStageCraft.Ui.ActorWindow" && caller.Name == "ObserveSelection");
         if (!DebugBuild()) return;
         Assert.Contains(Plugin.Callers(target => target.Type == confirmation && target.Name == "Draw"),
             caller => caller.Type == "RSyncStageCraft.Ui.HumanActorsSection" && caller.Name == "DrawProperties");
+        Assert.Contains(Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.HumanActorsSection" && target.Name == "ObserveSelection"),
+            caller => caller.Type == "RSyncStageCraft.Ui.ActorWindow" && caller.Name == "ObserveSelection");
+        Assert.Contains(Plugin.Callers(target => target.Type == confirmation && target.Name == "ObserveSelection"),
+            caller => caller.Type == "RSyncStageCraft.Ui.HumanActorsSection" && caller.Name == "ObserveSelection");
     }
 
     [Fact]

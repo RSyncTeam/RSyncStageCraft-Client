@@ -435,7 +435,8 @@ public sealed class FurnitureGizmoTests
     [Fact]
     public void MoveAndTurnModeTakesThePositionAndOnlyTheHeading()
     {
-        // UI 2: the movement arrows and the facing ring together; the tilt is still dropped.
+        // UI 2: the movement arrows and the facing ring together; pitch and roll from the gizmo are ignored
+        // (an item's existing tilt is kept, as in Rotate).
         var fixture = new Fixture();
         var (state, _) = fixture.Spawn(new Vector3State(1, 0, 1));
         fixture.Gizmo.Select(state.ObjectId);

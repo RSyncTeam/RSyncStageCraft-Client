@@ -46,15 +46,17 @@ public sealed class ActorEditingTests
     }
 
 #if RSC_DEVELOPMENT
+    // The expected dot is a name: ActorDotKind is internal and cannot be a public theory's parameter type.
     [Theory]
-    [InlineData(HumanHostStatusKind.Visible, ActorDotKind.Visible)]
-    [InlineData(HumanHostStatusKind.Waiting, ActorDotKind.Loading)]
-    [InlineData(HumanHostStatusKind.Preparing, ActorDotKind.Loading)]
-    [InlineData(HumanHostStatusKind.Confirming, ActorDotKind.Loading)]
-    [InlineData(HumanHostStatusKind.Stopped, ActorDotKind.NotVisible)]
-    [InlineData(HumanHostStatusKind.Removed, ActorDotKind.NotVisible)]
-    public void AHumansDotFollowsTheHumanHostsStatusWithItsNotice(HumanHostStatusKind kind, ActorDotKind expected)
+    [InlineData(HumanHostStatusKind.Visible, "Visible")]
+    [InlineData(HumanHostStatusKind.Waiting, "Loading")]
+    [InlineData(HumanHostStatusKind.Preparing, "Loading")]
+    [InlineData(HumanHostStatusKind.Confirming, "Loading")]
+    [InlineData(HumanHostStatusKind.Stopped, "NotVisible")]
+    [InlineData(HumanHostStatusKind.Removed, "NotVisible")]
+    public void AHumansDotFollowsTheHumanHostsStatusWithItsNotice(HumanHostStatusKind kind, string expectedName)
     {
+        var expected = Enum.Parse<ActorDotKind>(expectedName);
         var status = new HumanHostObjectStatus(First, kind, "a reason");
         Assert.Equal(new ActorDot(expected, HumanHostStatus.Notice(status)), ActorStatusDots.ForHuman(status));
     }
@@ -85,6 +87,38 @@ public sealed class ActorEditingTests
 
         deletion.Arm(First, Here);
         deletion.Disarm();
+        Assert.Null(deletion.Armed);
+    }
+
+    [Fact]
+    public void ASelectionChangeWhileTheEditorIsHiddenDisarmsConfirmDelete()
+    {
+        // UI 2 r1 regression: Scene here, arm Delete on an actor, select furniture (or deselect), return to the actor.
+        // Only the per-frame selection observation runs while the actor's editor is not drawn.
+        var furniture = new RscObjectId(new Guid("00000000-0000-0000-0000-0000000000f1"));
+        foreach (RscObjectId? other in new RscObjectId?[] { furniture, null })
+        {
+            var deletion = new ActorDeleteConfirmation();
+            deletion.ObserveSelection(First, Here);
+            deletion.Arm(First, Here);
+            deletion.ObserveSelection(First, Here);
+            Assert.Equal(First, deletion.Armed);
+
+            deletion.ObserveSelection(other, Here);
+            deletion.ObserveSelection(First, Here);
+            Assert.Null(deletion.Armed);
+            // The editor is drawn again for the same actor: it offers Delete, not Confirm delete.
+            deletion.Sync(First, Here);
+            Assert.Null(deletion.Armed);
+        }
+    }
+
+    [Fact]
+    public void ASceneChangeAloneDisarmsConfirmDeleteThroughTheObservation()
+    {
+        var deletion = new ActorDeleteConfirmation();
+        deletion.Arm(First, Here);
+        deletion.ObserveSelection(First, Elsewhere);
         Assert.Null(deletion.Armed);
     }
 }

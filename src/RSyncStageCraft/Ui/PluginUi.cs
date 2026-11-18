@@ -20,6 +20,7 @@ internal sealed class PluginUi : IDisposable
     private readonly WindowSystem windows = new("RSyncStageCraft");
     private readonly PluginMainWindow mainWindow;
     private readonly MainWindowNavigation navigation;
+    private readonly ActorWindow actorWindow;
     private readonly FurnitureGizmoOverlay gizmoOverlay;
 #if RSC_DEVELOPMENT
     // I1: the human actors' gizmo (Debug only).
@@ -69,7 +70,7 @@ internal sealed class PluginUi : IDisposable
 #endif
         // UI 2: Scene here draws the furniture and actor tabs' own editors.
         var furnitureWindow = new FurnitureWindow(connection, new FurnitureIcons(textures), location, pose);
-        var actorWindow = new ActorWindow(connection, location, pose);
+        actorWindow = new ActorWindow(connection, location, pose);
         mainWindow = new PluginMainWindow(
             status,
             connection,
@@ -133,6 +134,8 @@ internal sealed class PluginUi : IDisposable
 
         if (dependencyChanges.TryConsume())
             mainWindow.Refresh();
+        // UI 2 r1: Confirm delete is disarmed by any selection change, whichever editor (if any) is drawn.
+        actorWindow.ObserveSelection();
         try
         {
             gizmoOverlay.Draw();

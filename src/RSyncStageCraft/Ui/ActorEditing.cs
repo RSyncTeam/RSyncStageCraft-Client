@@ -102,6 +102,10 @@ internal static class ActorStatusDots
 /// different selection or a scene change disarms it. Only the owner's own
 /// editor draws it, so the ownership checks are the existing ones (and the
 /// server's refusal stays authoritative).
+/// UI 2 r1: the selection is also observed every frame by
+/// <see cref="ObserveSelection"/>, whether or not the editor is drawn, so a
+/// selection change made while the editor is hidden (Scene here selecting
+/// furniture, a deselect) disarms it before the actor is shown again.
 /// </summary>
 internal sealed class ActorDeleteConfirmation
 {
@@ -111,6 +115,8 @@ internal sealed class ActorDeleteConfirmation
 
     private RscObjectId? armed;
     private SceneLocation? armedScene;
+    private RscObjectId? observed;
+    private SceneLocation? observedScene;
 
     /// <summary>The object waiting for Confirm delete, if any.</summary>
     internal RscObjectId? Armed => armed;
@@ -122,11 +128,26 @@ internal sealed class ActorDeleteConfirmation
             Disarm();
     }
 
+    /// <summary>
+    /// The selection-change path, every frame from the plugin's draw (not
+    /// only while the editor is drawn): any change of this gizmo's selection
+    /// or of the scene since the last frame disarms.
+    /// </summary>
+    internal void ObserveSelection(RscObjectId? selected, SceneLocation? scene)
+    {
+        if (selected != observed || scene != observedScene)
+            Disarm();
+        observed = selected;
+        observedScene = scene;
+    }
+
     /// <summary>The first click: arms for this object here.</summary>
     internal void Arm(RscObjectId objectId, SceneLocation? scene)
     {
         armed = objectId;
         armedScene = scene;
+        observed = objectId;
+        observedScene = scene;
     }
 
     internal void Disarm()
