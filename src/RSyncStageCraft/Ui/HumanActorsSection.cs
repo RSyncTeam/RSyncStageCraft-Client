@@ -23,17 +23,21 @@ namespace RSyncStageCraft.Ui;
 /// run; what is drawn comes back through the event stream and the human host,
 /// whose sequence this tab never touches. The coexistence checks only save a
 /// request; the server's refusals are authoritative.
+/// UI 2: each row's host status is its status dot (the notice on hover and
+/// under the selected heading); the selected human's heading names its look,
+/// Apply, Reset, Move to me and Delete (Confirm delete) stay under it, and
+/// the gizmo and typed fields are in a collapsed Details section.
 /// </summary>
 internal sealed class HumanActorsSection
 {
     private const float Row = 22f;
-    private static readonly Vector4 Good = new(0.45f, 0.85f, 0.45f, 1f);
     private static readonly Vector4 Waiting = new(0.95f, 0.8f, 0.35f, 1f);
     private static readonly Vector4 Bad = new(0.95f, 0.45f, 0.4f, 1f);
 
     private readonly PluginConnection connection;
     private readonly Func<PlayerPose?> pose;
     private readonly HumanActorDraft draft = new();
+    private readonly ActorDeleteConfirmation deletion = new();
     private volatile string? message;
     private string? draftMessage;
     private int pending;
@@ -141,7 +145,11 @@ internal sealed class HumanActorsSection
             gizmo.Select(null);
     }
 
-    /// <summary>The human rows of the Actors here list (each with the host's own status line).</summary>
+    /// <summary>UI 2: the selected human among these rows, if any (the human gizmo's selection).</summary>
+    internal HumanActorState? Selected(IReadOnlyList<HumanActorState> humans) =>
+        connection.HumanGizmo is { } gizmo ? humans.FirstOrDefault(human => human.ObjectId == gizmo.View.Selected) : null;
+
+    /// <summary>The human rows of the Actors here list (UI 2: each with the host's own status as its dot).</summary>
     internal void DrawRows(IReadOnlyList<HumanActorState> humans, PlayerPose? player)
     {
         if (connection.HumanShared is not { } run || connection.HumanGizmo is not { } gizmo)
@@ -153,6 +161,7 @@ internal sealed class HumanActorsSection
         {
             using var id = ImRaii.PushId(human.ObjectId.Value.ToString("N"));
             var isSelected = view.Selected == human.ObjectId;
+            ActorStatusDots.Draw(ActorStatusDots.ForHuman(status.Find(human.ObjectId)), Row);
             if (ImGui.Selectable($"{connection.HumanLooks.NameOf(human.AppearanceBundleId)}##human", isSelected, ImGuiSelectableFlags.None,
                     new Vector2(0, Row)))
             {
@@ -162,10 +171,6 @@ internal sealed class HumanActorsSection
             ImGui.SameLine();
             var distance = player is null ? $"facing {HumanActorDraft.FacingOf(human):0} deg" : $"{Vector3.Distance(player.Position, PositionOf(human)):0.0} y away";
             ImGui.TextDisabled($"Human · {distance}, {Owner(human, self)}");
-            var notice = status.Find(human.ObjectId);
-            ImGui.TextColored(notice?.Kind == HumanHostStatusKind.Visible ? Good
-                : notice?.Kind is HumanHostStatusKind.Stopped or HumanHostStatusKind.Removed ? Bad : Waiting,
-                "  " + HumanHostStatus.Notice(notice));
         }
     }
 
@@ -173,37 +178,84 @@ internal sealed class HumanActorsSection
     /// The selected human's part, when a human is selected: read-only for
     /// another owner, otherwise its properties. False when no human is selected.
     /// </summary>
-    internal bool DrawSelected(bool connected, IReadOnlyList<HumanActorState> humans, PlayerPose? player)
+    internal bool DrawSelected(bool connected, IReadOnlyList<HumanActorState> humans, PlayerPose? player, SceneLocation place)
     {
         if (connection.HumanShared is not { } run || connection.HumanGizmo is not { } gizmo)
+        {
+            deletion.Disarm();
             return false;
+        }
         var view = gizmo.View;
         var selected = humans.FirstOrDefault(human => human.ObjectId == view.Selected);
+        // UI 2: a pending Confirm delete is only for the selected human in this scene.
+        deletion.Sync(selected?.ObjectId, place);
         if (selected is null)
             return false;
         var self = connection.Service.SelfUserId;
+        var status = run.HostStatus.Find(selected.ObjectId);
         if (!HumanActorsHere.IsEditableBy(selected, self))
         {
-            ImGui.TextUnformatted(connection.HumanLooks.NameOf(selected.AppearanceBundleId));
+            DrawHeading(selected, status);
             ImGui.TextDisabled($"Owned by {HumanActorsHere.OwnerLabel(selected)}: read-only (only its owner can change it).");
             return true;
         }
-        DrawProperties(run, gizmo, view, connected, selected, player, run.HostStatus.Find(selected.ObjectId));
+        DrawProperties(run, gizmo, view, connected, selected, player, status, place);
         return true;
     }
 
-    private void DrawProperties(HumanSharedActorRun run, HumanGizmoController gizmo, HumanGizmoView view, bool connected,
-        HumanActorState human, PlayerPose? player, HumanHostObjectStatus? status)
+    /// <summary>UI 2: the selected human's heading: its dot and look name, then the host's notice.</summary>
+    private void DrawHeading(HumanActorState human, HumanHostObjectStatus? status)
     {
-        ImGui.TextUnformatted("Human actor properties");
+        var dot = ActorStatusDots.ForHuman(status);
+        ActorStatusDots.Draw(dot, ImGui.GetTextLineHeight());
+        ImGui.TextUnformatted($"{connection.HumanLooks.NameOf(human.AppearanceBundleId)} (Human)");
+        ActorStatusDots.DrawReason(dot);
+    }
+
+    private void DrawProperties(HumanSharedActorRun run, HumanGizmoController gizmo, HumanGizmoView view, bool connected,
+        HumanActorState human, PlayerPose? player, HumanHostObjectStatus? status, SceneLocation place)
+    {
+        DrawHeading(human, status);
         using var id = ImRaii.PushId("human-" + human.ObjectId.Value.ToString("N"));
+        var locked = !connected || !view.CanEdit || Volatile.Read(ref pending) > 0;
+        if (draft.ObjectId != human.ObjectId)
+            draftMessage = null;
+        draft.Sync(human, locked);
+        using (ImRaii.Disabled(locked))
+        {
+            if (ImGui.Button("Apply"))
+                ApplyDraft(gizmo);
+            ImGui.SameLine();
+            using (ImRaii.Disabled(!draft.IsDirty))
+            {
+                if (ImGui.Button("Reset"))
+                {
+                    draft.Reset();
+                    draftMessage = null;
+                }
+            }
+            if (player is not null)
+            {
+                ImGui.SameLine();
+                // Position only: the facing is kept.
+                if (ImGui.Button("Move to me") && !gizmo.Apply(human, player.Position, human.Yaw))
+                    draftMessage = gizmo.View.Message ?? "Another change is in progress; not moved.";
+            }
+            ImGui.SameLine();
+            if (deletion.Draw(human.ObjectId, place))
+                Send(run.DeleteHumanAsync(human), "Deleted the human actor. Its look stays in your catalogue.");
+        }
+        if (draft.IsDirty)
+            ImGui.TextDisabled("Not applied yet.");
+        if (draftMessage is { } typed)
+            ImGui.TextColored(Waiting, typed);
+
+        // Initially collapsed (ImGui keeps it open or closed for the session once toggled).
+        if (!ImGui.CollapsingHeader("Details##human-details"))
+            return;
         ImGui.TextUnformatted("Gizmo:");
         ImGui.SameLine();
-        if (ImGui.RadioButton("Move", view.Mode == FurnitureGizmoMode.Move))
-            gizmo.SetMode(FurnitureGizmoMode.Move);
-        ImGui.SameLine();
-        if (ImGui.RadioButton("Rotate", view.Mode == FurnitureGizmoMode.Rotate))
-            gizmo.SetMode(FurnitureGizmoMode.Rotate);
+        GizmoModes.Radios(view.Mode, gizmo.SetMode, canRotate: true);
         ImGui.SameLine();
         ImGui.TextDisabled(view.Phase switch
         {
@@ -214,59 +266,39 @@ internal sealed class HumanActorsSection
         if (view.Message is { } note)
             ImGui.TextColored(Waiting, note);
 
-        var locked = !connected || !view.CanEdit || Volatile.Read(ref pending) > 0;
-        if (draft.ObjectId != human.ObjectId)
-            draftMessage = null;
-        draft.Sync(human, locked);
-        using var disabled = ImRaii.Disabled(locked);
-        var position = draft.Position;
-        float x = position.X, y = position.Y, z = position.Z, facing = draft.Facing;
-        ImGui.TextUnformatted("Position");
-        ScrubControls.Position("human-position", ref x, ref y, ref z, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
-        ImGui.TextUnformatted("Facing (degrees)");
-        ScrubControls.Facing("human", ref facing, 100f);
-        if (!locked)
-            draft.Edit(new Vector3(x, y, z), facing);
-        if (ImGui.Button("Apply"))
+        using (ImRaii.Disabled(locked))
         {
-            var result = draft.TryApply();
-            switch (result.Status)
-            {
-                case FurnitureDraftApplyStatus.Ready:
-                    draftMessage = gizmo.Apply(result.Basis!, result.Position, result.Yaw)
-                        ? null
-                        : gizmo.View.Message ?? "Another change is in progress; not applied.";
-                    if (draftMessage is not null)
-                        draft.Reset();
-                    break;
-                case FurnitureDraftApplyStatus.NothingChanged:
-                    draftMessage = "Nothing to apply.";
-                    break;
-                default:
-                    draftMessage = result.Message;
-                    break;
-            }
+            var position = draft.Position;
+            float x = position.X, y = position.Y, z = position.Z, facing = draft.Facing;
+            ImGui.TextUnformatted("Position");
+            ScrubControls.Position("human-position", ref x, ref y, ref z, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
+            ImGui.TextUnformatted("Facing (degrees)");
+            ScrubControls.Facing("human", ref facing, 100f);
+            if (!locked)
+                draft.Edit(new Vector3(x, y, z), facing);
         }
-        ImGui.SameLine();
-        using (ImRaii.Disabled(!draft.IsDirty))
+    }
+
+    // The existing typed Apply: one update from the shown revision through the gizmo's commit path.
+    private void ApplyDraft(HumanGizmoController gizmo)
+    {
+        var result = draft.TryApply();
+        switch (result.Status)
         {
-            if (ImGui.Button("Reset"))
-            {
-                draft.Reset();
-                draftMessage = null;
-            }
+            case FurnitureDraftApplyStatus.Ready:
+                draftMessage = gizmo.Apply(result.Basis!, result.Position, result.Yaw)
+                    ? null
+                    : gizmo.View.Message ?? "Another change is in progress; not applied.";
+                if (draftMessage is not null)
+                    draft.Reset();
+                break;
+            case FurnitureDraftApplyStatus.NothingChanged:
+                draftMessage = "Nothing to apply.";
+                break;
+            default:
+                draftMessage = result.Message;
+                break;
         }
-        if (draftMessage is { } typed)
-            ImGui.TextColored(Waiting, typed);
-        if (player is not null)
-        {
-            // Position only: the facing is kept.
-            if (ImGui.Button("Move to me") && !gizmo.Apply(human, player.Position, human.Yaw))
-                draftMessage = gizmo.View.Message ?? "Another change is in progress; not moved.";
-            ImGui.SameLine();
-        }
-        if (ImGui.Button("Delete"))
-            Send(run.DeleteHumanAsync(human), "Deleted the human actor. Its look stays in your catalogue.");
     }
 
     /// <summary>Lists the catalogue and classifies it (manifests only, with AllowHumanPackages), off the draw thread.</summary>

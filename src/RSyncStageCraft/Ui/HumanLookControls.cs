@@ -12,12 +12,13 @@ namespace RSyncStageCraft.Ui;
 /// debug test panel with their behaviour unchanged. Save as human look and
 /// Upload entry queue the same steps as before (and as the console); those
 /// steps run their own checks again. Save captures your own character into
-/// this client's local store while disconnected. Upload entry, connected at
+/// this client's local store; UI 2: Save and Load saved looks also run while
+/// connected (both stay local). Upload entry, connected at
 /// SyncReady and signed in, uploads a saved look and sends no publication
-/// edit. Neither one publishes. Customize+ is opt-in at both steps, off by
-/// default. At Save the choice is your active profile, read once; at Upload it
-/// is the saved look's stored profile, and nothing in Customize+ is read.
-/// Nothing in Customize+ is changed at either step.
+/// edit. Neither one publishes. UI 2: Save includes your active Customize+
+/// profile by default (read once; "without" stays selectable); Upload's
+/// stored-profile choice is unchanged, off by default, and reads nothing in
+/// Customize+. Nothing in Customize+ is changed at either step.
 /// </summary>
 internal sealed class HumanLookControls
 {
@@ -25,7 +26,8 @@ internal sealed class HumanLookControls
     private static readonly Vector4 Bad = new(0.95f, 0.45f, 0.4f, 1f);
 
     private string lookLabel = "My human look";
-    private bool lookProfile;
+    // UI 2: the active profile is included by default (owner request of 2026-11-18); "without" stays selectable.
+    private bool lookProfile = true;
     private string entryLabel = string.Empty;
     private bool entryProfile;
 
@@ -39,12 +41,10 @@ internal sealed class HumanLookControls
     internal const string StepPublishNote =
         "An uploaded look is listed under My appearances. A new upload starts private; content that was already uploaded keeps its publication state. " +
         "If it is private, Publish it there; then press Use in Actors.";
-    internal const string SaveNeedsDisconnected =
-        "Save as human look reads your character only while no RSC server session is active or may start (the capture's existing rule): disconnect first.";
     internal const string SaveNeedsIdle =
         "Save as human look waits until no human actor is shown or prepared on this client and no stored files are held.";
-    internal const string LoadBeforeConnecting =
-        "Load saved looks reads this client's local store only while disconnected. After Save as human look, press it before you connect; the list stays shown.";
+    internal const string LocalOnlyNote =
+        "Saving and loading stay on this client, connected or not. Nothing is uploaded until you press Upload entry.";
     internal const string SaveWithoutProfile = "Save without Customize+";
     internal const string SaveWithProfile = "Include my active Customize+ profile";
     internal const string SaveWithoutProfileNote =
@@ -78,16 +78,14 @@ internal sealed class HumanLookControls
         ImGui.TextWrapped(Intro);
         var view = run.Debug.Snapshot();
         var state = connection.Service.Status.State;
-        var serverSessionPossible = state is not (ServerConnectionState.Disabled or ServerConnectionState.NotConfigured or
-            ServerConnectionState.SignInRefused or ServerConnectionState.Stopped);
         if (view.ActionPending)
             ImGui.TextDisabled("An operation is queued or running. Wait for its result.");
         DrawProblems(view);
 
         ImGui.Spacing();
-        DrawSave(run, view, serverSessionPossible);
+        DrawSave(run, view);
         ImGui.Spacing();
-        DrawUpload(connection, run, view, state, serverSessionPossible);
+        DrawUpload(connection, run, view, state);
         ImGui.Spacing();
         ImGui.TextUnformatted(StepPublish);
         ImGui.TextDisabled(StepPublishNote);
@@ -114,9 +112,10 @@ internal sealed class HumanLookControls
         }
     }
 
-    private void DrawSave(HumanCatalogueRun run, AppearanceDebugSnapshot view, bool serverSessionPossible)
+    private void DrawSave(HumanCatalogueRun run, AppearanceDebugSnapshot view)
     {
         ImGui.TextUnformatted(StepSave);
+        ImGui.TextDisabled(LocalOnlyNote);
         ImGui.SetNextItemWidth(240);
         ImGui.InputText("Look label", ref lookLabel, 64);
         var validLook = HumanCatalogueLabel.Normalize(lookLabel, out var lookRefusal) is not null;
@@ -128,8 +127,8 @@ internal sealed class HumanLookControls
         ImGui.PushTextWrapPos(0f);
         ImGui.TextDisabled(lookProfile ? ProfileDisclosure : SaveWithoutProfileNote);
         ImGui.PopTextWrapPos();
-        var saveBlock = serverSessionPossible ? SaveNeedsDisconnected
-            : view.LocalBusy || view.SharedBusy ? SaveNeedsIdle
+        // The runner keeps its own checks (game state, no human shown or prepared, no held files, the player re-checked).
+        var saveBlock = view.LocalBusy || view.SharedBusy ? SaveNeedsIdle
             : !validLook ? lookRefusal ?? "Choose a valid label."
             : null;
         using (ImRaii.Disabled(view.ActionPending || saveBlock is not null))
@@ -143,11 +142,11 @@ internal sealed class HumanLookControls
     }
 
     private void DrawUpload(PluginConnection connection, HumanCatalogueRun run, AppearanceDebugSnapshot view,
-        ServerConnectionState state, bool serverSessionPossible)
+        ServerConnectionState state)
     {
         ImGui.TextUnformatted(StepUpload);
-        // The local store is listed only while disconnected (the list step's existing rule); the list stays shown after connecting.
-        using (ImRaii.Disabled(view.ActionPending || serverSessionPossible))
+        // UI 2: the local store may be listed while connected too.
+        using (ImRaii.Disabled(view.ActionPending))
         {
             if (ImGui.Button("Load saved looks")) run.RequestStep("list");
         }
@@ -165,12 +164,6 @@ internal sealed class HumanLookControls
                 }
             }
             ImGui.EndCombo();
-        }
-        if (serverSessionPossible)
-        {
-            ImGui.PushTextWrapPos(0f);
-            ImGui.TextDisabled(LoadBeforeConnecting);
-            ImGui.PopTextWrapPos();
         }
         var chosen = view.Entries.FirstOrDefault(entry => entry.Label == entryLabel);
         if (chosen is not { HasProfile: true })
@@ -192,7 +185,7 @@ internal sealed class HumanLookControls
         }
         var uploadBlock = HumanUploadGate.Refusal(state, connection.Service.SelfUserId) is { } refusal ? "Upload entry: " + refusal + "."
             : !view.SharedAvailable ? "Upload entry: the human host is unavailable on this client."
-            : chosen is null ? "Choose a saved look (press Load saved looks while disconnected first)."
+            : chosen is null ? "Choose a saved look (press Load saved looks first)."
             : null;
         using (ImRaii.Disabled(view.ActionPending || uploadBlock is not null))
         {

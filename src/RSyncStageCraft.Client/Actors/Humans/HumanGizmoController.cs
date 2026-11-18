@@ -139,6 +139,16 @@ public sealed class HumanGizmoController
                 handlePosition = position;
                 handleYaw = start.Yaw;
             }
+            else if (mode == FurnitureGizmoMode.MoveAndTurn)
+            {
+                // UI 2: both parts; each keeps its start value unless the gizmo really changed it.
+                if (!ActorLimits.IsValidPosition(new Vector3State(position.X, position.Y, position.Z)) || !FurnitureTransforms.TryNormalize(rotation, out var turned))
+                    return;
+                var startPosition = PositionOf(start);
+                handlePosition = Vector3.Distance(position, startPosition) < FurnitureTransforms.PositionEpsilon ? startPosition : position;
+                var yaw = ActorLocalObjectHost.YawOf(turned);
+                handleYaw = MathF.Abs(FurnitureTransforms.WrapAngle(yaw - start.Yaw)) < FurnitureTransforms.AngleEpsilon ? start.Yaw : yaw;
+            }
             else
             {
                 if (!FurnitureTransforms.TryNormalize(rotation, out var normalized))

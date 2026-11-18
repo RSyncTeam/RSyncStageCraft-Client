@@ -81,7 +81,7 @@ internal sealed class HumanGizmoOverlay
                 ImGuizmo.BeginFrame();
                 ImGuizmo.Enable(true);
                 // A human turns around the vertical axis only (yaw).
-                var operation = view.Mode == FurnitureGizmoMode.Rotate ? ImGuizmoOperation.RotateY : ImGuizmoOperation.Translate;
+                var operation = GizmoModes.Operation(view.Mode, canRotate: true);
                 var changed = ImGuizmo.Manipulate(
                     ref cameraView.M11, ref cameraProjection.M11, operation, ImGuizmoMode.World, ref matrix.M11);
                 var inUse = ImGuizmo.IsUsing();

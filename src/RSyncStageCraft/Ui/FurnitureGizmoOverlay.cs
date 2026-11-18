@@ -114,9 +114,7 @@ internal sealed unsafe class FurnitureGizmoOverlay
                 if (light is not null)
                     DrawRangeOutline(camera, position, light.Range);
 
-                var operation = view.Mode == FurnitureGizmoMode.Rotate && light is null
-                    ? ImGuizmoOperation.RotateY
-                    : ImGuizmoOperation.Translate;
+                var operation = GizmoModes.Operation(view.Mode, canRotate: light is null);
                 var changed = ImGuizmo.Manipulate(
                     ref cameraView.M11, ref cameraProjection.M11, operation, ImGuizmoMode.World, ref matrix.M11);
                 var inUse = ImGuizmo.IsUsing();

@@ -771,6 +771,34 @@ public sealed class HumanActorsIntegrationTests : IDisposable
     }
 
     [Fact]
+    public void AGizmoMoveAndTurnTakesThePositionAndTheHeading()
+    {
+        // UI 2: the combined mode for humans; a ring that only jittered keeps the facing.
+        var state = Human(PlayerA, TestLocations.SharedScene, yaw: 0f);
+        var fixture = new GizmoFixture(state);
+        fixture.Gizmo.SetMode(FurnitureGizmoMode.MoveAndTurn);
+
+        fixture.Gizmo.BeginDrag(state);
+        var tilted = Quaternion.CreateFromAxisAngle(Vector3.UnitY, 1f) * Quaternion.CreateFromAxisAngle(Vector3.UnitX, 0.3f);
+        fixture.Gizmo.Drag(new Vector3(2, 2, 3), tilted);
+        fixture.Gizmo.EndDrag();
+
+        var sent = Assert.Single(fixture.Sent);
+        Assert.Equal(new Vector3(2, 2, 3), sent.Position);
+        Assert.Equal(ActorLocalObjectHost.YawOf(Quaternion.Normalize(tilted)), sent.Yaw, 5);
+
+        var still = Human(PlayerA, TestLocations.SharedScene, yaw: 0f);
+        var other = new GizmoFixture(still);
+        other.Gizmo.SetMode(FurnitureGizmoMode.MoveAndTurn);
+        other.Gizmo.BeginDrag(still);
+        other.Gizmo.Drag(new Vector3(2, 2, 3), Quaternion.CreateFromAxisAngle(Vector3.UnitY, 1e-6f));
+        other.Gizmo.EndDrag();
+        var moved = Assert.Single(other.Sent);
+        Assert.Equal(new Vector3(2, 2, 3), moved.Position);
+        Assert.Equal(0f, moved.Yaw);
+    }
+
+    [Fact]
     public void AClickARefusalAndAConnectionChangeSendNothingFurther()
     {
         var state = Human(PlayerA, TestLocations.SharedScene, yaw: 0.25f);

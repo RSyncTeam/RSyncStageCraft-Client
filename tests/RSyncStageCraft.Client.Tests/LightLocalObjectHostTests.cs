@@ -720,6 +720,24 @@ public sealed class LightGizmoControllerTests
         Assert.Equal(new LightPointPatch(new Vector3State(4, 0, 1), null, null, null), update.Patch);
     }
 
+    [Fact]
+    public void MoveAndTurnStillOnlyMovesALight()
+    {
+        // UI 2: lights stay movement-only in the combined mode too.
+        var fixture = new Fixture();
+        var light = fixture.Spawn();
+        fixture.Gizmo.Select(light.ObjectId);
+        fixture.Gizmo.SetMode(FurnitureGizmoMode.MoveAndTurn);
+
+        fixture.Gizmo.BeginDrag(light);
+        fixture.Gizmo.Drag(new Vector3(4, 0, 1), Quaternion.CreateFromAxisAngle(Vector3.UnitY, 1f));
+        fixture.Gizmo.EndDrag();
+        fixture.Gizmo.Pump();
+
+        var update = Assert.IsType<UpdateObjectRequest>(Assert.Single(fixture.Sent));
+        Assert.Equal(new LightPointPatch(new Vector3State(4, 0, 1), null, null, null), update.Patch);
+    }
+
     private static ObjectMutationCompletion Completion(LightState updated)
     {
         var completion = new ObjectMutationCompletion(Guid.NewGuid(), ObjectMutationCompletionKind.Update, false,

@@ -18,6 +18,10 @@ namespace RSyncStageCraft.Ui;
 /// Lists are virtualized: only visible rows and their icons are drawn. The
 /// main window draws the connection and location banner, clears the
 /// selection when the tab is left, and lists what is not drawn in Scene here.
+/// UI 2: the placed furniture and lights and the selected one's properties
+/// come first, then Place light, then the catalogue (search, filters,
+/// results and Place where I stand) under an initially collapsed Catalogue
+/// header. Scene here draws the same editor through <see cref="DrawSelectedHere"/>.
 /// </summary>
 internal sealed class FurnitureWindow
 {
@@ -60,25 +64,54 @@ internal sealed class FurnitureWindow
     {
         var connected = connection.Service.Status.IsConnected;
         var here = location()?.Scene;
+        DrawMessages();
+
+        ImGui.Spacing();
+        ImGui.Separator();
+        DrawPlaced(connected, here);
+        ImGui.Spacing();
+        DrawPlaceLight(connected, here);
+        ImGui.Spacing();
+        ImGui.Separator();
+        // Initially collapsed (ImGui keeps it open or closed for the session once toggled).
+        if (ImGui.CollapsingHeader("Catalogue##furniture-catalogue"))
+            DrawCatalogue(connected, here);
+        DrawNotDrawnLink();
+    }
+
+    /// <summary>
+    /// UI 2: Scene here's editor for the selected furniture item or light at
+    /// this place, the same one this tab draws. False when none here is selected.
+    /// </summary>
+    internal bool DrawSelectedHere()
+    {
+        if (location()?.Scene is not { } place || connection.Gizmo.View.Selected is not { } chosen)
+            return false;
+        var selected = connection.Runtime.DesiredLocalObjects()
+            .FirstOrDefault(state => state is FurnitureState or LightState && state.Location == place && state.ObjectId == chosen);
+        if (selected is null)
+            return false;
+        var connected = connection.Service.Status.IsConnected;
+        DrawMessages();
+        if (selected is LightState light)
+            DrawLightProperties(connected, light, connection.Gizmo.View, pose());
+        else
+            DrawProperties(connected, (FurnitureState)selected, connection.Gizmo.View, pose());
+        return true;
+    }
+
+    private void DrawMessages()
+    {
         if (Volatile.Read(ref pending) > 0)
             ImGui.TextDisabled("Sending...");
         if (message is { } text)
             ImGui.TextWrapped(text);
-
-        ImGui.Spacing();
-        ImGui.Separator();
-        DrawCatalogue(connected, here);
-        ImGui.Spacing();
-        ImGui.Separator();
-        DrawPlaced(connected, here);
-        DrawNotDrawnLink();
     }
 
     // ---- Catalogue -------------------------------------------------------
 
     private void DrawCatalogue(bool connected, SceneLocation? here)
     {
-        ImGui.TextUnformatted("Catalogue");
         ImGui.SetNextItemWidth(240);
         ImGui.InputTextWithHint("##furniture-search", "Filter by name (optional)", ref search, 64);
         ImGui.SameLine();
@@ -127,8 +160,7 @@ internal sealed class FurnitureWindow
     {
         if (browser.Selected is not { } selected || selectedSupport is null)
         {
-            ImGui.TextDisabled("Select an item to place it, or place a light.");
-            DrawPlaceLight(connected, here);
+            ImGui.TextDisabled("Select an item to place it.");
             return;
         }
 
@@ -156,8 +188,6 @@ internal sealed class FurnitureWindow
         }
         if (blocked is not null && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(blocked);
-        ImGui.SameLine();
-        DrawPlaceLight(connected, here);
         if (!selectedSupport.IsSupported)
             ImGui.TextDisabled("Only single-model items can be shared in this version.");
     }
@@ -568,19 +598,7 @@ internal sealed class FurnitureWindow
     {
         ImGui.TextUnformatted("Gizmo:");
         ImGui.SameLine();
-        if (canRotate)
-        {
-            if (ImGui.RadioButton("Move", gizmo.Mode == FurnitureGizmoMode.Move))
-                connection.Gizmo.SetMode(FurnitureGizmoMode.Move);
-            ImGui.SameLine();
-            if (ImGui.RadioButton("Rotate", gizmo.Mode == FurnitureGizmoMode.Rotate))
-                connection.Gizmo.SetMode(FurnitureGizmoMode.Rotate);
-        }
-        else
-        {
-            // A point light has no rotation: its gizmo always moves it.
-            ImGui.RadioButton("Move", true);
-        }
+        GizmoModes.Radios(gizmo.Mode, connection.Gizmo.SetMode, canRotate);
         ImGui.SameLine();
         ImGui.TextDisabled(gizmo.Phase switch
         {

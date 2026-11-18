@@ -101,9 +101,16 @@ internal sealed class MainWindowNavigation
         select(null);
     }
 
-    /// <summary>The gizmo is drawn only on Furniture &amp; lights and Actors, while the window is open.</summary>
+    /// <summary>
+    /// The gizmo is drawn only on Scene here (UI 2: it edits in place), Furniture &amp; lights and Actors,
+    /// while the window is open.
+    /// </summary>
     internal bool GizmoVisible(bool windowOpen) =>
-        windowOpen && Current is MainTab.FurnitureAndLights or MainTab.Actors;
+        windowOpen && Current is MainTab.SceneHere or MainTab.FurnitureAndLights or MainTab.Actors;
+
+    /// <summary>UI 2: the human gizmo, on Scene here and Actors only (the tabs that edit humans).</summary>
+    internal bool HumanGizmoVisible(bool windowOpen) =>
+        windowOpen && Current is MainTab.SceneHere or MainTab.Actors;
 }
 
 /// <summary>The one action a banner offers.</summary>

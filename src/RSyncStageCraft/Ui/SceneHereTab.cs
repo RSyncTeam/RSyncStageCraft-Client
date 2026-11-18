@@ -10,8 +10,11 @@ namespace RSyncStageCraft.Ui;
 /// <summary>
 /// Scene here: an overview of the shared objects at the player's
 /// place, with who placed or owns each, and the one combined list of objects
-/// not drawn on this client. Selecting a row opens the object in its own tab.
-/// It only reads state; Retry all scene objects is the existing action.
+/// not drawn on this client. Retry all scene objects is the existing action.
+/// UI 2: selecting a row selects the object here (the same gizmo selection
+/// its own tab uses) and draws that tab's existing editor and gizmo below
+/// the list, with the same ownership rules; Open in its tab still switches
+/// to the object's own tab.
 /// </summary>
 internal sealed class SceneHereTab
 {
@@ -24,12 +27,17 @@ internal sealed class SceneHereTab
     private readonly PluginConnection connection;
     private readonly Func<ClientPlace?> location;
     private readonly MainWindowNavigation navigation;
+    private readonly FurnitureWindow furniture;
+    private readonly ActorWindow actors;
 
-    internal SceneHereTab(PluginConnection connection, Func<ClientPlace?> location, MainWindowNavigation navigation)
+    internal SceneHereTab(PluginConnection connection, Func<ClientPlace?> location, MainWindowNavigation navigation,
+        FurnitureWindow furniture, ActorWindow actors)
     {
         this.connection = connection;
         this.location = location;
         this.navigation = navigation;
+        this.furniture = furniture;
+        this.actors = actors;
     }
 
     internal void Draw()
@@ -59,10 +67,62 @@ internal sealed class SceneHereTab
                 connection.HumanLooks.NameOf)).ToArray();
 #endif
             ImGui.TextDisabled(SceneHere.Counts(rows, ActorCapacityPolicy.ActiveMaximumActorsPerScene));
+            // A selection that is no longer here is dropped (the human's own rule runs in its editor).
+            if (connection.Gizmo.View.Selected is { } chosen && rows.All(row => row.ObjectId != chosen))
+                connection.Gizmo.Select(null);
             DrawRows(rows);
+            DrawEditor(rows);
         }
         DrawNotDrawn();
     }
+
+    /// <summary>The selected object, here or in Debug the selected human.</summary>
+    private RscObjectId? Selected()
+    {
+#if RSC_DEVELOPMENT
+        if (connection.HumanGizmo?.View.Selected is { } human)
+            return human;
+#endif
+        return connection.Gizmo.View.Selected;
+    }
+
+    /// <summary>
+    /// The same selection path as each tab's rows: the furniture and actor
+    /// gizmo selection (a human is taken over by the human gizmo in its
+    /// editor, as when Scene here opened the Actors tab).
+    /// </summary>
+    private void Select(RscObjectId? objectId)
+    {
+        connection.Gizmo.Select(objectId);
+#if RSC_DEVELOPMENT
+        connection.HumanGizmo?.Select(null);
+#endif
+    }
+
+    /// <summary>UI 2: the selected object's existing editor, from its own tab, under the list.</summary>
+    private void DrawEditor(IReadOnlyList<SceneHereRow> rows)
+    {
+        var selected = Selected();
+        var row = rows.FirstOrDefault(candidate => candidate.ObjectId == selected);
+        ImGui.Spacing();
+        if (row is null)
+        {
+            ImGui.TextDisabled("Select an object above to edit it here.");
+            return;
+        }
+        ImGui.Separator();
+        if (ImGui.SmallButton(OpenInTabLabel))
+            navigation.RequestSelect(row.Tab, row.ObjectId);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Shows this object in its own tab.");
+        using var id = ImRaii.PushId("scene-here-editor");
+        if (row.Tab == MainTab.FurnitureAndLights)
+            furniture.DrawSelectedHere();
+        else
+            actors.DrawSelectedHere();
+    }
+
+    internal const string OpenInTabLabel = "Open in its tab";
 
     private void DrawRows(IReadOnlyList<SceneHereRow> rows)
     {
@@ -79,8 +139,9 @@ internal sealed class SceneHereTab
         {
             var row = rows[index];
             using var id = ImRaii.PushId(row.ObjectId.Value.ToString("N"));
-            if (ImGui.Selectable($"{row.Name}##row", false, ImGuiSelectableFlags.None, new Vector2(0, Row)))
-                navigation.RequestSelect(row.Tab, row.ObjectId);
+            var isSelected = Selected() == row.ObjectId;
+            if (ImGui.Selectable($"{row.Name}##row", isSelected, ImGuiSelectableFlags.None, new Vector2(0, Row)))
+                Select(isSelected ? null : row.ObjectId);
             ImGui.SameLine(KindColumn);
             ImGui.TextDisabled(row.Kind);
             ImGui.SameLine(OwnershipColumn);

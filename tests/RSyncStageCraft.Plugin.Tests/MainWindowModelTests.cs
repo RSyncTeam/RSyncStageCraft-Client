@@ -164,18 +164,21 @@ public sealed class MainWindowModelTests
     }
 
     [Theory]
-    [InlineData("SceneHere", false)]
-    [InlineData("FurnitureAndLights", true)]
-    [InlineData("Actors", true)]
-    [InlineData("Appearances", false)]
-    [InlineData("Settings", false)]
-    public void TheGizmoIsDrawnOnlyOnFurnitureAndActorsWhileTheWindowIsOpen(string tabName, bool shown)
+    [InlineData("SceneHere", true, true)]
+    [InlineData("FurnitureAndLights", true, false)]
+    [InlineData("Actors", true, true)]
+    [InlineData("Appearances", false, false)]
+    [InlineData("Settings", false, false)]
+    public void TheGizmoIsDrawnOnlyOnTheEditingTabsWhileTheWindowIsOpen(string tabName, bool shown, bool humanShown)
     {
+        // UI 2: Scene here edits in place, so it shows the gizmo; the human gizmo stays off Furniture & lights.
         var navigation = new MainWindowNavigation(new Selection().Select);
         navigation.ObserveActive(Enum.Parse<MainTab>(tabName));
 
         Assert.Equal(shown, navigation.GizmoVisible(windowOpen: true));
         Assert.False(navigation.GizmoVisible(windowOpen: false));
+        Assert.Equal(humanShown, navigation.HumanGizmoVisible(windowOpen: true));
+        Assert.False(navigation.HumanGizmoVisible(windowOpen: false));
     }
 
     // ---- Banner ------------------------------------------------------------

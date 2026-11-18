@@ -154,42 +154,20 @@ internal sealed class AppearanceWindow
         ImGui.Spacing();
         ImGui.Separator();
 #if RSC_DEVELOPMENT
-        // UI 1: human looks first (save, upload, then publish and choose in My appearances below),
-        // the older capture last, collapsed, so it is never presented as a full modded look with Customize+.
+        // UI 1: human looks first (save, upload, then publish and choose in My appearances below).
+        // UI 2: the older capture and saved-design controls are not offered in Debug; existing entries
+        // (and Make a copy for others' published ones) are still listed below, unchanged.
         humanLooks.Draw(connection);
         RefreshAfterHumanUpload();
         DrawEntries(authoring, self);
-        ImGui.Spacing();
-        ImGui.Separator();
-        DrawOlderCapture(authoring);
 #else
+        // Release keeps its existing capture controls until their replacement is enabled there.
         DrawCapture(authoring);
         ImGui.Spacing();
         ImGui.Separator();
         DrawEntries(authoring, self);
 #endif
     }
-
-#if RSC_DEVELOPMENT
-    internal const string OlderCaptureTitle = "Other appearance entries (no Customize+, not for human actors)";
-    internal const string OlderCaptureNote =
-        "These are the older appearance entries. Capture my current character reads your Penumbra files and Glamourer state. " +
-        "A saved Glamourer design is captured as Glamourer state only. Neither one includes Customize+, and neither can be placed as a human actor. " +
-        "To place your look in Actors, use Human looks above.";
-
-    /// <summary>UI 1: the existing capture, unchanged, under a collapsed header (kept open while a capture is under review).</summary>
-    private void DrawOlderCapture(AppearanceAuthoring authoring)
-    {
-        if (plan is not null)
-            ImGui.SetNextItemOpen(true, ImGuiCond.Always);
-        if (!ImGui.CollapsingHeader(OlderCaptureTitle + "##appearance-older"))
-            return;
-        ImGui.PushTextWrapPos(0f);
-        ImGui.TextDisabled(OlderCaptureNote);
-        ImGui.PopTextWrapPos();
-        DrawCapture(authoring);
-    }
-#endif
 
 #if RSC_DEVELOPMENT
     /// <summary>

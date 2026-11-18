@@ -32,6 +32,15 @@ namespace RSyncStageCraft.Ui;
 /// collapsed. Selection, ownership, edit, gizmo and placement paths are the
 /// existing ones.
 /// </para>
+/// <para>
+/// UI 2: a status dot before each actor's name (the hosts' own per-object
+/// status, the reason on hover and under the selected heading); the selected
+/// actor's heading names it with its catalogue id, Apply, Reset, Move to me
+/// and Delete stay under it and the detailed controls are in a collapsed
+/// Details section; Delete asks for Confirm delete; Place actor here sits
+/// under the search, above the results. Scene here draws the same editor
+/// through <see cref="DrawSelectedHere"/>.
+/// </para>
 /// </summary>
 internal sealed class ActorWindow
 {
@@ -48,6 +57,7 @@ internal sealed class ActorWindow
     private readonly Func<ClientPlace?> location;
     private readonly Func<PlayerPose?> pose;
     private readonly ActorDraft draft = new();
+    private readonly ActorDeleteConfirmation deletion = new();
     private string search = string.Empty;
     private string appliedSearch = string.Empty;
     private ActorCatalogEntry[] rows;
@@ -80,13 +90,7 @@ internal sealed class ActorWindow
 #if RSC_DEVELOPMENT
         humans.Begin();
 #endif
-        if (Volatile.Read(ref pending) > 0)
-            ImGui.TextDisabled("Sending...");
-        if (message is { } text)
-            ImGui.TextWrapped(text);
-#if RSC_DEVELOPMENT
-        humans.DrawStatus();
-#endif
+        DrawMessages();
 
         ImGui.Spacing();
         ImGui.Separator();
@@ -103,6 +107,62 @@ internal sealed class ActorWindow
             DrawCatalogue(connected, here);
         DrawNotDrawnLink();
     }
+
+    /// <summary>
+    /// UI 2: Scene here's editor for the selected actor at this place (a
+    /// non-human, or in Debug a human), the same one this tab draws, with the
+    /// same ownership rule. False when no actor here is selected.
+    /// </summary>
+    internal bool DrawSelectedHere()
+    {
+        var connected = connection.Service.Status.IsConnected;
+        if (location()?.Scene is not { } place)
+            return false;
+#if RSC_DEVELOPMENT
+        // Scene here is drawn instead of this tab, so the human gizmo's pump runs here then (still once per frame).
+        humans.Begin();
+        IReadOnlyList<HumanActorState> humanRows = humans.Available ? humans.Here(place) : Array.Empty<HumanActorState>();
+        humans.SyncSelection(humanRows);
+        var anyHuman = humans.Selected(humanRows) is not null;
+#else
+        var anyHuman = false;
+#endif
+        var placed = ActorsAt(place);
+        if (!anyHuman && placed.All(actor => actor.ObjectId != connection.Gizmo.View.Selected))
+        {
+            deletion.Disarm();
+            return false;
+        }
+        DrawMessages();
+#if RSC_DEVELOPMENT
+        return DrawSelection(connected, place, placed, humanRows, pose());
+#else
+        return DrawSelection(connected, place, placed, pose());
+#endif
+    }
+
+    private void DrawMessages()
+    {
+        if (Volatile.Read(ref pending) > 0)
+            ImGui.TextDisabled("Sending...");
+        if (message is { } text)
+            ImGui.TextWrapped(text);
+#if RSC_DEVELOPMENT
+        humans.DrawStatus();
+#endif
+    }
+
+    private ActorState[] ActorsAt(SceneLocation place) => connection.Runtime.DesiredLocalObjects()
+        .OfType<ActorState>()
+        .Where(actor => actor.Location == place)
+        .OrderBy(actor => actor.ObjectId.Value)
+        .ToArray();
+
+    /// <summary>UI 2: this client's status dot for one non-human.</summary>
+    private ActorDot DotOf(ActorState actor) => ActorStatusDots.ForNonHuman(
+        connection.Objects.IsDrawn(actor.ObjectId),
+        ActorStatusDots.ReportFor(connection.Objects.Actors?.Unsupported, actor.ObjectId),
+        ActorNotices.Hidden(connection.CurrentSuppression));
 
 #if RSC_DEVELOPMENT
     /// <summary>I1: the creatures at this place, for the coexistence checks (the shared limit of actors).</summary>
@@ -142,6 +202,10 @@ internal sealed class ActorWindow
         if (targetMessage is { } note)
             ImGui.TextColored(Waiting, note);
 
+        // UI 2: the selected creature and Place actor here directly under the search, above the results.
+        DrawCatalogueSelection(connected, here);
+
+        ImGui.Spacing();
         ImGui.TextDisabled(rows.Length == 1 ? "1 creature" : $"{rows.Length} creatures");
         using (var list = ImRaii.Child("##actor-catalogue", new Vector2(-1, 200), true))
         {
@@ -162,20 +226,24 @@ internal sealed class ActorWindow
                 });
             }
         }
+    }
 
+    private void DrawCatalogueSelection(bool connected, SceneLocation? here)
+    {
         if (selectedBase is not { } baseId)
         {
-            ImGui.TextDisabled("Select a creature to place it.");
+            ImGui.TextDisabled("Selected: none. Select a creature below to place it.");
             return;
         }
         var resolved = connection.ActorResolver.Resolve(baseId);
         if (resolved.Plan is not { } chosen)
         {
+            ImGui.TextUnformatted($"Selected: #{baseId}");
             ImGui.TextColored(Bad, resolved.NotDrawnReason ?? ActorAppearanceResolver.UnknownCreature);
             return;
         }
         var name = connection.ActorCatalog.TryGet(baseId, out var entry) ? entry.DisplayName : chosen.KindName;
-        ImGui.TextUnformatted(name);
+        ImGui.TextUnformatted($"Selected: {name} (#{baseId})");
         ImGui.TextDisabled($"{chosen.KindName} · {chosen.ModelCode} · shared as #{baseId}");
 
         var blocked = PlaceBlock.Reason(connected, here is not null && pose() is not null, null,
@@ -214,12 +282,7 @@ internal sealed class ActorWindow
             return;
         }
 
-        var placed = connection.Runtime.DesiredLocalObjects()
-            .OfType<ActorState>()
-            .Where(actor => actor.Location == place)
-            .OrderBy(actor => actor.ObjectId.Value)
-            .ToArray();
-        var self = connection.Service.SelfUserId;
+        var placed = ActorsAt(place);
 #if RSC_DEVELOPMENT
         var humansHere = humans.Here(here);
         // Rows and the selected human only with the human host composed (as before); the count is the scene's either way.
@@ -240,16 +303,20 @@ internal sealed class ActorWindow
             connection.Runtime.DesiredLocalObjects().OfType<ActorState>().Any(actor => actor.ObjectId == chosen))
             connection.Gizmo.Select(null);
 #if RSC_DEVELOPMENT
-        var lines = humanRows.Count * 2 + placed.Length;
+        var lines = humanRows.Count + placed.Length;
 #else
         var lines = placed.Length;
 #endif
         if (lines == 0)
+        {
+            deletion.Disarm();
             return;
+        }
 
         var player = pose();
-        // Every row fits: at most one human (two lines) and the rest of the actor limit.
-        var height = Math.Min(lines, ActorCapacityPolicy.ActiveMaximumActorsPerScene + 1) * (PlacedRow + ImGui.GetStyle().ItemSpacing.Y) +
+        var self = connection.Service.SelfUserId;
+        // Every row fits: one line per actor (UI 2: a human's status is its dot), up to the actor limit.
+        var height = Math.Min(lines, ActorCapacityPolicy.ActiveMaximumActorsPerScene) * (PlacedRow + ImGui.GetStyle().ItemSpacing.Y) +
             ImGui.GetStyle().WindowPadding.Y * 2;
         using (var list = ImRaii.Child("##actor-placed", new Vector2(-1, height), true))
         {
@@ -266,6 +333,7 @@ internal sealed class ActorWindow
                         ? $"facing {ActorDraft.FacingOf(actor):0} deg"
                         : $"{Vector3.Distance(player.Position, PositionOf(actor)):0.0} y away";
                     var owner = IsMine(actor, self) ? "yours" : $"owned by {OwnerLabel(actor)}";
+                    ActorStatusDots.Draw(DotOf(actor), PlacedRow);
                     if (ImGui.Selectable($"{NameOf(actor)}##row", isSelected, ImGuiSelectableFlags.None,
                             new Vector2(0, PlacedRow)))
                     {
@@ -281,97 +349,131 @@ internal sealed class ActorWindow
         }
 
         ImGui.Spacing();
+#if RSC_DEVELOPMENT
+        var shown = DrawSelection(connected, place, placed, humanRows, player);
+#else
+        var shown = DrawSelection(connected, place, placed, player);
+#endif
+        if (!shown)
+            ImGui.TextDisabled("Select an actor above to edit it.");
+    }
+
+    /// <summary>
+    /// The selected actor's part (this tab and Scene here): the selected
+    /// human's first, as its rows come first (both may be selected, as before:
+    /// each part is drawn); another owner's actor is read-only. False when no
+    /// actor is selected.
+    /// </summary>
+#if RSC_DEVELOPMENT
+    private bool DrawSelection(bool connected, SceneLocation place, ActorState[] placed, IReadOnlyList<HumanActorState> humanRows, PlayerPose? player)
+#else
+    private bool DrawSelection(bool connected, SceneLocation place, ActorState[] placed, PlayerPose? player)
+#endif
+    {
+        var gizmo = connection.Gizmo.View;
+        var self = connection.Service.SelfUserId;
         var humanShown = false;
 #if RSC_DEVELOPMENT
-        // The selected human's part first, as its rows come first (both may be selected, as before: each part is drawn).
-        humanShown = humans.DrawSelected(connected, humanRows, player);
+        humanShown = humans.DrawSelected(connected, humanRows, player, place);
 #endif
         var selected = placed.FirstOrDefault(actor => actor.ObjectId == gizmo.Selected);
+        // UI 2: a pending Confirm delete is only for the selected actor in this scene.
+        deletion.Sync(selected?.ObjectId, place);
         if (selected is null)
-        {
-            if (!humanShown)
-                ImGui.TextDisabled("Select an actor above to edit it.");
-            return;
-        }
+            return humanShown;
         if (humanShown)
             ImGui.Spacing();
         if (!IsMine(selected, self))
         {
-            ImGui.TextUnformatted(NameOf(selected));
+            DrawHeading(selected);
             ImGui.TextDisabled($"Owned by {OwnerLabel(selected)}: read-only (only its owner can change it).");
-            return;
+            return true;
         }
-        DrawProperties(connected, selected, gizmo, player);
-        using (ImRaii.PushId("controls-" + selected.ObjectId.Value.ToString("N")))
-            DrawControls(connected, selected);
+        DrawProperties(connected, place, selected, gizmo, player);
+        return true;
+    }
+
+    /// <summary>UI 2: the selected actor's heading: its dot, name and catalogue id, then the dot's reason.</summary>
+    private void DrawHeading(ActorState actor)
+    {
+        var dot = DotOf(actor);
+        ActorStatusDots.Draw(dot, ImGui.GetTextLineHeight());
+        ImGui.TextUnformatted($"{NameOf(actor)} (#{actor.BNpcBaseId})");
+        ActorStatusDots.DrawReason(dot);
     }
 
     /// <summary>
-    /// The selected own actor: the gizmo (Move; Rotate turns the facing only),
-    /// the typed X/Y/Z, Facing and Scale as one draft (Apply sends exactly one
-    /// update from the shown revision and locks editing until the server's
-    /// event; Reset shows the shared values again), Move to me and Delete.
+    /// The selected own actor. UI 2: the heading (name and catalogue id),
+    /// then Apply, Reset, Move to me and Delete (Confirm delete), outside the
+    /// collapse; the collapsed Details hold the kind and model, the gizmo
+    /// (Move and turn, Move, Rotate), the typed X/Y/Z, Facing and Scale and
+    /// the controls. The draft is unchanged: Apply sends exactly one update
+    /// from the shown revision and locks editing until the server's event;
+    /// Reset shows the shared values again.
     /// </summary>
-    private void DrawProperties(bool connected, ActorState actor, FurnitureGizmoView gizmo, PlayerPose? player)
+    private void DrawProperties(bool connected, SceneLocation place, ActorState actor, FurnitureGizmoView gizmo, PlayerPose? player)
     {
-        ImGui.TextUnformatted("Actor properties");
-        ImGui.TextUnformatted(NameOf(actor));
-        if (connection.ActorResolver.Resolve(actor.BNpcBaseId).Plan is { } plan)
-            ImGui.TextDisabled($"{plan.KindName} · {plan.ModelCode} · #{actor.BNpcBaseId}");
-        else
-            ImGui.TextDisabled($"#{actor.BNpcBaseId}");
-
+        DrawHeading(actor);
         using var id = ImRaii.PushId(actor.ObjectId.Value.ToString("N"));
-        DrawGizmoControls(gizmo);
 
         var locked = !connected || !gizmo.CanEdit || Volatile.Read(ref pending) > 0;
         if (draft.ObjectId != actor.ObjectId)
             draftMessage = null;
         draft.Sync(actor, locked);
-        using var disabled = ImRaii.Disabled(locked);
 
-        var position = draft.Position;
-        float x = position.X, y = position.Y, z = position.Z, facing = draft.Facing, scale = draft.Scale;
-        ImGui.TextUnformatted("Position");
-        ScrubControls.Position("actor-position", ref x, ref y, ref z, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
-        ImGui.TextUnformatted("Facing (degrees)");
-        ScrubControls.Facing("actor", ref facing, 100f);
-        ImGui.TextUnformatted("Scale");
-        ImGui.SameLine(110);
-        ScrubControls.Value("actor-scale", ref scale, ScrubControls.FacingColor, 110f, 0.05f, "%.3f",
-            $"Scale ({ActorLimits.MinimumScale} to {ActorLimits.MaximumScale})");
-        if (!locked)
-            draft.Edit(new Vector3(x, y, z), facing, scale);
-
-        if (ImGui.Button("Apply"))
-            ApplyDraft();
-        ImGui.SameLine();
-        using (ImRaii.Disabled(!draft.IsDirty))
+        using (ImRaii.Disabled(locked))
         {
-            if (ImGui.Button("Reset"))
+            if (ImGui.Button("Apply"))
+                ApplyDraft();
+            ImGui.SameLine();
+            using (ImRaii.Disabled(!draft.IsDirty))
             {
-                draft.Reset();
-                draftMessage = null;
+                if (ImGui.Button("Reset"))
+                {
+                    draft.Reset();
+                    draftMessage = null;
+                }
             }
+            if (player is not null)
+            {
+                ImGui.SameLine();
+                if (ImGui.Button("Move to me"))
+                    Send(connection.Editor.SetActorTransformAsync(actor, new ActorTransformPatch(
+                            new Vector3State(player.Position.X, player.Position.Y, player.Position.Z), null, null)),
+                        "Moved the actor.");
+            }
+            ImGui.SameLine();
+            if (deletion.Draw(actor.ObjectId, place))
+                Send(connection.Editor.DeleteAsync(actor), "Deleted the actor.");
         }
         if (draft.IsDirty)
-        {
-            ImGui.SameLine();
             ImGui.TextDisabled("Not applied yet.");
-        }
         if (draftMessage is { } note)
             ImGui.TextColored(Waiting, note);
 
-        if (player is not null)
+        // Initially collapsed (ImGui keeps it open or closed for the session once toggled).
+        if (!ImGui.CollapsingHeader("Details##actor-details"))
+            return;
+        if (connection.ActorResolver.Resolve(actor.BNpcBaseId).Plan is { } plan)
+            ImGui.TextDisabled($"{plan.KindName} · {plan.ModelCode} · #{actor.BNpcBaseId}");
+        DrawGizmoControls(gizmo);
+        using (ImRaii.Disabled(locked))
         {
-            if (ImGui.Button("Move to me"))
-                Send(connection.Editor.SetActorTransformAsync(actor, new ActorTransformPatch(
-                        new Vector3State(player.Position.X, player.Position.Y, player.Position.Z), null, null)),
-                    "Moved the actor.");
-            ImGui.SameLine();
+            var position = draft.Position;
+            float x = position.X, y = position.Y, z = position.Z, facing = draft.Facing, scale = draft.Scale;
+            ImGui.TextUnformatted("Position");
+            ScrubControls.Position("actor-position", ref x, ref y, ref z, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
+            ImGui.TextUnformatted("Facing (degrees)");
+            ScrubControls.Facing("actor", ref facing, 100f);
+            ImGui.TextUnformatted("Scale");
+            ImGui.SameLine(110);
+            ScrubControls.Value("actor-scale", ref scale, ScrubControls.FacingColor, 110f, 0.05f, "%.3f",
+                $"Scale ({ActorLimits.MinimumScale} to {ActorLimits.MaximumScale})");
+            if (!locked)
+                draft.Edit(new Vector3(x, y, z), facing, scale);
         }
-        if (ImGui.Button("Delete"))
-            Send(connection.Editor.DeleteAsync(actor), "Deleted the actor.");
+        using (ImRaii.PushId("controls"))
+            DrawControls(connected, actor);
     }
 
     // The row's ActionTimeline key from this client's game data, or its number.
@@ -458,11 +560,7 @@ internal sealed class ActorWindow
     {
         ImGui.TextUnformatted("Gizmo:");
         ImGui.SameLine();
-        if (ImGui.RadioButton("Move", gizmo.Mode == FurnitureGizmoMode.Move))
-            connection.Gizmo.SetMode(FurnitureGizmoMode.Move);
-        ImGui.SameLine();
-        if (ImGui.RadioButton("Rotate", gizmo.Mode == FurnitureGizmoMode.Rotate))
-            connection.Gizmo.SetMode(FurnitureGizmoMode.Rotate);
+        GizmoModes.Radios(gizmo.Mode, connection.Gizmo.SetMode, canRotate: true);
         ImGui.SameLine();
         ImGui.TextDisabled(gizmo.Phase switch
         {

@@ -961,7 +961,7 @@ public sealed class ReleaseDebugSeparationTests
     }
 
     [Fact]
-    public void TheActorsTabComposesOneActorsHereListThenPlaceAHumanThenTheCollapsedNonHumanBrowser()
+    public void TheActorsTabComposesOneActorsHereListThenHumanActorsThenTheCollapsedNonHumanBrowser()
     {
         // UI 1: the creature browser is drawn only under the Non-Human header (both builds).
         const string actors = "RSyncStageCraft.Ui.ActorWindow";
@@ -972,12 +972,17 @@ public sealed class ReleaseDebugSeparationTests
             caller => caller.Type == actors && caller.Name == "Draw");
         Assert.Contains(Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.ActorsHereCounts" && target.Name == "Text"),
             caller => caller.Type == actors && caller.Name == "DrawPlaced");
+        // UI 2: the selected actor's part is one method, drawn by this tab and by Scene here.
+        foreach (var caller in new[] { "DrawPlaced", "DrawSelectedHere" })
+            Assert.Contains(Plugin.Callers(target => target.Type == actors && target.Name == "DrawSelection"),
+                method => method.Type == actors && method.Name == caller);
         // The old separate human section is gone; its parts are drawn by the Actors tab (Debug only).
         Assert.False(Plugin.HasMethod("RSyncStageCraft.Ui.HumanActorsSection", "Draw"));
         if (!DebugBuild()) return;
         const string section = "RSyncStageCraft.Ui.HumanActorsSection";
         foreach (var (part, caller) in new[] { ("Begin", "Draw"), ("DrawStatus", "Draw"), ("DrawPlace", "Draw"),
-                     ("SyncSelection", "DrawPlaced"), ("DrawRows", "DrawPlaced"), ("DrawSelected", "DrawPlaced") })
+                     ("SyncSelection", "DrawPlaced"), ("DrawRows", "DrawPlaced"), ("DrawSelected", "DrawSelection"),
+                     ("Begin", "DrawSelectedHere"), ("SyncSelection", "DrawSelectedHere") })
             Assert.Contains(Plugin.Callers(target => target.Type == section && target.Name == part),
                 method => method.Type == actors && method.Name == caller);
         // In the Actors tab the human gizmo's pump is called from Begin only (the overlay keeps its own call).
@@ -986,6 +991,67 @@ public sealed class ReleaseDebugSeparationTests
             Plugin.ReferenceCallers(target => target.Type == HumanPuppetNamespace + "HumanGizmoController" && target.Name == "Pump")
                 .Where(method => method.Type.StartsWith(section, StringComparison.Ordinal) || method.Type.StartsWith(actors, StringComparison.Ordinal))
                 .Distinct().ToArray());
+    }
+
+    [Fact]
+    public void SceneHereEditsInPlaceWithTheTabsOwnEditorsAndTheFurnitureCatalogueIsCollapsedBelowThePlacedObjects()
+    {
+        // UI 2 item 1: Scene here draws the furniture and actor tabs' own editors; Open in its tab keeps the tab switch.
+        const string scene = "RSyncStageCraft.Ui.SceneHereTab";
+        const string furniture = "RSyncStageCraft.Ui.FurnitureWindow";
+        const string actors = "RSyncStageCraft.Ui.ActorWindow";
+        Assert.Contains(Plugin.Callers(target => target.Type == furniture && target.Name == "DrawSelectedHere"),
+            caller => caller.Type == scene && caller.Name == "DrawEditor");
+        Assert.Contains(Plugin.Callers(target => target.Type == actors && target.Name == "DrawSelectedHere"),
+            caller => caller.Type == scene && caller.Name == "DrawEditor");
+        Assert.Contains(Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.MainWindowNavigation" && target.Name == "RequestSelect"),
+            caller => caller.Type == scene && caller.Name == "DrawEditor");
+        // A row click selects in place: the editor's button is Scene here's only tab switch.
+        Assert.All(Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.MainWindowNavigation" && target.Name == "RequestSelect")
+                .Where(caller => caller.Type.StartsWith(scene, StringComparison.Ordinal)),
+            caller => Assert.Equal(new MethodName(scene, "DrawEditor"), caller));
+        foreach (var (target, caller) in new[] { ("DrawProperties", "DrawSelectedHere"), ("DrawLightProperties", "DrawSelectedHere"),
+                     ("DrawProperties", "DrawPlaced"), ("DrawLightProperties", "DrawPlaced") })
+            Assert.Contains(Plugin.Callers(method => method.Type == furniture && method.Name == target),
+                method => method.Type == furniture && method.Name == caller);
+        Assert.True(Plugin.UserStrings.Contains("Open in its tab"));
+        // UI 2 item 2: the catalogue is under a header, and Place light is drawn by the tab itself, not by the catalogue's selection.
+        Assert.Contains(Plugin.ReferenceCallers(target => target.Type == "Dalamud.Bindings.ImGui.ImGui" && target.Name == "CollapsingHeader"),
+            caller => caller.Type == furniture && caller.Name == "Draw");
+        Assert.Equal(new[] { new MethodName(furniture, "Draw") },
+            Plugin.Callers(target => target.Type == furniture && target.Name == "DrawCatalogue").Distinct().ToArray());
+        Assert.Equal(new[] { new MethodName(furniture, "Draw") },
+            Plugin.Callers(target => target.Type == furniture && target.Name == "DrawPlaceLight").Distinct().ToArray());
+        // UI 2 item 8: Place actor here is drawn by the catalogue before its results.
+        Assert.Contains(Plugin.Callers(target => target.Type == actors && target.Name == "DrawCatalogueSelection"),
+            caller => caller.Type == actors && caller.Name == "DrawCatalogue");
+    }
+
+    [Fact]
+    public void ActorDeletionTakesTwoClicksInEveryOwnActorEditor()
+    {
+        // UI 2 item 7: the existing delete sends sit behind Confirm delete; only the owner's own editor draws it.
+        const string confirmation = "RSyncStageCraft.Ui.ActorDeleteConfirmation";
+        Assert.True(Plugin.UserStrings.Contains("Confirm delete"));
+        Assert.Contains(Plugin.Callers(target => target.Type == confirmation && target.Name == "Draw"),
+            caller => caller.Type == "RSyncStageCraft.Ui.ActorWindow" && caller.Name == "DrawProperties");
+        if (!DebugBuild()) return;
+        Assert.Contains(Plugin.Callers(target => target.Type == confirmation && target.Name == "Draw"),
+            caller => caller.Type == "RSyncStageCraft.Ui.HumanActorsSection" && caller.Name == "DrawProperties");
+    }
+
+    [Fact]
+    public void SaveAndListAreAllowedWhileConnectedButTheLocalTestSpawnIsNot()
+    {
+        // UI 2 item 3: capture and list use the game-state checks only; the local test spawn keeps the server-session refusal.
+        if (!DebugBuild()) return;
+        Assert.Equal(new[] { new MethodName(Hv5RunType, "SpawnSceneExit") },
+            Plugin.Callers(target => target.Type == Hv5RunType && target.Name == "SceneExit").Distinct().ToArray());
+        var capture = Plugin.Callers(target => target.Type == Hv5RunType && target.Name == "CaptureSceneExit").ToArray();
+        Assert.Contains(capture, caller => caller.Type == Hv5RunType && caller.Name == "Run");
+        Assert.Contains(capture, caller => caller.Type == Hv5RunType && caller.Name == "ReadOnFramework");
+        Assert.Contains(Plugin.Callers(target => target.Type == Hv5RunType && target.Name == "SpawnSceneExit"),
+            caller => caller.Type == Hv5RunType && caller.Name == "Run");
     }
 
     [Fact]

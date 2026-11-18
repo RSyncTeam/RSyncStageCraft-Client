@@ -11,6 +11,12 @@ public enum FurnitureGizmoMode
     Move,
     /// <summary>Turn around the vertical (Y) axis only.</summary>
     Rotate,
+    /// <summary>
+    /// UI 2: the movement arrows and the facing ring together. A drag moves or
+    /// turns (one handle at a time); each part changes only when the gizmo
+    /// really changed it. A point light still only moves.
+    /// </summary>
+    MoveAndTurn,
 }
 
 public enum FurnitureGizmoPhase
@@ -193,7 +199,7 @@ public sealed class FurnitureGizmoController
     /// <summary>
     /// The gizmo's current transform. Only the part the mode allows is used:
     /// Move keeps the rotation, Rotate keeps the position and takes only the
-    /// heading. Invalid values are ignored.
+    /// heading, MoveAndTurn takes the position and the heading. Invalid values are ignored.
     /// </summary>
     public void Drag(Vector3 position, Quaternion rotation)
     {
@@ -213,6 +219,12 @@ public sealed class FurnitureGizmoController
                     return;
                 nextPosition = position;
                 nextRotation = startRotation;
+            }
+            else if (mode == FurnitureGizmoMode.MoveAndTurn)
+            {
+                if (!FurnitureTransforms.IsValidPosition(position) || !FurnitureTransforms.TryNormalize(rotation, out var turned))
+                    return;
+                (nextPosition, nextRotation) = FurnitureTransforms.MoveAndTurn(startPosition, startRotation, position, turned);
             }
             else
             {

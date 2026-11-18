@@ -249,7 +249,9 @@ internal sealed class HumanCatalogueRun
             log("RSC HV-5 refused: a shared human is followed or its files are held; spawn after it is gone.");
             return;
         }
-        if ((spawnStep ? SpawnSceneExit() : SceneExit()) is { } exit)
+        // UI 2: capture and list are local and may run while connected (CaptureSceneExit); the local test spawn keeps
+        // the disconnected-only rule (SpawnSceneExit, through SceneExit).
+        if ((spawnStep ? SpawnSceneExit() : CaptureSceneExit()) is { } exit)
         {
             log($"RSC HV-5 refused: {exit}.");
             return;
@@ -427,7 +429,7 @@ internal sealed class HumanCatalogueRun
             return HumanCatalogueReadResult.Refused("the plugin is unloading");
         try
         {
-            if (SceneExit() is { } exit)
+            if (CaptureSceneExit() is { } exit)
                 return HumanCatalogueReadResult.Refused(exit);
             if (appearance.PenumbraState() != AppearanceApiState.Ready)
                 return HumanCatalogueReadResult.Refused("Penumbra is not available");
@@ -575,7 +577,17 @@ internal sealed class HumanCatalogueRun
         }
     }
 
-    /// <summary>Null while a capture may read; otherwise why not. Total.</summary>
+    /// <summary>
+    /// UI 2: the local capture's and list's scene checks. The game-state checks
+    /// (logged in, no GPose, cutscene or loading screen) are kept; an RSC server
+    /// session no longer refuses them (owner request of 2026-11-18). Capture
+    /// still refuses while a human is shown or prepared or stored files are held
+    /// (checked in Run), and still re-checks the player around every read. Both
+    /// stay local: nothing is uploaded or published. Total.
+    /// </summary>
+    private string? CaptureSceneExit() => GameStateExit();
+
+    /// <summary>Null while the local test spawn may run (with <see cref="SpawnSceneExit"/>); otherwise why not. Total.</summary>
     private string? SceneExit()
     {
         if (GameStateExit() is { } exit)

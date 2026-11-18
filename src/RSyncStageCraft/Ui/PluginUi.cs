@@ -67,14 +67,17 @@ internal sealed class PluginUi : IDisposable
 #else
         navigation = new MainWindowNavigation(connection.Gizmo.Select);
 #endif
+        // UI 2: Scene here draws the furniture and actor tabs' own editors.
+        var furnitureWindow = new FurnitureWindow(connection, new FurnitureIcons(textures), location, pose);
+        var actorWindow = new ActorWindow(connection, location, pose);
         mainWindow = new PluginMainWindow(
             status,
             connection,
             location,
             navigation,
-            new SceneHereTab(connection, location, navigation),
-            new FurnitureWindow(connection, new FurnitureIcons(textures), location, pose),
-            new ActorWindow(connection, location, pose),
+            new SceneHereTab(connection, location, navigation, furnitureWindow, actorWindow),
+            furnitureWindow,
+            actorWindow,
             new AppearanceWindow(connection, () =>
             {
                 // The buttons follow the last plugin status observation
@@ -85,7 +88,7 @@ internal sealed class PluginUi : IDisposable
             }, log));
         gizmoOverlay = new FurnitureGizmoOverlay(connection, () => navigation.GizmoVisible(mainWindow.IsOpen));
 #if RSC_DEVELOPMENT
-        humanGizmoOverlay = new HumanGizmoOverlay(connection, () => navigation.GizmoVisible(mainWindow.IsOpen) && navigation.Current == MainTab.Actors);
+        humanGizmoOverlay = new HumanGizmoOverlay(connection, () => navigation.HumanGizmoVisible(mainWindow.IsOpen));
 #endif
         loadingIndicator = new FurnitureLoadingIndicator(connection, location);
         dependencyChanges = new DependencyChangeRefreshGate(observations);
