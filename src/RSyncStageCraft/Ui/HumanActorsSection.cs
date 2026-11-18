@@ -145,9 +145,18 @@ internal sealed class HumanActorsSection
             gizmo.Select(null);
     }
 
-    /// <summary>UI 2 r1: the human gizmo's selection-change path for Confirm delete (see <see cref="ActorWindow.ObserveSelection"/>).</summary>
-    internal void ObserveSelection(SceneLocation? scene) =>
-        deletion.ObserveSelection(connection.HumanGizmo?.View.Selected, scene);
+    /// <summary>
+    /// UI 2 r1: the human gizmo's selection-change path for Confirm delete
+    /// (see <see cref="ActorWindow.ObserveSelection"/>). UI 2 r2: an armed
+    /// human that is no longer among this scene's humans (the same snapshot
+    /// the rows read) also disarms it.
+    /// </summary>
+    internal void ObserveSelection(SceneLocation? scene)
+    {
+        var selected = connection.HumanGizmo?.View.Selected;
+        deletion.ObserveSelection(selected, scene,
+            deletion.Armed is null || (selected is { } id && Here(scene).Any(human => human.ObjectId == id)));
+    }
 
     /// <summary>UI 2: the selected human among these rows, if any (the human gizmo's selection).</summary>
     internal HumanActorState? Selected(IReadOnlyList<HumanActorState> humans) =>

@@ -1040,12 +1040,17 @@ public sealed class ReleaseDebugSeparationTests
             caller => caller.Type == "RSyncStageCraft.Ui.PluginUi" && caller.Name == "Draw");
         Assert.Contains(Plugin.Callers(target => target.Type == confirmation && target.Name == "ObserveSelection"),
             caller => caller.Type == "RSyncStageCraft.Ui.ActorWindow" && caller.Name == "ObserveSelection");
+        // UI 2 r2: the observation checks the target against this scene's desired actors (a removed target disarms).
+        Assert.Contains(Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.ActorWindow" && target.Name == "NonHumanHere"),
+            caller => caller.Type == "RSyncStageCraft.Ui.ActorWindow" && caller.Name == "ObserveSelection");
         if (!DebugBuild()) return;
         Assert.Contains(Plugin.Callers(target => target.Type == confirmation && target.Name == "Draw"),
             caller => caller.Type == "RSyncStageCraft.Ui.HumanActorsSection" && caller.Name == "DrawProperties");
         Assert.Contains(Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.HumanActorsSection" && target.Name == "ObserveSelection"),
             caller => caller.Type == "RSyncStageCraft.Ui.ActorWindow" && caller.Name == "ObserveSelection");
         Assert.Contains(Plugin.Callers(target => target.Type == confirmation && target.Name == "ObserveSelection"),
+            caller => caller.Type == "RSyncStageCraft.Ui.HumanActorsSection" && caller.Name == "ObserveSelection");
+        Assert.Contains(Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.HumanActorsSection" && target.Name == "Here"),
             caller => caller.Type == "RSyncStageCraft.Ui.HumanActorsSection" && caller.Name == "ObserveSelection");
     }
 

@@ -106,6 +106,9 @@ internal static class ActorStatusDots
 /// <see cref="ObserveSelection"/>, whether or not the editor is drawn, so a
 /// selection change made while the editor is hidden (Scene here selecting
 /// furniture, a deselect) disarms it before the actor is shown again.
+/// UI 2 r2: the observation also disarms when the armed target is no longer
+/// in the current scene's snapshot, even while the cached selection id is
+/// unchanged (the actor was removed while its editor was hidden).
 /// </summary>
 internal sealed class ActorDeleteConfirmation
 {
@@ -131,11 +134,13 @@ internal sealed class ActorDeleteConfirmation
     /// <summary>
     /// The selection-change path, every frame from the plugin's draw (not
     /// only while the editor is drawn): any change of this gizmo's selection
-    /// or of the scene since the last frame disarms.
+    /// or of the scene since the last frame disarms, and so does a selected
+    /// target that is not in the current scene's snapshot
+    /// (<paramref name="targetHere"/> false).
     /// </summary>
-    internal void ObserveSelection(RscObjectId? selected, SceneLocation? scene)
+    internal void ObserveSelection(RscObjectId? selected, SceneLocation? scene, bool targetHere)
     {
-        if (selected != observed || scene != observedScene)
+        if (selected != observed || scene != observedScene || !targetHere)
             Disarm();
         observed = selected;
         observedScene = scene;

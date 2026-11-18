@@ -99,13 +99,13 @@ public sealed class ActorEditingTests
         foreach (RscObjectId? other in new RscObjectId?[] { furniture, null })
         {
             var deletion = new ActorDeleteConfirmation();
-            deletion.ObserveSelection(First, Here);
+            deletion.ObserveSelection(First, Here, targetHere: true);
             deletion.Arm(First, Here);
-            deletion.ObserveSelection(First, Here);
+            deletion.ObserveSelection(First, Here, targetHere: true);
             Assert.Equal(First, deletion.Armed);
 
-            deletion.ObserveSelection(other, Here);
-            deletion.ObserveSelection(First, Here);
+            deletion.ObserveSelection(other, Here, targetHere: true);
+            deletion.ObserveSelection(First, Here, targetHere: true);
             Assert.Null(deletion.Armed);
             // The editor is drawn again for the same actor: it offers Delete, not Confirm delete.
             deletion.Sync(First, Here);
@@ -114,11 +114,30 @@ public sealed class ActorEditingTests
     }
 
     [Fact]
+    public void ARemovedTargetDisarmsConfirmDeleteWhileTheCachedSelectionIsUnchanged()
+    {
+        // UI 2 r2 regression: the actor (human or non-human) is removed while its editor is hidden; the gizmo's cached
+        // id stays the same, and only the scene snapshot no longer holds it.
+        var deletion = new ActorDeleteConfirmation();
+        deletion.ObserveSelection(First, Here, targetHere: true);
+        deletion.Arm(First, Here);
+        deletion.ObserveSelection(First, Here, targetHere: true);
+        Assert.Equal(First, deletion.Armed);
+
+        deletion.ObserveSelection(First, Here, targetHere: false);
+        Assert.Null(deletion.Armed);
+        // A same-id actor shown again later starts from Delete, not Confirm delete.
+        deletion.ObserveSelection(First, Here, targetHere: true);
+        deletion.Sync(First, Here);
+        Assert.Null(deletion.Armed);
+    }
+
+    [Fact]
     public void ASceneChangeAloneDisarmsConfirmDeleteThroughTheObservation()
     {
         var deletion = new ActorDeleteConfirmation();
         deletion.Arm(First, Here);
-        deletion.ObserveSelection(First, Elsewhere);
+        deletion.ObserveSelection(First, Elsewhere, targetHere: true);
         Assert.Null(deletion.Armed);
     }
 }

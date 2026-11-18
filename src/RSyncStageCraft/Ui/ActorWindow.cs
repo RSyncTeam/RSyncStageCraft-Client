@@ -144,16 +144,24 @@ internal sealed class ActorWindow
     /// <summary>
     /// UI 2 r1: every frame, from the plugin's draw whether or not any editor
     /// is drawn: a selection or scene change disarms Confirm delete (the
-    /// non-human's and, in Debug, the human's).
+    /// non-human's and, in Debug, the human's). UI 2 r2: so does an armed
+    /// target that is no longer in this scene's desired actors (checked only
+    /// while armed).
     /// </summary>
     internal void ObserveSelection()
     {
         var scene = location()?.Scene;
-        deletion.ObserveSelection(connection.Gizmo.View.Selected, scene);
+        var selected = connection.Gizmo.View.Selected;
+        deletion.ObserveSelection(selected, scene, deletion.Armed is null || NonHumanHere(selected, scene));
 #if RSC_DEVELOPMENT
         humans.ObserveSelection(scene);
 #endif
     }
+
+    /// <summary>UI 2 r2: whether this id is a desired non-human of this scene (the same snapshot the list reads).</summary>
+    private bool NonHumanHere(RscObjectId? objectId, SceneLocation? scene) =>
+        objectId is { } id && scene is { } place &&
+        connection.Runtime.DesiredLocalObjects().OfType<ActorState>().Any(actor => actor.ObjectId == id && actor.Location == place);
 
     private void DrawMessages()
     {
