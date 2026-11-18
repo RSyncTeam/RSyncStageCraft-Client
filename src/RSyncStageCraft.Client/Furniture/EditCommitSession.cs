@@ -86,7 +86,7 @@ public sealed class EditCommitSession
     public bool IsOpen => open is not null;
 
     /// <summary>The field being edited, while an edit is open.</summary>
-    public string? Field => field;
+    public string? Field => this.field;
 
     /// <summary>
     /// Once per frame, before any editor is drawn, with the selected object's
