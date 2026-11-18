@@ -16,15 +16,21 @@ public readonly record struct EditContext(
     ObjectRevision Revision);
 
 /// <summary>
-/// One frame of an editor's fields, read after they were drawn: a value
-/// changed, Escape was pressed, any item is still active (typing, dragging,
-/// a colour picker), and the pointer is over a scrub field.
+/// UI 3 r2: one frame of an editor's own fields, read after they were drawn:
+/// the field whose value changed (if any), the fields still active (typing,
+/// dragging, a colour picker held), the fields under the pointer, and whether
+/// Escape was pressed. Field ids are the editor's own; other controls never
+/// appear here.
 /// </summary>
-public readonly record struct EditSignals(bool Changed, bool Escape, bool Interacting, bool Hovering);
+public readonly record struct EditSignals(
+    string? Changed,
+    IReadOnlyCollection<string> Active,
+    IReadOnlyCollection<string> Hovered,
+    bool Escape);
 
 public enum EditDecision
 {
-    /// <summary>Nothing to do this frame.</summary>
+    /// <summary>Nothing to send this frame.</summary>
     None,
     /// <summary>The edit is complete: send exactly one update through the existing apply path.</summary>
     Commit,
@@ -33,73 +39,114 @@ public enum EditDecision
 }
 
 /// <summary>
-/// UI 3 r1: apply-on-release for one editor's fields, replacing Apply and
-/// Reset. An edit opens on the first change and records its
-/// <see cref="EditContext"/>. Cancellation always comes before completion,
-/// in this order: unload (<see cref="Close"/>), a connection or session
-/// change, a selection or scene change, a history clear or a newer revision
-/// of the object (<see cref="Observe"/>, called every frame even while the
-/// editor is hidden), then Escape. Only then is the edit complete: when no
-/// item is active any more (Enter, Tab, clicking away, releasing a bar or
-/// scrub drag) and, after a mouse-wheel change, once the pointer has left the
-/// field. Completion never relies on ImGui's deactivated-after-edit flag.
-/// This type sends nothing; the caller makes the one apply call on
-/// <see cref="EditDecision.Commit"/>.
+/// The result of one frame: what to do, and whether this frame's changed
+/// value belongs to the edit (only then does the caller put it in its draft).
+/// </summary>
+public readonly record struct EditStep(EditDecision Decision, bool ApplyChange)
+{
+    public static readonly EditStep Nothing = new(EditDecision.None, false);
+    public static readonly EditStep Cancelled = new(EditDecision.Discard, false);
+}
+
+/// <summary>
+/// UI 3 r1 and r2: apply-on-release for one editor's fields, replacing Apply
+/// and Reset. An edit opens on the first change of one field and records that
+/// field and its <see cref="EditContext"/>.
+/// <para>
+/// Cancellation always comes before completion: unload (<see cref="Close"/>);
+/// an editor that was not drawn (hidden, collapsed, closed, another tab, or
+/// locked) since the last <see cref="Observe"/>; a connection or session
+/// change, a selection or scene change, a history clear or a newer revision of
+/// the object; then Escape. <see cref="Observe"/> runs once per frame before
+/// any editor is drawn, so an edit never survives a frame in which its
+/// editor did not run, and Escape is read in every frame the edit can commit.
+/// </para>
+/// <para>
+/// Completion is the edited field's own: it is complete when that field is no
+/// longer active (Enter, Tab, clicking away, releasing its drag) and, after a
+/// mouse-wheel change, once the pointer has left that field. Another field
+/// becoming active (Tab) does not hold it back, and a change in another field
+/// is never merged into it: that change is dropped from the draft until the
+/// committed update is answered. ImGui's deactivated-after-edit flag and
+/// "any item active" are not used. This type sends nothing.
+/// </para>
 /// </summary>
 public sealed class EditCommitSession
 {
     private EditContext? open;
+    private string? field;
     private bool wheel;
+    private bool stepped;
 
     public bool IsOpen => open is not null;
 
+    /// <summary>The field being edited, while an edit is open.</summary>
+    public string? Field => field;
+
     /// <summary>
-    /// Every frame, with the selected object's current context (null when
-    /// nothing is selected, not connected or unloading). True when an open
-    /// edit was cancelled: the caller resets its draft. Sends nothing.
+    /// Once per frame, before any editor is drawn, with the selected object's
+    /// current context (null when nothing is selected, not connected or
+    /// unloading). True when an open edit was cancelled, because its editor
+    /// was not drawn in the previous frame or its context changed: the caller
+    /// resets its draft. Sends nothing.
     /// </summary>
     public bool Observe(EditContext? current)
     {
-        if (open is not { } started || current == started)
+        var drawn = stepped;
+        stepped = false;
+        if (open is not { } started || (drawn && current == started))
             return false;
         Close();
         return true;
     }
 
-    /// <summary>After the editor's fields were drawn this frame.</summary>
-    public EditDecision Step(EditContext current, EditSignals signals)
+    /// <summary>After the editor's fields were drawn, in every frame the editor is drawn and unlocked.</summary>
+    public EditStep Step(EditContext current, EditSignals signals)
     {
-        if (Observe(current))
-            return EditDecision.Discard;
-        if (open is null)
-        {
-            if (!signals.Changed)
-                return EditDecision.None;
-            if (signals.Escape)
-                return EditDecision.Discard;
-            open = current;
-            wheel = !signals.Interacting;
-        }
-        else if (signals.Changed && !signals.Interacting)
-        {
-            wheel = true;
-        }
-
-        if (signals.Escape)
+        ArgumentNullException.ThrowIfNull(signals.Active);
+        ArgumentNullException.ThrowIfNull(signals.Hovered);
+        stepped = true;
+        if (open is { } started && current != started)
         {
             Close();
-            return EditDecision.Discard;
+            return EditStep.Cancelled;
         }
-        if (signals.Interacting || (wheel && signals.Hovering))
-            return EditDecision.None;
+
+        bool apply;
+        if (open is null)
+        {
+            if (signals.Changed is not { } changed)
+                return EditStep.Nothing;
+            if (signals.Escape)
+                return EditStep.Cancelled;
+            open = current;
+            field = changed;
+            wheel = !signals.Active.Contains(changed);
+            apply = true;
+        }
+        else
+        {
+            if (signals.Escape)
+            {
+                Close();
+                return EditStep.Cancelled;
+            }
+            apply = signals.Changed == field;
+            if (apply && !signals.Active.Contains(field!))
+                wheel = true;
+        }
+
+        if (signals.Active.Contains(field!) || (wheel && signals.Hovered.Contains(field!)))
+            return new(EditDecision.None, apply);
         Close();
-        return EditDecision.Commit;
+        return new(EditDecision.Commit, apply);
     }
 
     /// <summary>Drops an open edit (unload, or the edit was just sent). Sends nothing.</summary>
     public void Close()
     {
         open = null;
+        field = null;
         wheel = false;
     }
 }

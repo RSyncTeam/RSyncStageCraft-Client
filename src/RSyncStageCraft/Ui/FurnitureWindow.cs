@@ -121,7 +121,8 @@ internal sealed class FurnitureWindow
         deletion.ObserveSelection(selected, scene, deletion.Armed is null || PlacedHere(selected, scene));
         // UI 3 r1: before any commit, even while the editor is hidden: a selection, scene, connection,
         // session or history change, or a newer revision of the item, cancels an open field edit.
-        if (edits.IsOpen && edits.Observe(EditControls.ContextOf(connection, SelectedHere(selected, scene), scene)))
+        // UI 3 r2: every frame, so an edit whose editor was not drawn (another tab, closed, locked) is discarded too.
+        if (edits.Observe(EditControls.ContextOf(connection, SelectedHere(selected, scene), scene)))
             ResetDrafts();
     }
 
@@ -398,14 +399,19 @@ internal sealed class FurnitureWindow
 
         // Scrubbing, scrolling or typing changes only the local draft until the edit is finished.
         float x = draft.X, y = draft.Y, z = draft.Z, facing = draft.Facing;
+        EditControls.BeginFields();
         ImGui.TextUnformatted("Position");
-        var changed = ScrubControls.Position("position", ref x, ref y, ref z, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
+        ScrubControls.Position("position", ref x, ref y, ref z, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
         ImGui.TextUnformatted("Facing (degrees)");
-        changed |= ScrubControls.FacingBar("transform", ref facing, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
+        ScrubControls.FacingBar("transform", ref facing, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
         if (!locked)
         {
-            draft.Edit(x, y, z, facing);
-            StepEdit(furniture, scene, changed, CommitDraft);
+            // UI 3 r2: only the edited field's own change goes into the draft; its own completion commits it.
+            var step = StepEdit(furniture, scene, EditControls.EndFields());
+            if (step.ApplyChange)
+                draft.Edit(x, y, z, facing);
+            if (step.Decision == EditDecision.Commit)
+                CommitDraft();
         }
         ImGui.TextDisabled(EditControls.EditHint);
         if (draftMessage is { } note)
@@ -415,27 +421,26 @@ internal sealed class FurnitureWindow
     }
 
     /// <summary>
-    /// UI 3 r1: after the fields were drawn: cancellation first (context,
-    /// then Escape), then completion, which makes the one apply call.
+    /// UI 3 r1 and r2: after the fields were drawn: cancellation first
+    /// (context, then Escape), then the edited field's completion. The caller
+    /// puts the change in its draft only when it belongs to the edit, then
+    /// makes the one apply call on Commit.
     /// </summary>
-    private void StepEdit(AuthoritativeObjectState state, SceneLocation? scene, bool changed, Action commit)
+    private EditStep StepEdit(AuthoritativeObjectState state, SceneLocation? scene, EditSignals signals)
     {
         if (EditControls.ContextOf(connection, state, scene) is not { } context)
         {
             if (edits.IsOpen)
                 DiscardEdits();
-            return;
+            return EditStep.Nothing;
         }
-        switch (edits.Step(context, EditControls.Signals(changed)))
+        var step = edits.Step(context, signals);
+        if (step.Decision == EditDecision.Discard)
         {
-            case EditDecision.Commit:
-                commit();
-                break;
-            case EditDecision.Discard:
-                ResetDrafts();
-                draftMessage = null;
-                break;
+            ResetDrafts();
+            draftMessage = null;
         }
+        return step;
     }
 
     /// <summary>
@@ -494,30 +499,37 @@ internal sealed class FurnitureWindow
         // Scrubbing, scrolling, picking or typing changes only the local draft.
         var draftPosition = lightDraft.Position;
         float x = draftPosition.X, y = draftPosition.Y, z = draftPosition.Z;
+        EditControls.BeginFields();
         ImGui.TextUnformatted("Position");
-        var changed = ScrubControls.Position("light-position", ref x, ref y, ref z, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
+        ScrubControls.Position("light-position", ref x, ref y, ref z, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
 
         var color = new Vector3(lightDraft.Color.R, lightDraft.Color.G, lightDraft.Color.B);
         ImGui.TextUnformatted("Colour");
         ImGui.SetNextItemWidth(MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
-        changed |= ImGui.ColorEdit3("##light-colour", ref color,
+        var colourChanged = ImGui.ColorEdit3("##light-colour", ref color,
             ImGuiColorEditFlags.Float | ImGuiColorEditFlags.DisplayRgb | ImGuiColorEditFlags.InputRgb);
+        // UI 3 r2: the colour picker opens a popup; while the mouse is held there, the colour edit is still going.
+        EditControls.RecordField("light-colour", colourChanged,
+            ImGui.IsItemActive() || ImGui.IsMouseDown(ImGuiMouseButton.Left), ImGui.IsItemHovered());
 
         float intensity = lightDraft.Intensity, range = lightDraft.Range;
         ImGui.TextUnformatted("Brightness");
         ImGui.SameLine(110);
-        changed |= ScrubControls.Value("light-brightness", ref intensity, ScrubControls.FacingColor, 110f, 0.05f, "%.2f",
+        ScrubControls.Value("light-brightness", ref intensity, ScrubControls.FacingColor, 110f, 0.05f, "%.2f",
             $"Brightness ({LightLimits.MinimumIntensity} to {LightLimits.MaximumIntensity})");
         ImGui.TextUnformatted("Range");
         ImGui.SameLine(110);
-        changed |= ScrubControls.Value("light-range", ref range, ScrubControls.FacingColor, 110f, 0.5f, "%.2f",
+        ScrubControls.Value("light-range", ref range, ScrubControls.FacingColor, 110f, 0.5f, "%.2f",
             $"Range in yalms ({LightLimits.MinimumRange} to {LightLimits.MaximumRange})");
         ImGui.SameLine();
         ImGui.TextDisabled("yalms");
         if (!locked)
         {
-            lightDraft.Edit(new Vector3(x, y, z), new LightColor(color.X, color.Y, color.Z), intensity, range);
-            StepEdit(light, scene, changed, CommitLightDraft);
+            var step = StepEdit(light, scene, EditControls.EndFields());
+            if (step.ApplyChange)
+                lightDraft.Edit(new Vector3(x, y, z), new LightColor(color.X, color.Y, color.Z), intensity, range);
+            if (step.Decision == EditDecision.Commit)
+                CommitLightDraft();
         }
         ImGui.TextDisabled(EditControls.EditHint);
         if (draftMessage is { } note)

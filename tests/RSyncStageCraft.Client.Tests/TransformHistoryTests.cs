@@ -248,35 +248,80 @@ public sealed class TransformHistoryTests
     }
 }
 
-/// <summary>UI 3 r1: cancellation before commit for apply-on-release (pure; it never sends).</summary>
+/// <summary>UI 3 r1 and r2: cancellation before commit, and per-field completion (pure; it never sends).</summary>
 public sealed class EditCommitSessionTests
 {
+    private const string X = "position-x";
+    private const string Y = "position-y";
     private static readonly EditContext Here = new(new RscObjectId(Guid.NewGuid()), TestLocations.Default, 1, 1, new ObjectRevision(3));
 
-    private static EditSignals Typing => new(Changed: true, Escape: false, Interacting: true, Hovering: true);
-    private static EditSignals Idle => new(Changed: false, Escape: false, Interacting: false, Hovering: false);
+    private static EditSignals Frame(string? changed = null, string[]? active = null, string[]? hovered = null, bool escape = false) =>
+        new(changed, active ?? [], hovered ?? [], escape);
+
+    /// <summary>One drawn frame: the per-frame observation, then the editor's step.</summary>
+    private static EditStep Drawn(EditCommitSession session, EditSignals signals, EditContext? context = null)
+    {
+        session.Observe(context ?? Here);
+        return session.Step(context ?? Here, signals);
+    }
 
     [Fact]
     public void EscapeCancelsAndNothingIsCommitted()
     {
         var session = new EditCommitSession();
-        Assert.Equal(EditDecision.None, session.Step(Here, Typing));
+        Assert.Equal(new EditStep(EditDecision.None, true), Drawn(session, Frame(X, active: [X])));
 
-        // Escape in the same frame the field deactivated, with a change reported.
-        Assert.Equal(EditDecision.Discard, session.Step(Here, new EditSignals(true, true, false, false)));
+        // Escape in the frame the field deactivated, with its reverted value reported as a change.
+        Assert.Equal(EditStep.Cancelled, Drawn(session, Frame(X, escape: true)));
         Assert.False(session.IsOpen);
-        Assert.Equal(EditDecision.None, session.Step(Here, Idle));
+        Assert.Equal(EditStep.Nothing, Drawn(session, Frame()));
+
+        // Escape with the first change never opens an edit.
+        Assert.Equal(EditStep.Cancelled, Drawn(session, Frame(X, active: [X], escape: true)));
+        Assert.False(session.IsOpen);
+    }
+
+    [Fact]
+    public void TabFromXToYCommitsXAloneOnceAndYIsItsOwnEdit()
+    {
+        var session = new EditCommitSession();
+        Assert.Equal(new EditStep(EditDecision.None, true), Drawn(session, Frame(X, active: [X])));
+        Assert.Equal(X, session.Field);
+
+        // Tab: X is no longer active and Y is. X is complete although another field is active.
+        Assert.Equal(new EditStep(EditDecision.Commit, true), Drawn(session, Frame(active: [Y])));
+        Assert.False(session.IsOpen);
+
+        // Y's own edit opens and commits separately, exactly once.
+        Assert.Equal(new EditStep(EditDecision.None, true), Drawn(session, Frame(Y, active: [Y])));
+        Assert.Equal(Y, session.Field);
+        Assert.Equal(new EditStep(EditDecision.Commit, true), Drawn(session, Frame()));
+        Assert.Equal(EditStep.Nothing, Drawn(session, Frame()));
+    }
+
+    [Fact]
+    public void AnotherFieldsChangeIsNeverMergedIntoTheOpenEdit()
+    {
+        var session = new EditCommitSession();
+        Drawn(session, Frame(X, active: [X]));
+
+        // While X is still being edited, a change reported for Y is not put in the draft.
+        Assert.Equal(new EditStep(EditDecision.None, false), Drawn(session, Frame(Y, active: [X])));
+        Assert.Equal(X, session.Field);
+
+        // X completes in a frame where Y changed: X commits without Y's change.
+        Assert.Equal(new EditStep(EditDecision.Commit, false), Drawn(session, Frame(Y, hovered: [Y])));
     }
 
     [Fact]
     public void ASelectionChangeCancelsEvenWhenTheSameFrameLooksFinished()
     {
         var session = new EditCommitSession();
-        session.Step(Here, Typing);
+        Drawn(session, Frame(X, active: [X]));
 
         var other = Here with { ObjectId = new RscObjectId(Guid.NewGuid()) };
-        Assert.Equal(EditDecision.Discard, session.Step(other, new EditSignals(true, false, false, false)));
-        Assert.Equal(EditDecision.None, session.Step(other, Idle));
+        Assert.Equal(EditStep.Cancelled, session.Step(other, Frame(X)));
+        Assert.Equal(EditStep.Nothing, Drawn(session, Frame(), other));
     }
 
     [Theory]
@@ -289,7 +334,7 @@ public sealed class EditCommitSessionTests
     public void AnyContextChangeObservedWhileHiddenCancels(string change)
     {
         var session = new EditCommitSession();
-        session.Step(Here, Typing);
+        Drawn(session, Frame(X, active: [X]));
 
         EditContext? current = change switch
         {
@@ -304,56 +349,79 @@ public sealed class EditCommitSessionTests
         Assert.True(session.Observe(current));
         Assert.False(session.IsOpen);
         // Back in the original context, nothing is left to commit.
-        Assert.Equal(EditDecision.None, session.Step(Here, Idle));
+        Assert.Equal(EditStep.Nothing, session.Step(Here, Frame()));
+    }
+
+    [Fact]
+    public void AnEditWhoseEditorIsNotDrawnIsDiscardedAndNeverCommittedLater()
+    {
+        // Another tab, collapsed Details, a closed window or a locked editor: the editor's step does not run.
+        var session = new EditCommitSession();
+        Assert.Equal(new EditStep(EditDecision.None, true), Drawn(session, Frame(X, active: [X])));
+
+        // The next frame begins normally, but its editor is not drawn (no step)...
+        Assert.False(session.Observe(Here));
+        Assert.True(session.IsOpen);
+        // ...so the following frame's observation finds that and discards the edit.
+        Assert.True(session.Observe(Here));
+        Assert.False(session.IsOpen);
+        // Still not drawn: nothing more to cancel.
+        Assert.False(session.Observe(Here));
+
+        // Returning to the editor in the same context: the old draft is never committed.
+        Assert.Equal(EditStep.Nothing, session.Step(Here, Frame()));
+        Assert.Equal(EditStep.Nothing, Drawn(session, Frame()));
+    }
+
+    [Fact]
+    public void ADrawnEditorKeepsItsEditAcrossFrames()
+    {
+        var session = new EditCommitSession();
+        for (var frame = 0; frame < 5; frame++)
+            Assert.Equal(new EditStep(EditDecision.None, true), Drawn(session, Frame(X, active: [X])));
+        Assert.True(session.IsOpen);
+        Assert.False(session.Observe(Here));
     }
 
     [Fact]
     public void UnloadDropsAnOpenEdit()
     {
         var session = new EditCommitSession();
-        session.Step(Here, Typing);
+        Drawn(session, Frame(X, active: [X]));
         session.Close();
         Assert.False(session.IsOpen);
-        Assert.Equal(EditDecision.None, session.Step(Here, Idle));
-    }
-
-    [Fact]
-    public void AnUnchangedContextIsNotACancellation()
-    {
-        var session = new EditCommitSession();
-        session.Step(Here, Typing);
-        Assert.False(session.Observe(Here));
-        Assert.True(session.IsOpen);
+        Assert.Equal(EditStep.Nothing, Drawn(session, Frame()));
     }
 
     [Fact]
     public void AFinishedEditCommitsExactlyOnce()
     {
         var session = new EditCommitSession();
-        Assert.Equal(EditDecision.None, session.Step(Here, Typing));
-        Assert.Equal(EditDecision.None, session.Step(Here, Typing with { Changed = false }));
-        Assert.Equal(EditDecision.Commit, session.Step(Here, Idle));
-        Assert.Equal(EditDecision.None, session.Step(Here, Idle));
+        Assert.Equal(new EditStep(EditDecision.None, true), Drawn(session, Frame(X, active: [X])));
+        Assert.Equal(new EditStep(EditDecision.None, false), Drawn(session, Frame(active: [X])));
+        // Enter: X deactivates; its final value may be reported in the same frame and is included.
+        Assert.Equal(new EditStep(EditDecision.Commit, true), Drawn(session, Frame(X)));
+        Assert.Equal(EditStep.Nothing, Drawn(session, Frame()));
     }
 
     [Fact]
-    public void AWheelEditCommitsOnceThePointerLeaves()
+    public void AWheelEditCommitsOnceThePointerLeavesThatField()
     {
         var session = new EditCommitSession();
-        var notch = new EditSignals(Changed: true, Escape: false, Interacting: false, Hovering: true);
-        Assert.Equal(EditDecision.None, session.Step(Here, notch));
-        Assert.Equal(EditDecision.None, session.Step(Here, notch));
-        Assert.Equal(EditDecision.None, session.Step(Here, notch with { Changed = false }));
-        Assert.Equal(EditDecision.Commit, session.Step(Here, Idle));
-        Assert.Equal(EditDecision.None, session.Step(Here, Idle));
+        Assert.Equal(new EditStep(EditDecision.None, true), Drawn(session, Frame(X, hovered: [X])));
+        Assert.Equal(new EditStep(EditDecision.None, true), Drawn(session, Frame(X, hovered: [X])));
+        Assert.Equal(new EditStep(EditDecision.None, false), Drawn(session, Frame(hovered: [X])));
+        // The pointer moved to Y: X is complete.
+        Assert.Equal(new EditStep(EditDecision.Commit, false), Drawn(session, Frame(hovered: [Y])));
+        Assert.Equal(EditStep.Nothing, Drawn(session, Frame()));
     }
 
     [Fact]
     public void NothingOpensWithoutAChange()
     {
         var session = new EditCommitSession();
-        Assert.Equal(EditDecision.None, session.Step(Here, Idle));
-        Assert.Equal(EditDecision.None, session.Step(Here, Typing with { Changed = false }));
+        Assert.Equal(EditStep.Nothing, Drawn(session, Frame()));
+        Assert.Equal(EditStep.Nothing, Drawn(session, Frame(active: [X], hovered: [X])));
         Assert.False(session.IsOpen);
     }
 }

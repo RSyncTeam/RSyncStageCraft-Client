@@ -157,7 +157,8 @@ internal sealed class ActorWindow
         deletion.ObserveSelection(selected, scene, deletion.Armed is null || NonHumanHere(selected, scene));
         // UI 3 r1: before any commit, even while the editor is hidden: a selection, scene, connection,
         // session or history change, or a newer revision of the actor, cancels an open field edit.
-        if (edits.IsOpen && edits.Observe(EditControls.ContextOf(connection, NonHumanStateHere(selected, scene), scene)))
+        // UI 3 r2: every frame, so an edit whose editor was not drawn (another tab, collapsed Details, closed, locked) is discarded too.
+        if (edits.Observe(EditControls.ContextOf(connection, NonHumanStateHere(selected, scene), scene)))
             draft.Reset();
 #if RSC_DEVELOPMENT
         humans.ObserveSelection(scene);
@@ -504,18 +505,23 @@ internal sealed class ActorWindow
         {
             var position = draft.Position;
             float x = position.X, y = position.Y, z = position.Z, facing = draft.Facing, scale = draft.Scale;
+            EditControls.BeginFields();
             ImGui.TextUnformatted("Position");
-            var changed = ScrubControls.Position("actor-position", ref x, ref y, ref z, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
+            ScrubControls.Position("actor-position", ref x, ref y, ref z, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
             ImGui.TextUnformatted("Facing (degrees)");
-            changed |= ScrubControls.FacingBar("actor", ref facing, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
+            ScrubControls.FacingBar("actor", ref facing, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
             // UI 3: a value bar with an exact typed value (no label gap); the draft still validates the bounds.
             ImGui.TextUnformatted("Scale");
-            changed |= ScrubControls.Bar("actor-scale", ref scale, ActorLimits.MinimumScale, ActorLimits.MaximumScale, "%.3f",
+            ScrubControls.Bar("actor-scale", ref scale, ActorLimits.MinimumScale, ActorLimits.MaximumScale, "%.3f",
                 $"Scale ({ActorLimits.MinimumScale} to {ActorLimits.MaximumScale})", MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
             if (!locked)
             {
-                draft.Edit(new Vector3(x, y, z), facing, scale);
-                StepEdit(actor, place, changed);
+                // UI 3 r2: only the edited field's own change goes into the draft; its own completion commits it.
+                var step = StepEdit(actor, place, EditControls.EndFields());
+                if (step.ApplyChange)
+                    draft.Edit(new Vector3(x, y, z), facing, scale);
+                if (step.Decision == EditDecision.Commit)
+                    CommitDraft();
             }
             ImGui.TextDisabled(EditControls.EditHint);
         }
@@ -585,24 +591,21 @@ internal sealed class ActorWindow
     /// UI 3 r1: after the fields were drawn: cancellation first (context,
     /// then Escape), then completion, which makes the one apply call.
     /// </summary>
-    private void StepEdit(ActorState actor, SceneLocation place, bool changed)
+    private EditStep StepEdit(ActorState actor, SceneLocation place, EditSignals signals)
     {
         if (EditControls.ContextOf(connection, actor, place) is not { } context)
         {
             if (edits.IsOpen)
                 DiscardEdits();
-            return;
+            return EditStep.Nothing;
         }
-        switch (edits.Step(context, EditControls.Signals(changed)))
+        var step = edits.Step(context, signals);
+        if (step.Decision == EditDecision.Discard)
         {
-            case EditDecision.Commit:
-                CommitDraft();
-                break;
-            case EditDecision.Discard:
-                draft.Reset();
-                draftMessage = null;
-                break;
+            draft.Reset();
+            draftMessage = null;
         }
+        return step;
     }
 
     /// <summary>UI 3 r1: a finished actor edit: the existing validated draft, then one ApplyActor (origin Edit).</summary>

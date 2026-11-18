@@ -159,7 +159,8 @@ internal sealed class HumanActorsSection
         deletion.ObserveSelection(selected, scene,
             deletion.Armed is null || (selected is { } id && Here(scene).Any(human => human.ObjectId == id)));
         // UI 3 r1: before any commit, even while the editor is hidden (the same rule as the other editors).
-        if (edits.IsOpen && edits.Observe(EditControls.ContextOf(connection,
+        // UI 3 r2: every frame, so an edit whose editor was not drawn (another tab, collapsed Details, closed, locked) is discarded too.
+        if (edits.Observe(EditControls.ContextOf(connection,
                 selected is { } shown ? Here(scene).FirstOrDefault(human => human.ObjectId == shown) : null, scene)))
             draft.Reset();
     }
@@ -291,38 +292,40 @@ internal sealed class HumanActorsSection
         {
             var position = draft.Position;
             float x = position.X, y = position.Y, z = position.Z, facing = draft.Facing;
+            EditControls.BeginFields();
             ImGui.TextUnformatted("Position");
-            var changed = ScrubControls.Position("human-position", ref x, ref y, ref z, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
+            ScrubControls.Position("human-position", ref x, ref y, ref z, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
             ImGui.TextUnformatted("Facing (degrees)");
-            changed |= ScrubControls.FacingBar("human", ref facing, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
+            ScrubControls.FacingBar("human", ref facing, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
             if (!locked)
             {
-                draft.Edit(new Vector3(x, y, z), facing);
-                StepEdit(gizmo, human, place, changed);
+                // UI 3 r2: only the edited field's own change goes into the draft; its own completion commits it.
+                var step = StepEdit(human, place, EditControls.EndFields());
+                if (step.ApplyChange)
+                    draft.Edit(new Vector3(x, y, z), facing);
+                if (step.Decision == EditDecision.Commit)
+                    CommitDraft(gizmo);
             }
             ImGui.TextDisabled(EditControls.EditHint);
         }
     }
 
     /// <summary>UI 3 r1: cancellation first (context, then Escape), then completion, which makes the one apply call.</summary>
-    private void StepEdit(HumanGizmoController gizmo, HumanActorState human, SceneLocation place, bool changed)
+    private EditStep StepEdit(HumanActorState human, SceneLocation place, EditSignals signals)
     {
         if (EditControls.ContextOf(connection, human, place) is not { } context)
         {
             if (edits.IsOpen)
                 DiscardEdits();
-            return;
+            return EditStep.Nothing;
         }
-        switch (edits.Step(context, EditControls.Signals(changed)))
+        var step = edits.Step(context, signals);
+        if (step.Decision == EditDecision.Discard)
         {
-            case EditDecision.Commit:
-                CommitDraft(gizmo);
-                break;
-            case EditDecision.Discard:
-                draft.Reset();
-                draftMessage = null;
-                break;
+            draft.Reset();
+            draftMessage = null;
         }
+        return step;
     }
 
     // UI 3 r1: a finished edit: the existing validated draft, then one update through the gizmo's commit path.

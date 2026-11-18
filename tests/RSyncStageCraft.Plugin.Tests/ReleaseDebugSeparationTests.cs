@@ -1081,6 +1081,7 @@ public sealed class ReleaseDebugSeparationTests
     [Fact]
     public void ApplyAndResetAreReplacedByApplyOnReleaseAndUndoRedoInEveryEditor()
     {
+        // UI 3 r2: each finished field commits once; an editor that is not drawn discards its edit (EditCommitSessionTests).
         // UI 3 r1: no Apply or Reset; Undo and Redo in each action row; finished fields commit through EditCommitSession.
         const string furniture = "RSyncStageCraft.Ui.FurnitureWindow";
         const string actors = "RSyncStageCraft.Ui.ActorWindow";
@@ -1103,7 +1104,18 @@ public sealed class ReleaseDebugSeparationTests
         Assert.Contains(new MethodName(furniture, "StepEdit"), step);
         Assert.Contains(new MethodName(actors, "StepEdit"), step);
         Assert.Contains(Plugin.ReferenceCallers(target => target.Type == "Dalamud.Bindings.ImGui.ImGui" && target.Name == "IsKeyPressed"),
-            caller => caller.Type == "RSyncStageCraft.Ui.EditControls" && caller.Name == "Signals");
+            caller => caller.Type == "RSyncStageCraft.Ui.EditControls" && caller.Name == "EndFields");
+        // UI 3 r2: completion is the edited field's own: each field control records itself, and no UI waits on "any item active".
+        var recorders = Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.EditControls" && target.Name == "RecordField").ToArray();
+        Assert.Contains(new MethodName("RSyncStageCraft.Ui.ScrubControls", "Field"), recorders);
+        Assert.Contains(new MethodName("RSyncStageCraft.Ui.ScrubControls", "Bar"), recorders);
+        Assert.Contains(new MethodName(furniture, "DrawLightProperties"), recorders);
+        Assert.DoesNotContain(Plugin.ReferenceCallers(target => target.Type == "Dalamud.Bindings.ImGui.ImGui" && target.Name == "IsAnyItemActive"),
+            caller => caller.Type.StartsWith("RSyncStageCraft.Ui.", StringComparison.Ordinal));
+        var begin = Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.EditControls" && target.Name == "BeginFields").ToArray();
+        Assert.Contains(new MethodName(furniture, "DrawProperties"), begin);
+        Assert.Contains(new MethodName(furniture, "DrawLightProperties"), begin);
+        Assert.Contains(new MethodName(actors, "DrawProperties"), begin);
         // The history is observed every frame, cleared on unload, and fed only by the controllers' receipts.
         var draw = new MethodName("RSyncStageCraft.Ui.PluginUi", "Draw");
         Assert.Contains(draw, Plugin.ReferenceCallers(target => target.Type == history && target.Name == "ObserveContext"));
@@ -1128,6 +1140,7 @@ public sealed class ReleaseDebugSeparationTests
         Assert.Contains(new MethodName(humans, "DrawProperties"), drawHistory);
         Assert.Contains(new MethodName(humans, "ObserveSelection"), observe);
         Assert.Contains(new MethodName(humans, "StepEdit"), step);
+        Assert.Contains(new MethodName(humans, "DrawProperties"), begin);
         Assert.Contains(Plugin.ReferenceCallers(target => target.Type == HumanPuppetNamespace + "HumanGizmoController" && target.Name == "set_Confirmed"),
             caller => caller.Type == "RSyncStageCraft.PluginConnection" && caller.Name == ".ctor");
     }

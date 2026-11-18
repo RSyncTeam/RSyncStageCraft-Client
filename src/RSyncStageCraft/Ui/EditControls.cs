@@ -28,9 +28,39 @@ internal static class EditControls
             : new EditContext(state.ObjectId, scene, session, connection.History.Generation, state.Revision);
     }
 
-    /// <summary>This frame's field signals, read right after the editor's fields were drawn.</summary>
-    internal static EditSignals Signals(bool changed) =>
-        new(changed, ImGui.IsKeyPressed(ImGuiKey.Escape), ImGui.IsAnyItemActive(), ScrubControls.AnyHovered);
+    // UI 3 r2: the current editor's own fields this frame (ImGui draws on one thread).
+    private static string? changedField;
+    private static readonly HashSet<string> ActiveFields = new(StringComparer.Ordinal);
+    private static readonly HashSet<string> HoveredFields = new(StringComparer.Ordinal);
+
+    /// <summary>UI 3 r2: before an editor draws its fields.</summary>
+    internal static void BeginFields()
+    {
+        changedField = null;
+        ActiveFields.Clear();
+        HoveredFields.Clear();
+    }
+
+    /// <summary>
+    /// UI 3 r2: one of the editor's fields, right after it was drawn: whether
+    /// its value changed, is still being edited, or is under the pointer.
+    /// </summary>
+    internal static void RecordField(string field, bool changed, bool active, bool hovered)
+    {
+        if (changed)
+            changedField ??= field;
+        if (active)
+            ActiveFields.Add(field);
+        if (hovered)
+            HoveredFields.Add(field);
+    }
+
+    /// <summary>
+    /// UI 3 r2: this frame's signals for the editor's own fields, read right
+    /// after they were drawn. Escape is read in every frame an edit can commit.
+    /// </summary>
+    internal static EditSignals EndFields() =>
+        new(changedField, ActiveFields.ToArray(), HoveredFields.ToArray(), ImGui.IsKeyPressed(ImGuiKey.Escape));
 
     /// <summary>
     /// Undo and Redo for the selected object, in its action row. Each is

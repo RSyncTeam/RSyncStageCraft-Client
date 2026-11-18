@@ -69,13 +69,21 @@ internal static class ScrubControls
                 value = shown;
                 changed = true;
             }
-            if (ImGui.IsItemHovered())
+            // UI 3 r2: the bar and its box are one field for apply-on-release.
+            var active = ImGui.IsItemActive();
+            var hovered = ImGui.IsItemHovered();
+            if (hovered)
                 ImGui.SetTooltip($"{tooltip}\nDrag the bar, or type an exact value in the box.");
             ImGui.SameLine();
             ImGui.SetNextItemWidth(BarValueWidth);
             changed |= ImGui.InputFloat("##value", ref value, 0f, 0f, format);
+            active |= ImGui.IsItemActive();
             if (ImGui.IsItemHovered())
+            {
+                hovered = true;
                 ImGui.SetTooltip(tooltip);
+            }
+            EditControls.RecordField(id, changed, active, hovered);
         }
         return changed;
     }
@@ -125,7 +133,8 @@ internal static class ScrubControls
             }
         }
 
-        if (ImGui.IsItemHovered())
+        var hovered = ImGui.IsItemHovered();
+        if (hovered)
         {
             AnyHovered = true;
             if (!ImGui.IsItemActive())
@@ -140,6 +149,8 @@ internal static class ScrubControls
                 }
             }
         }
+        // UI 3 r2: each scrub field is its own field for apply-on-release.
+        EditControls.RecordField(id, changed, ImGui.IsItemActive(), hovered);
         return changed;
     }
 }
