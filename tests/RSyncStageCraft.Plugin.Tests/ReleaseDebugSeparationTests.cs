@@ -980,7 +980,7 @@ public sealed class ReleaseDebugSeparationTests
         Assert.False(Plugin.HasMethod("RSyncStageCraft.Ui.HumanActorsSection", "Draw"));
         if (!DebugBuild()) return;
         const string section = "RSyncStageCraft.Ui.HumanActorsSection";
-        foreach (var (part, caller) in new[] { ("Begin", "Draw"), ("DrawStatus", "Draw"), ("DrawPlace", "Draw"),
+        foreach (var (part, caller) in new[] { ("Begin", "Draw"), ("DrawStatus", "DrawMessages"), ("DrawPlace", "Draw"),
                      ("SyncSelection", "DrawPlaced"), ("DrawRows", "DrawPlaced"), ("DrawSelected", "DrawSelection"),
                      ("Begin", "DrawSelectedHere"), ("SyncSelection", "DrawSelectedHere") })
             Assert.Contains(Plugin.Callers(target => target.Type == section && target.Name == part),
