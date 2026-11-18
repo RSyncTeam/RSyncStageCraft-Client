@@ -1028,6 +1028,57 @@ public sealed class ReleaseDebugSeparationTests
     }
 
     [Fact]
+    public void OneShowGizmoToggleReplacesTheModeRadiosAndTheGizmosAreComposedCombined()
+    {
+        // UI 3 items 2 and 3: no mode radios; every gizmo controller is composed in the combined mode.
+        Assert.Contains("Show gizmo", Plugin.UserStrings);
+        Assert.DoesNotContain("Move and turn", Plugin.UserStrings);
+        Assert.False(Plugin.HasMethod("RSyncStageCraft.Ui.GizmoModes", "Radios"));
+        foreach (var editor in new[] { "RSyncStageCraft.Ui.ActorWindow", "RSyncStageCraft.Ui.FurnitureWindow" })
+            Assert.Contains(Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.GizmoModes" && target.Name == "Toggle"),
+                caller => caller.Type == editor && caller.Name == "DrawGizmoControls");
+        Assert.Contains(Plugin.ReferenceCallers(target => target.Type == "RSyncStageCraft.Core.Furniture.FurnitureGizmoController" && target.Name == "SetMode"),
+            caller => caller.Type == "RSyncStageCraft.PluginConnection" && caller.Name == ".ctor");
+        // The toggle never sets a mode from the UI.
+        Assert.DoesNotContain(Plugin.ReferenceCallers(target => target.Name == "SetMode"),
+            caller => caller.Type.StartsWith("RSyncStageCraft.Ui.", StringComparison.Ordinal));
+        // Hiding during a drag discards it through the existing cancel (EndDrag would commit it).
+        Assert.Contains(Plugin.ReferenceCallers(target => target.Type == "RSyncStageCraft.Core.Furniture.FurnitureGizmoController" && target.Name == "Cancel"),
+            caller => caller.Type == "RSyncStageCraft.Ui.FurnitureGizmoOverlay" && caller.Name == "Draw");
+        if (!DebugBuild()) return;
+        Assert.Contains(Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.GizmoModes" && target.Name == "Toggle"),
+            caller => caller.Type == "RSyncStageCraft.Ui.HumanActorsSection" && caller.Name == "DrawProperties");
+        Assert.Contains(Plugin.ReferenceCallers(target => target.Type == HumanPuppetNamespace + "HumanGizmoController" && target.Name == "SetMode"),
+            caller => caller.Type == "RSyncStageCraft.PluginConnection" && caller.Name == ".ctor");
+    }
+
+    [Fact]
+    public void FurnitureAndLightDeletionTakesTwoClicksAndResetsLikeActors()
+    {
+        // UI 3 items 4 and 5: the existing delete command behind Confirm delete, reset by the per-frame observation.
+        const string furniture = "RSyncStageCraft.Ui.FurnitureWindow";
+        const string confirmation = "RSyncStageCraft.Ui.ActorDeleteConfirmation";
+        foreach (var editor in new[] { "DrawProperties", "DrawLightProperties" })
+            Assert.Contains(Plugin.Callers(target => target.Type == confirmation && target.Name == "Draw"),
+                caller => caller.Type == furniture && caller.Name == editor);
+        Assert.Contains(Plugin.Callers(target => target.Type == furniture && target.Name == "ObserveSelection"),
+            caller => caller.Type == "RSyncStageCraft.Ui.PluginUi" && caller.Name == "Draw");
+        Assert.Contains(Plugin.Callers(target => target.Type == confirmation && target.Name == "ObserveSelection"),
+            caller => caller.Type == furniture && caller.Name == "ObserveSelection");
+        Assert.Contains(Plugin.Callers(target => target.Type == furniture && target.Name == "PlacedHere"),
+            caller => caller.Type == furniture && caller.Name == "ObserveSelection");
+        // Item 1: Place where I stand is drawn by the catalogue (under its search).
+        Assert.Contains(Plugin.Callers(target => target.Type == furniture && target.Name == "DrawCatalogueSelection"),
+            caller => caller.Type == furniture && caller.Name == "DrawCatalogue");
+        // Item 6: Facing and Scale are value bars (the chevron field is gone).
+        Assert.False(Plugin.HasMethod("RSyncStageCraft.Ui.ScrubControls", "Facing"));
+        Assert.Contains(Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.ScrubControls" && target.Name == "FacingBar"),
+            caller => caller.Type == furniture && caller.Name == "DrawProperties");
+        Assert.Contains(Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.ScrubControls" && target.Name == "Bar"),
+            caller => caller.Type == "RSyncStageCraft.Ui.ActorWindow" && caller.Name == "DrawProperties");
+    }
+
+    [Fact]
     public void ActorDeletionTakesTwoClicksInEveryOwnActorEditor()
     {
         // UI 2 item 7: the existing delete sends sit behind Confirm delete; only the owner's own editor draws it.

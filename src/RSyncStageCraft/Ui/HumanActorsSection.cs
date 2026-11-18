@@ -266,16 +266,14 @@ internal sealed class HumanActorsSection
         // Initially collapsed (ImGui keeps it open or closed for the session once toggled).
         if (!ImGui.CollapsingHeader("Details##human-details"))
             return;
-        ImGui.TextUnformatted("Gizmo:");
-        ImGui.SameLine();
-        GizmoModes.Radios(view.Mode, gizmo.SetMode, canRotate: true);
-        ImGui.SameLine();
-        ImGui.TextDisabled(view.Phase switch
-        {
-            HumanGizmoPhase.Dragging => "Dragging the gizmo; the human moves when you let go and the server answers.",
-            HumanGizmoPhase.Saving => "Saving (waiting for the server)...",
-            _ => status?.Kind == HumanHostStatusKind.Visible ? "Drag the gizmo in the world." : "The gizmo is shown once the human is visible here.",
-        });
+        GizmoModes.Toggle(connection.ShowGizmo, canRotate: true);
+        if (view.Phase != HumanGizmoPhase.Idle || connection.ShowGizmo.Shown)
+            ImGui.TextDisabled(view.Phase switch
+            {
+                HumanGizmoPhase.Dragging => "Dragging the gizmo; the human moves when you let go and the server answers.",
+                HumanGizmoPhase.Saving => "Saving (waiting for the server)...",
+                _ => status?.Kind == HumanHostStatusKind.Visible ? "Drag the gizmo in the world." : "The gizmo is shown once the human is visible here.",
+            });
         if (view.Message is { } note)
             ImGui.TextColored(Waiting, note);
 
@@ -286,7 +284,7 @@ internal sealed class HumanActorsSection
             ImGui.TextUnformatted("Position");
             ScrubControls.Position("human-position", ref x, ref y, ref z, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
             ImGui.TextUnformatted("Facing (degrees)");
-            ScrubControls.Facing("human", ref facing, 100f);
+            ScrubControls.FacingBar("human", ref facing, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
             if (!locked)
                 draft.Edit(new Vector3(x, y, z), facing);
         }

@@ -133,6 +133,16 @@ public sealed class ActorEditingTests
     }
 
     [Fact]
+    public void TheGizmoIsShownByDefault()
+    {
+        // UI 3: Show gizmo starts on and only this UI state changes when it is toggled.
+        var toggle = new GizmoToggle();
+        Assert.True(toggle.Shown);
+        toggle.Shown = false;
+        Assert.False(toggle.Shown);
+    }
+
+    [Fact]
     public void ASceneChangeAloneDisarmsConfirmDeleteThroughTheObservation()
     {
         var deletion = new ActorDeleteConfirmation();

@@ -22,6 +22,12 @@ namespace RSyncStageCraft.Ui;
 /// come first, then Place light, then the catalogue (search, filters,
 /// results and Place where I stand) under an initially collapsed Catalogue
 /// header. Scene here draws the same editor through <see cref="DrawSelectedHere"/>.
+/// UI 3: Place where I stand sits under the catalogue search, above the
+/// results; the selected item's or light's Move to me and Delete come right
+/// under its heading, above the gizmo; Delete asks for Confirm delete (reset
+/// by any selection or scene change, or the target leaving, as for actors);
+/// one Show gizmo toggle replaces the mode radios; Facing is a value bar with
+/// an exact typed value. The editing permissions and commands are unchanged.
 /// </summary>
 internal sealed class FurnitureWindow
 {
@@ -42,6 +48,7 @@ internal sealed class FurnitureWindow
     private FurnitureSupport? selectedSupport;
     private readonly FurnitureTransformDraft draft = new();
     private readonly LightDraft lightDraft = new();
+    private readonly ActorDeleteConfirmation deletion = new();
     private string? draftMessage;
     private volatile string? message;
     private int pending;
@@ -100,6 +107,23 @@ internal sealed class FurnitureWindow
         return true;
     }
 
+    /// <summary>
+    /// UI 3: every frame from the plugin's draw, whether or not an editor is
+    /// drawn: a selection or scene change, or an armed item or light that is
+    /// no longer in this scene's desired objects, disarms Confirm delete.
+    /// </summary>
+    internal void ObserveSelection()
+    {
+        var scene = location()?.Scene;
+        var selected = connection.Gizmo.View.Selected;
+        deletion.ObserveSelection(selected, scene, deletion.Armed is null || PlacedHere(selected, scene));
+    }
+
+    /// <summary>UI 3: whether this id is a desired furniture item or light of this scene (the same snapshot the list reads).</summary>
+    private bool PlacedHere(RscObjectId? objectId, SceneLocation? scene) =>
+        objectId is { } id && scene is { } place &&
+        connection.Runtime.DesiredLocalObjects().Any(state => state is FurnitureState or LightState && state.ObjectId == id && state.Location == place);
+
     private void DrawMessages()
     {
         if (Volatile.Read(ref pending) > 0)
@@ -123,6 +147,10 @@ internal sealed class FurnitureWindow
         // Recomputed only when a filter changed, not every frame.
         browser.SetFilter(search, sourceFilter);
 
+        // UI 3: the selected item and Place where I stand directly under the search, above the results.
+        DrawCatalogueSelection(connected, here);
+
+        ImGui.Spacing();
         var rows = browser.Rows;
         ImGui.TextDisabled(rows.Count == 1 ? "1 item" : $"{rows.Count} items");
         using (var list = ImRaii.Child("##furniture-catalogue", new Vector2(-1, 220), true))
@@ -138,8 +166,6 @@ internal sealed class FurnitureWindow
                 });
             }
         }
-
-        DrawCatalogueSelection(connected, here);
     }
 
     private void SourceRadio(string label, FurnitureSourceFilter value)
@@ -160,7 +186,7 @@ internal sealed class FurnitureWindow
     {
         if (browser.Selected is not { } selected || selectedSupport is null)
         {
-            ImGui.TextDisabled("Select an item to place it.");
+            ImGui.TextDisabled("Selected: none. Select an item below to place it.");
             return;
         }
 
@@ -168,7 +194,7 @@ internal sealed class FurnitureWindow
         ImGui.SameLine();
         using (ImRaii.Group())
         {
-            ImGui.TextUnformatted(selected.Name);
+            ImGui.TextUnformatted($"Selected: {selected.Name}");
             ImGui.TextDisabled($"{SourceName(selected.Source)}, shared as {selected.Identity}");
             ImGui.TextColored(selectedSupport.IsSupported ? Good : Bad, selectedSupport.Describe());
             if (selectedSupport.Layout is { } layout)
@@ -311,12 +337,25 @@ internal sealed class FurnitureWindow
         }
 
         using var id = ImRaii.PushId(furniture.ObjectId.Value.ToString("N"));
-        DrawGizmoControls(gizmo, canRotate: true);
-
         var locked = !connected || !gizmo.CanEdit || Volatile.Read(ref pending) > 0;
         if (draft.ObjectId != furniture.ObjectId)
             draftMessage = null;
         draft.Sync(furniture, locked);
+
+        // UI 3: Move to me and Delete under the heading, above the gizmo (the same commands and permissions).
+        using (ImRaii.Disabled(locked))
+        {
+            if (player is not null)
+            {
+                if (ImGui.Button("Move to me"))
+                    Send(connection.Editor.NudgeAsync(furniture, player.Position - position, 0), $"Moved {name}.");
+                ImGui.SameLine();
+            }
+            if (deletion.Draw(furniture.ObjectId, location()?.Scene))
+                Send(connection.Editor.DeleteAsync(furniture), $"Deleted {name}.");
+        }
+
+        DrawGizmoControls(gizmo, canRotate: true);
         using var disabled = ImRaii.Disabled(locked);
 
         // Scrubbing, scrolling or typing changes only the local draft.
@@ -324,7 +363,7 @@ internal sealed class FurnitureWindow
         ImGui.TextUnformatted("Position");
         ScrubControls.Position("position", ref x, ref y, ref z, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
         ImGui.TextUnformatted("Facing (degrees)");
-        ScrubControls.Facing("transform", ref facing, 100f);
+        ScrubControls.FacingBar("transform", ref facing, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
         if (!locked)
             draft.Edit(x, y, z, facing);
 
@@ -348,15 +387,6 @@ internal sealed class FurnitureWindow
             ImGui.TextColored(Waiting, note);
 
         DrawDye(furniture, row);
-
-        if (player is not null)
-        {
-            if (ImGui.Button("Move to me"))
-                Send(connection.Editor.NudgeAsync(furniture, player.Position - position, 0), $"Moved {name}.");
-            ImGui.SameLine();
-        }
-        if (ImGui.Button("Delete"))
-            Send(connection.Editor.DeleteAsync(furniture), $"Deleted {name}.");
     }
 
     /// <summary>
@@ -378,12 +408,27 @@ internal sealed class FurnitureWindow
         }
 
         using var id = ImRaii.PushId(light.ObjectId.Value.ToString("N"));
-        DrawGizmoControls(gizmo, canRotate: false);
-
         var locked = !connected || !gizmo.CanEdit || Volatile.Read(ref pending) > 0;
         if (lightDraft.ObjectId != light.ObjectId)
             draftMessage = null;
         lightDraft.Sync(light, locked);
+
+        // UI 3: Move to me and Delete under the heading, above the gizmo (the same commands and permissions).
+        using (ImRaii.Disabled(locked))
+        {
+            if (player is not null)
+            {
+                if (ImGui.Button("Move to me"))
+                    Send(connection.Editor.SetLightAsync(light, new LightPointPatch(
+                            new Vector3State(player.Position.X, player.Position.Y, player.Position.Z), null, null, null)),
+                        "Moved the light.");
+                ImGui.SameLine();
+            }
+            if (deletion.Draw(light.ObjectId, location()?.Scene))
+                Send(connection.Editor.DeleteAsync(light), "Deleted the light.");
+        }
+
+        DrawGizmoControls(gizmo, canRotate: false);
         using var disabled = ImRaii.Disabled(locked);
 
         // Scrubbing, scrolling, picking or typing changes only the local draft.
@@ -430,17 +475,6 @@ internal sealed class FurnitureWindow
         }
         if (draftMessage is { } note)
             ImGui.TextColored(Waiting, note);
-
-        if (player is not null)
-        {
-            if (ImGui.Button("Move to me"))
-                Send(connection.Editor.SetLightAsync(light, new LightPointPatch(
-                        new Vector3State(player.Position.X, player.Position.Y, player.Position.Z), null, null, null)),
-                    "Moved the light.");
-            ImGui.SameLine();
-        }
-        if (ImGui.Button("Delete"))
-            Send(connection.Editor.DeleteAsync(light), "Deleted the light.");
     }
 
     private void ApplyLightDraft()
@@ -596,16 +630,14 @@ internal sealed class FurnitureWindow
 
     private void DrawGizmoControls(FurnitureGizmoView gizmo, bool canRotate)
     {
-        ImGui.TextUnformatted("Gizmo:");
-        ImGui.SameLine();
-        GizmoModes.Radios(gizmo.Mode, connection.Gizmo.SetMode, canRotate);
-        ImGui.SameLine();
-        ImGui.TextDisabled(gizmo.Phase switch
-        {
-            FurnitureGizmoPhase.Dragging => "Dragging (only you see this until you let go).",
-            FurnitureGizmoPhase.Committing => "Saving (waiting for the server)...",
-            _ => "Drag the gizmo in the world.",
-        });
+        GizmoModes.Toggle(connection.ShowGizmo, canRotate);
+        if (gizmo.Phase != FurnitureGizmoPhase.Idle || connection.ShowGizmo.Shown)
+            ImGui.TextDisabled(gizmo.Phase switch
+            {
+                FurnitureGizmoPhase.Dragging => "Dragging (only you see this until you let go).",
+                FurnitureGizmoPhase.Committing => "Saving (waiting for the server)...",
+                _ => "Drag the gizmo in the world.",
+            });
         if (gizmo.Message is { } note)
             ImGui.TextColored(Waiting, note);
     }

@@ -21,6 +21,7 @@ internal sealed class PluginUi : IDisposable
     private readonly PluginMainWindow mainWindow;
     private readonly MainWindowNavigation navigation;
     private readonly ActorWindow actorWindow;
+    private readonly FurnitureWindow furnitureWindow;
     private readonly FurnitureGizmoOverlay gizmoOverlay;
 #if RSC_DEVELOPMENT
     // I1: the human actors' gizmo (Debug only).
@@ -69,7 +70,7 @@ internal sealed class PluginUi : IDisposable
         navigation = new MainWindowNavigation(connection.Gizmo.Select);
 #endif
         // UI 2: Scene here draws the furniture and actor tabs' own editors.
-        var furnitureWindow = new FurnitureWindow(connection, new FurnitureIcons(textures), location, pose);
+        furnitureWindow = new FurnitureWindow(connection, new FurnitureIcons(textures), location, pose);
         actorWindow = new ActorWindow(connection, location, pose);
         mainWindow = new PluginMainWindow(
             status,
@@ -136,6 +137,8 @@ internal sealed class PluginUi : IDisposable
             mainWindow.Refresh();
         // UI 2 r1: Confirm delete is disarmed by any selection change, whichever editor (if any) is drawn.
         actorWindow.ObserveSelection();
+        // UI 3: the furniture and light Confirm delete, by the same rule.
+        furnitureWindow.ObserveSelection();
         try
         {
             gizmoOverlay.Draw();

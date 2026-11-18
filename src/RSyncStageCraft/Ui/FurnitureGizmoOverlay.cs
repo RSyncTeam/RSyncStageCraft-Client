@@ -35,6 +35,16 @@ internal sealed unsafe class FurnitureGizmoOverlay
     {
         var gizmo = connection.Gizmo;
         var view = gizmo.View;
+        // UI 3: hidden by Show gizmo: an unfinished drag is discarded, never committed (a sent update keeps its outcome).
+        if (!connection.ShowGizmo.Shown)
+        {
+            if (dragging)
+            {
+                dragging = false;
+                gizmo.Cancel(GizmoModes.HiddenDuringDrag);
+            }
+            return;
+        }
         if (!windowOpen() || view.Selected is not { } selected)
         {
             StopDragging();

@@ -486,11 +486,11 @@ internal sealed class ActorWindow
             ImGui.TextUnformatted("Position");
             ScrubControls.Position("actor-position", ref x, ref y, ref z, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
             ImGui.TextUnformatted("Facing (degrees)");
-            ScrubControls.Facing("actor", ref facing, 100f);
+            ScrubControls.FacingBar("actor", ref facing, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
+            // UI 3: a value bar with an exact typed value (no label gap); the draft still validates the bounds.
             ImGui.TextUnformatted("Scale");
-            ImGui.SameLine(110);
-            ScrubControls.Value("actor-scale", ref scale, ScrubControls.FacingColor, 110f, 0.05f, "%.3f",
-                $"Scale ({ActorLimits.MinimumScale} to {ActorLimits.MaximumScale})");
+            ScrubControls.Bar("actor-scale", ref scale, ActorLimits.MinimumScale, ActorLimits.MaximumScale, "%.3f",
+                $"Scale ({ActorLimits.MinimumScale} to {ActorLimits.MaximumScale})", MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
             if (!locked)
                 draft.Edit(new Vector3(x, y, z), facing, scale);
         }
@@ -580,16 +580,14 @@ internal sealed class ActorWindow
 
     private void DrawGizmoControls(FurnitureGizmoView gizmo)
     {
-        ImGui.TextUnformatted("Gizmo:");
-        ImGui.SameLine();
-        GizmoModes.Radios(gizmo.Mode, connection.Gizmo.SetMode, canRotate: true);
-        ImGui.SameLine();
-        ImGui.TextDisabled(gizmo.Phase switch
-        {
-            FurnitureGizmoPhase.Dragging => "Dragging (only you see this until you let go).",
-            FurnitureGizmoPhase.Committing => "Saving (waiting for the server)...",
-            _ => "Drag the gizmo in the world.",
-        });
+        GizmoModes.Toggle(connection.ShowGizmo, canRotate: true);
+        if (gizmo.Phase != FurnitureGizmoPhase.Idle || connection.ShowGizmo.Shown)
+            ImGui.TextDisabled(gizmo.Phase switch
+            {
+                FurnitureGizmoPhase.Dragging => "Dragging (only you see this until you let go).",
+                FurnitureGizmoPhase.Committing => "Saving (waiting for the server)...",
+                _ => "Drag the gizmo in the world.",
+            });
         if (gizmo.Message is { } note)
             ImGui.TextColored(Waiting, note);
     }

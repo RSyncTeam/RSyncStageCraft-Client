@@ -36,9 +36,10 @@ internal sealed class HumanGizmoOverlay
             return;
         gizmo.Pump();
         var view = gizmo.View;
-        if (!windowOpen() || view.Selected is not { } selected || view.Phase == HumanGizmoPhase.Saving)
+        // UI 3: Show gizmo off hides it like a closed window (an unfinished drag is discarded; nothing is sent).
+        if (!connection.ShowGizmo.Shown || !windowOpen() || view.Selected is not { } selected || view.Phase == HumanGizmoPhase.Saving)
         {
-            Stop(gizmo, "The gizmo was hidden; the move was discarded.");
+            Stop(gizmo, GizmoModes.HiddenDuringDrag);
             return;
         }
         var human = connection.Runtime.HumanActors.Read().Humans.FirstOrDefault(candidate => candidate.ObjectId == selected);

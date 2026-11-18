@@ -189,6 +189,8 @@ internal sealed class PluginConnection
             () => Service.SessionSerial,
             objectId => Runtime.DesiredLocalObjects()
                 .FirstOrDefault(state => state.ObjectId == objectId));
+        // UI 3: a shown gizmo always offers the arrows and the facing ring together (a light still only moves).
+        Gizmo.SetMode(Ui.GizmoModes.ComposedMode);
         // A native fault retired an instance: release its receipt and respawn
         // it. An actor fault redraws actors only (furniture and lights keep theirs).
         Objects.Furniture.InstanceRetired += Runtime.ResetLocalObjects;
@@ -343,9 +345,12 @@ internal sealed class PluginConnection
                     log("RSC HV-6 not composed: appearances are unavailable.");
                 // I1: the human gizmo sends only through HV-6's run.
                 if (hv5.Shared is { } sharedRun)
+                {
                     HumanGizmo = new HumanGizmoController(sharedRun.SendTransformAsync,
                         objectId => Runtime.HumanActors.Read().Humans.FirstOrDefault(human => human.ObjectId == objectId),
                         () => Service.SessionSerial);
+                    HumanGizmo.SetMode(Ui.GizmoModes.ComposedMode);
+                }
             }
             catch (Exception exception)
             {
@@ -377,6 +382,9 @@ internal sealed class PluginConnection
     internal LocalObjectHost Objects { get; }
     internal FurnitureEditor Editor { get; }
     internal FurnitureGizmoController Gizmo { get; }
+
+    /// <summary>UI 3: the one Show gizmo toggle every editor and both overlays share (UI state only).</summary>
+    internal Ui.GizmoToggle ShowGizmo { get; } = new();
     internal RSyncStageCraftRuntime Runtime { get; }
     internal ServerConnectionService Service { get; }
 
