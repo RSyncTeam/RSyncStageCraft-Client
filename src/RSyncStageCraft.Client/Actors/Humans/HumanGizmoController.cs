@@ -55,18 +55,37 @@ public sealed class HumanGizmoController
     private bool accepted;
     private string? message;
 
+    // UI 3 r1: the operation's own context, captured when the UI begins it
+    // (a drag, typed fields, Move to me, Undo or Redo).
+    private readonly Func<long> generation;
+    private EditOrigin origin;
+    private long operationSession;
+    private long operationGeneration;
+
     /// <param name="send">One human transform update (the HV-6 host's sender).</param>
     /// <param name="authoritative">The human's current desired state on this client, or null when it is gone.</param>
     /// <param name="sessionSerial">The signed-in connection's serial, 0 while not connected.</param>
+    /// <param name="generation">UI 3 r1: the transform history's generation, captured when each operation begins.</param>
     public HumanGizmoController(
         Func<HumanActorState, Vector3, float, Task<ServerCommandResult>> send,
         Func<RscObjectId, HumanActorState?> authoritative,
-        Func<long> sessionSerial)
+        Func<long> sessionSerial,
+        Func<long>? generation = null)
     {
         this.send = send ?? throw new ArgumentNullException(nameof(send));
         this.authoritative = authoritative ?? throw new ArgumentNullException(nameof(authoritative));
         this.sessionSerial = sessionSerial ?? throw new ArgumentNullException(nameof(sessionSerial));
+        this.generation = generation ?? (() => 0);
     }
+
+    /// <summary>
+    /// UI 3 r1: raised once per update this controller sent, on the game
+    /// thread, when the server's completion for exactly that request arrives
+    /// (the same human at a newer revision than the sent basis, in the session
+    /// the operation began in). Never for a rejection, a dropped connection,
+    /// a cancelled drag or the return to idle itself.
+    /// </summary>
+    public Action<TransformReceipt>? Confirmed { get; set; }
 
     public HumanGizmoView View
     {
@@ -119,6 +138,7 @@ public sealed class HumanGizmoController
             phase = HumanGizmoPhase.Dragging;
             basis = state;
             basisSession = session;
+            CaptureUnsafe(EditOrigin.Edit);
             handlePosition = PositionOf(state);
             handleYaw = state.Yaw;
             message = null;
@@ -186,7 +206,7 @@ public sealed class HumanGizmoController
     /// progress, for another human than the selected one, or when nothing
     /// changed (then nothing is sent).
     /// </summary>
-    public bool Apply(HumanActorState state, Vector3 position, float yaw)
+    public bool Apply(HumanActorState state, Vector3 position, float yaw, EditOrigin origin = EditOrigin.Edit)
     {
         ArgumentNullException.ThrowIfNull(state);
         lock (gate)
@@ -199,6 +219,7 @@ public sealed class HumanGizmoController
                 message = "Nothing to change.";
                 return false;
             }
+            CaptureUnsafe(origin);
             CommitUnsafe(state, position, yaw);
             return true;
         }
@@ -244,6 +265,7 @@ public sealed class HumanGizmoController
                 }
                 // Accepted, but a reply is not authority: wait for the event.
                 accepted = true;
+                ConfirmUnsafe(start, result);
             }
             var current = authoritative(start.ObjectId);
             if (current is null || current.Revision.Value > start.Revision.Value)
@@ -276,9 +298,32 @@ public sealed class HumanGizmoController
         }
     }
 
+    /// <summary>UI 3 r1: the operation's own context, when the UI begins it.</summary>
+    private void CaptureUnsafe(EditOrigin next)
+    {
+        origin = next;
+        operationSession = sessionSerial();
+        operationGeneration = generation();
+    }
+
+    /// <summary>UI 3 r1: the completion receipt for exactly the update sent from <paramref name="sent"/>, or nothing.</summary>
+    private void ConfirmUnsafe(HumanActorState sent, ServerCommandResult result)
+    {
+        if (Confirmed is not { } confirmed || operationSession == 0 || operationSession != sessionSerial())
+            return;
+        if (result.Completion is not { Kind: ObjectMutationCompletionKind.Update, State: HumanActorState after } ||
+            after.ObjectId != sent.ObjectId || after.Revision.Value <= sent.Revision.Value)
+            return;
+        // Under the gate: the history sees the receipt before the controller can be seen idle.
+        confirmed(new TransformReceipt(origin, operationGeneration, sent, after));
+    }
+
     private void ResetUnsafe(string? reason)
     {
         phase = HumanGizmoPhase.Idle;
+        origin = EditOrigin.Edit;
+        operationSession = 0;
+        operationGeneration = 0;
         basis = null;
         basisSession = 0;
         handlePosition = null;

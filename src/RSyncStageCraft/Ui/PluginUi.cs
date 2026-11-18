@@ -30,6 +30,7 @@ internal sealed class PluginUi : IDisposable
     private readonly FurnitureLoadingIndicator loadingIndicator;
     private readonly DependencyChangeRefreshGate dependencyChanges;
     private readonly PluginConnection connection;
+    private readonly Func<ClientPlace?> location;
     private int disposed;
 
     internal PluginUi(
@@ -52,6 +53,7 @@ internal sealed class PluginUi : IDisposable
 
         this.pluginInterface = pluginInterface;
         this.connection = connection;
+        this.location = location;
         uiBuilder = pluginInterface.UiBuilder;
         var status = new PluginStatusModel(
             dependencies,
@@ -126,6 +128,10 @@ internal sealed class PluginUi : IDisposable
         uiBuilder.OpenMainUi -= OpenMain;
         uiBuilder.Draw -= Draw;
         windows.RemoveAllWindows();
+        // UI 3 r1: an unfinished field edit is dropped, never committed, on unload.
+        furnitureWindow.DiscardEdits();
+        actorWindow.DiscardEdits();
+        connection.History.Clear();
     }
 
     private void Draw()
@@ -135,7 +141,12 @@ internal sealed class PluginUi : IDisposable
 
         if (dependencyChanges.TryConsume())
             mainWindow.Refresh();
+        // UI 3 r1: a scene, connection or session change clears the history; then any of this
+        // client's history that another change made stale is dropped (nothing is sent for either).
+        connection.History.ObserveContext(connection.Service.SessionSerial, location()?.Scene);
+        connection.History.Observe(connection.Current, connection.EditInFlight);
         // UI 2 r1: Confirm delete is disarmed by any selection change, whichever editor (if any) is drawn.
+        // UI 3 r1: the same per-frame observation cancels an open field edit before any commit.
         actorWindow.ObserveSelection();
         // UI 3: the furniture and light Confirm delete, by the same rule.
         furnitureWindow.ObserveSelection();

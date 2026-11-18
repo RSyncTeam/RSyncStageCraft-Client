@@ -1079,6 +1079,60 @@ public sealed class ReleaseDebugSeparationTests
     }
 
     [Fact]
+    public void ApplyAndResetAreReplacedByApplyOnReleaseAndUndoRedoInEveryEditor()
+    {
+        // UI 3 r1: no Apply or Reset; Undo and Redo in each action row; finished fields commit through EditCommitSession.
+        const string furniture = "RSyncStageCraft.Ui.FurnitureWindow";
+        const string actors = "RSyncStageCraft.Ui.ActorWindow";
+        const string session = "RSyncStageCraft.Core.Furniture.EditCommitSession";
+        const string history = "RSyncStageCraft.Core.Furniture.TransformHistory";
+        Assert.DoesNotContain("Apply", Plugin.UserStrings);
+        Assert.DoesNotContain("Reset", Plugin.UserStrings);
+        Assert.DoesNotContain("Not applied yet.", Plugin.UserStrings);
+        Assert.Contains("Undo", Plugin.UserStrings);
+        Assert.Contains("Redo", Plugin.UserStrings);
+        var drawHistory = Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.EditControls" && target.Name == "DrawHistory").ToArray();
+        Assert.Contains(new MethodName(furniture, "DrawProperties"), drawHistory);
+        Assert.Contains(new MethodName(furniture, "DrawLightProperties"), drawHistory);
+        Assert.Contains(new MethodName(actors, "DrawProperties"), drawHistory);
+        // Cancellation before commit: each editor's per-frame observation, then its step after the fields.
+        var observe = Plugin.ReferenceCallers(target => target.Type == session && target.Name == "Observe").ToArray();
+        Assert.Contains(new MethodName(furniture, "ObserveSelection"), observe);
+        Assert.Contains(new MethodName(actors, "ObserveSelection"), observe);
+        var step = Plugin.ReferenceCallers(target => target.Type == session && target.Name == "Step").ToArray();
+        Assert.Contains(new MethodName(furniture, "StepEdit"), step);
+        Assert.Contains(new MethodName(actors, "StepEdit"), step);
+        Assert.Contains(Plugin.ReferenceCallers(target => target.Type == "Dalamud.Bindings.ImGui.ImGui" && target.Name == "IsKeyPressed"),
+            caller => caller.Type == "RSyncStageCraft.Ui.EditControls" && caller.Name == "Signals");
+        // The history is observed every frame, cleared on unload, and fed only by the controllers' receipts.
+        var draw = new MethodName("RSyncStageCraft.Ui.PluginUi", "Draw");
+        Assert.Contains(draw, Plugin.ReferenceCallers(target => target.Type == history && target.Name == "ObserveContext"));
+        Assert.Contains(draw, Plugin.ReferenceCallers(target => target.Type == history && target.Name == "Observe"));
+        var clear = Plugin.ReferenceCallers(target => target.Type == history && target.Name == "Clear").ToArray();
+        Assert.Contains(new MethodName("RSyncStageCraft.Ui.PluginUi", "Dispose"), clear);
+        Assert.Contains(new MethodName("RSyncStageCraft.PluginConnection", "Shutdown"), clear);
+        Assert.Contains(Plugin.ReferenceCallers(target => target.Type == "RSyncStageCraft.Core.Furniture.FurnitureGizmoController" && target.Name == "set_Confirmed"),
+            caller => caller.Type == "RSyncStageCraft.PluginConnection" && caller.Name == ".ctor");
+        // Move to me takes each controller's apply path (one edit with a receipt), not a direct editor command.
+        Assert.Contains(Plugin.ReferenceCallers(target => target.Type == "RSyncStageCraft.Core.Furniture.FurnitureGizmoController" && target.Name == "ApplyTransform"),
+            caller => caller.Type == furniture && caller.Name == "DrawProperties");
+        Assert.Contains(Plugin.ReferenceCallers(target => target.Type == "RSyncStageCraft.Core.Furniture.FurnitureGizmoController" && target.Name == "ApplyLight"),
+            caller => caller.Type == furniture && caller.Name == "DrawLightProperties");
+        Assert.Contains(Plugin.ReferenceCallers(target => target.Type == "RSyncStageCraft.Core.Furniture.FurnitureGizmoController" && target.Name == "ApplyActor"),
+            caller => caller.Type == actors && caller.Name == "DrawProperties");
+        Assert.DoesNotContain(Plugin.ReferenceCallers(target => target.Type == "RSyncStageCraft.Core.Furniture.FurnitureEditor" &&
+                target.Name is "NudgeAsync" or "SetLightAsync" or "SetActorTransformAsync"),
+            caller => caller.Type.StartsWith("RSyncStageCraft.Ui.", StringComparison.Ordinal));
+        if (!DebugBuild()) return;
+        const string humans = "RSyncStageCraft.Ui.HumanActorsSection";
+        Assert.Contains(new MethodName(humans, "DrawProperties"), drawHistory);
+        Assert.Contains(new MethodName(humans, "ObserveSelection"), observe);
+        Assert.Contains(new MethodName(humans, "StepEdit"), step);
+        Assert.Contains(Plugin.ReferenceCallers(target => target.Type == HumanPuppetNamespace + "HumanGizmoController" && target.Name == "set_Confirmed"),
+            caller => caller.Type == "RSyncStageCraft.PluginConnection" && caller.Name == ".ctor");
+    }
+
+    [Fact]
     public void ActorDeletionTakesTwoClicksInEveryOwnActorEditor()
     {
         // UI 2 item 7: the existing delete sends sit behind Confirm delete; only the owner's own editor draws it.

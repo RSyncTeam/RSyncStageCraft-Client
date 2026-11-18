@@ -49,6 +49,8 @@ internal sealed class FurnitureWindow
     private readonly FurnitureTransformDraft draft = new();
     private readonly LightDraft lightDraft = new();
     private readonly ActorDeleteConfirmation deletion = new();
+    // UI 3 r1: apply-on-release for the selected item's or light's fields (one edit at a time).
+    private readonly EditCommitSession edits = new();
     private string? draftMessage;
     private volatile string? message;
     private int pending;
@@ -117,7 +119,31 @@ internal sealed class FurnitureWindow
         var scene = location()?.Scene;
         var selected = connection.Gizmo.View.Selected;
         deletion.ObserveSelection(selected, scene, deletion.Armed is null || PlacedHere(selected, scene));
+        // UI 3 r1: before any commit, even while the editor is hidden: a selection, scene, connection,
+        // session or history change, or a newer revision of the item, cancels an open field edit.
+        if (edits.IsOpen && edits.Observe(EditControls.ContextOf(connection, SelectedHere(selected, scene), scene)))
+            ResetDrafts();
     }
+
+    /// <summary>UI 3 r1: unload drops an unfinished field edit; nothing is sent.</summary>
+    internal void DiscardEdits()
+    {
+        edits.Close();
+        ResetDrafts();
+    }
+
+    private void ResetDrafts()
+    {
+        draft.Reset();
+        lightDraft.Reset();
+    }
+
+    /// <summary>UI 3 r1: the selected desired furniture item or light of this scene, if any.</summary>
+    private AuthoritativeObjectState? SelectedHere(RscObjectId? objectId, SceneLocation? scene) =>
+        objectId is { } id && scene is { } place
+            ? connection.Runtime.DesiredLocalObjects().FirstOrDefault(state =>
+                state is FurnitureState or LightState && state.ObjectId == id && state.Location == place)
+            : null;
 
     /// <summary>UI 3: whether this id is a desired furniture item or light of this scene (the same snapshot the list reads).</summary>
     private bool PlacedHere(RscObjectId? objectId, SceneLocation? scene) =>
@@ -316,16 +342,15 @@ internal sealed class FurnitureWindow
     /// The selected placed item: its icon and name, the gizmo, the typed
     /// transform, move to me and delete. The X, Y, Z and Facing fields are one
     /// draft (<see cref="FurnitureTransformDraft"/>): typing sends and draws
-    /// nothing; Apply sends exactly one transform update from the shown
-    /// revision through the gizmo's commit path; Reset shows the shared
-    /// values again. While a drag or any furniture update is in progress no
+    /// nothing until the edit is finished (UI 3 r1), then exactly one
+    /// transform update is sent from the shown revision through the gizmo's
+    /// commit path; Esc or a selection or scene change cancels it. While a drag or any furniture update is in progress no
     /// edit is offered: the item's shown revision is about to change.
     /// </summary>
     private void DrawProperties(bool connected, FurnitureState furniture, FurnitureGizmoView gizmo, PlayerPose? player)
     {
         var row = connection.Resolver.Catalog.Find(furniture.FurnitureIdentity).Row;
         var name = row?.Name ?? furniture.FurnitureIdentity;
-        var position = PositionOf(furniture);
 
         ImGui.TextUnformatted("Furniture properties");
         icons.Draw(row?.IconId ?? 0, PropertiesIcon);
@@ -343,46 +368,46 @@ internal sealed class FurnitureWindow
         draft.Sync(furniture, locked);
 
         // UI 3: Move to me and Delete under the heading, above the gizmo (the same commands and permissions).
+        // UI 3 r1: Undo and Redo join them; Move to me now takes the gizmo's apply path (one edit).
+        var scene = location()?.Scene;
         using (ImRaii.Disabled(locked))
         {
             if (player is not null)
             {
                 if (ImGui.Button("Move to me"))
-                    Send(connection.Editor.NudgeAsync(furniture, player.Position - position, 0), $"Moved {name}.");
+                {
+                    DiscardEdits();
+                    if (!connection.Gizmo.ApplyTransform(furniture, player.Position,
+                            FurnitureLocalObjectHost.ToQuaternion(furniture.Rotation)))
+                        draftMessage = "Another change is in progress; not moved.";
+                }
                 ImGui.SameLine();
             }
-            if (deletion.Draw(furniture.ObjectId, location()?.Scene))
+            if (deletion.Draw(furniture.ObjectId, scene))
+            {
+                DiscardEdits();
                 Send(connection.Editor.DeleteAsync(furniture), $"Deleted {name}.");
+            }
         }
+        EditControls.DrawHistory(connection, furniture, locked, DiscardEdits, (target, origin) =>
+            connection.Gizmo.ApplyTransform(furniture, target.Position, target.Rotation, origin));
+        EditControls.DrawNotice(connection, furniture.ObjectId);
 
         DrawGizmoControls(gizmo, canRotate: true);
         using var disabled = ImRaii.Disabled(locked);
 
-        // Scrubbing, scrolling or typing changes only the local draft.
+        // Scrubbing, scrolling or typing changes only the local draft until the edit is finished.
         float x = draft.X, y = draft.Y, z = draft.Z, facing = draft.Facing;
         ImGui.TextUnformatted("Position");
-        ScrubControls.Position("position", ref x, ref y, ref z, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
+        var changed = ScrubControls.Position("position", ref x, ref y, ref z, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
         ImGui.TextUnformatted("Facing (degrees)");
-        ScrubControls.FacingBar("transform", ref facing, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
+        changed |= ScrubControls.FacingBar("transform", ref facing, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
         if (!locked)
+        {
             draft.Edit(x, y, z, facing);
-
-        if (ImGui.Button("Apply"))
-            ApplyDraft();
-        ImGui.SameLine();
-        using (ImRaii.Disabled(!draft.IsDirty))
-        {
-            if (ImGui.Button("Reset"))
-            {
-                draft.Reset();
-                draftMessage = null;
-            }
+            StepEdit(furniture, scene, changed, CommitDraft);
         }
-        if (draft.IsDirty)
-        {
-            ImGui.SameLine();
-            ImGui.TextDisabled("Not applied yet.");
-        }
+        ImGui.TextDisabled(EditControls.EditHint);
         if (draftMessage is { } note)
             ImGui.TextColored(Waiting, note);
 
@@ -390,11 +415,35 @@ internal sealed class FurnitureWindow
     }
 
     /// <summary>
+    /// UI 3 r1: after the fields were drawn: cancellation first (context,
+    /// then Escape), then completion, which makes the one apply call.
+    /// </summary>
+    private void StepEdit(AuthoritativeObjectState state, SceneLocation? scene, bool changed, Action commit)
+    {
+        if (EditControls.ContextOf(connection, state, scene) is not { } context)
+        {
+            if (edits.IsOpen)
+                DiscardEdits();
+            return;
+        }
+        switch (edits.Step(context, EditControls.Signals(changed)))
+        {
+            case EditDecision.Commit:
+                commit();
+                break;
+            case EditDecision.Discard:
+                ResetDrafts();
+                draftMessage = null;
+                break;
+        }
+    }
+
+    /// <summary>
     /// The selected light: the gizmo (Move only), and position, colour,
-    /// brightness and range as one draft (<see cref="LightDraft"/>). Apply
-    /// sends exactly one light update from the shown revision and locks all
-    /// editing until the server's event, like a dye change; Reset shows the
-    /// shared values again. Move to me and Delete as for furniture.
+    /// brightness and range as one draft (<see cref="LightDraft"/>). A
+    /// finished edit (UI 3 r1) sends exactly one light update from the shown
+    /// revision and locks all editing until the server's event, like a dye
+    /// change. Move to me, Delete, Undo and Redo as for furniture.
     /// </summary>
     private void DrawLightProperties(bool connected, LightState light, FurnitureGizmoView gizmo, PlayerPose? player)
     {
@@ -414,19 +463,30 @@ internal sealed class FurnitureWindow
         lightDraft.Sync(light, locked);
 
         // UI 3: Move to me and Delete under the heading, above the gizmo (the same commands and permissions).
+        // UI 3 r1: Undo and Redo (position only) join them; Move to me now takes the gizmo's apply path.
+        var scene = location()?.Scene;
         using (ImRaii.Disabled(locked))
         {
             if (player is not null)
             {
                 if (ImGui.Button("Move to me"))
-                    Send(connection.Editor.SetLightAsync(light, new LightPointPatch(
-                            new Vector3State(player.Position.X, player.Position.Y, player.Position.Z), null, null, null)),
-                        "Moved the light.");
+                {
+                    DiscardEdits();
+                    if (!connection.Gizmo.ApplyLight(light, PositionPatch(player.Position)))
+                        draftMessage = "Another change is in progress; not moved.";
+                }
                 ImGui.SameLine();
             }
-            if (deletion.Draw(light.ObjectId, location()?.Scene))
+            if (deletion.Draw(light.ObjectId, scene))
+            {
+                DiscardEdits();
                 Send(connection.Editor.DeleteAsync(light), "Deleted the light.");
+            }
         }
+        // A light's Undo sends its position only: its colour, brightness and range are kept.
+        EditControls.DrawHistory(connection, light, locked, DiscardEdits, (target, origin) =>
+            connection.Gizmo.ApplyLight(light, PositionPatch(target.Position), origin));
+        EditControls.DrawNotice(connection, light.ObjectId);
 
         DrawGizmoControls(gizmo, canRotate: false);
         using var disabled = ImRaii.Disabled(locked);
@@ -435,49 +495,40 @@ internal sealed class FurnitureWindow
         var draftPosition = lightDraft.Position;
         float x = draftPosition.X, y = draftPosition.Y, z = draftPosition.Z;
         ImGui.TextUnformatted("Position");
-        ScrubControls.Position("light-position", ref x, ref y, ref z, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
+        var changed = ScrubControls.Position("light-position", ref x, ref y, ref z, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
 
         var color = new Vector3(lightDraft.Color.R, lightDraft.Color.G, lightDraft.Color.B);
         ImGui.TextUnformatted("Colour");
         ImGui.SetNextItemWidth(MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
-        ImGui.ColorEdit3("##light-colour", ref color,
+        changed |= ImGui.ColorEdit3("##light-colour", ref color,
             ImGuiColorEditFlags.Float | ImGuiColorEditFlags.DisplayRgb | ImGuiColorEditFlags.InputRgb);
 
         float intensity = lightDraft.Intensity, range = lightDraft.Range;
         ImGui.TextUnformatted("Brightness");
         ImGui.SameLine(110);
-        ScrubControls.Value("light-brightness", ref intensity, ScrubControls.FacingColor, 110f, 0.05f, "%.2f",
+        changed |= ScrubControls.Value("light-brightness", ref intensity, ScrubControls.FacingColor, 110f, 0.05f, "%.2f",
             $"Brightness ({LightLimits.MinimumIntensity} to {LightLimits.MaximumIntensity})");
         ImGui.TextUnformatted("Range");
         ImGui.SameLine(110);
-        ScrubControls.Value("light-range", ref range, ScrubControls.FacingColor, 110f, 0.5f, "%.2f",
+        changed |= ScrubControls.Value("light-range", ref range, ScrubControls.FacingColor, 110f, 0.5f, "%.2f",
             $"Range in yalms ({LightLimits.MinimumRange} to {LightLimits.MaximumRange})");
         ImGui.SameLine();
         ImGui.TextDisabled("yalms");
         if (!locked)
+        {
             lightDraft.Edit(new Vector3(x, y, z), new LightColor(color.X, color.Y, color.Z), intensity, range);
-
-        if (ImGui.Button("Apply"))
-            ApplyLightDraft();
-        ImGui.SameLine();
-        using (ImRaii.Disabled(!lightDraft.IsDirty))
-        {
-            if (ImGui.Button("Reset"))
-            {
-                lightDraft.Reset();
-                draftMessage = null;
-            }
+            StepEdit(light, scene, changed, CommitLightDraft);
         }
-        if (lightDraft.IsDirty)
-        {
-            ImGui.SameLine();
-            ImGui.TextDisabled("Not applied yet.");
-        }
+        ImGui.TextDisabled(EditControls.EditHint);
         if (draftMessage is { } note)
             ImGui.TextColored(Waiting, note);
     }
 
-    private void ApplyLightDraft()
+    private static LightPointPatch PositionPatch(Vector3 position) =>
+        new(new Vector3State(position.X, position.Y, position.Z), null, null, null);
+
+    /// <summary>UI 3 r1: a finished light edit: the existing validated draft, then one ApplyLight (origin Edit).</summary>
+    private void CommitLightDraft()
     {
         var result = lightDraft.TryApply();
         switch (result.Status)
@@ -491,9 +542,11 @@ internal sealed class FurnitureWindow
                 }
                 break;
             case FurnitureDraftApplyStatus.NothingChanged:
-                draftMessage = "Nothing to apply.";
+                draftMessage = null;
                 break;
             default:
+                // Nothing is sent; the shared values are shown again.
+                lightDraft.Reset();
                 draftMessage = result.Message;
                 break;
         }
@@ -606,7 +659,8 @@ internal sealed class FurnitureWindow
     private static Vector4 Swatch(uint rgb) =>
         new(((rgb >> 16) & 0xFF) / 255f, ((rgb >> 8) & 0xFF) / 255f, (rgb & 0xFF) / 255f, 1f);
 
-    private void ApplyDraft()
+    /// <summary>UI 3 r1: a finished furniture edit: the existing validated draft, then one ApplyTransform (origin Edit).</summary>
+    private void CommitDraft()
     {
         var result = draft.TryApply();
         switch (result.Status)
@@ -620,9 +674,11 @@ internal sealed class FurnitureWindow
                 }
                 break;
             case FurnitureDraftApplyStatus.NothingChanged:
-                draftMessage = "Nothing to apply.";
+                draftMessage = null;
                 break;
             default:
+                // Nothing is sent; the shared values are shown again.
+                draft.Reset();
                 draftMessage = result.Message;
                 break;
         }

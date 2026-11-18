@@ -18,14 +18,14 @@ namespace RSyncStageCraft.Ui;
 /// sends are unchanged. Place one of the
 /// owner's own published human looks where the player stands; list the
 /// scene's humans with the host's own status; edit the owner's human
-/// (position and facing, Move to me, Apply, the gizmo's Move and Rotate) and
+/// (position and facing, Move to me, Undo and Redo, the gizmo) and
 /// delete it. Others' humans are read-only. Every send goes through HV-6's
 /// run; what is drawn comes back through the event stream and the human host,
 /// whose sequence this tab never touches. The coexistence checks only save a
 /// request; the server's refusals are authoritative.
 /// UI 2: each row's host status is its status dot (the notice on hover and
 /// under the selected heading); the selected human's heading names its look,
-/// Apply, Reset, Move to me and Delete (Confirm delete) stay under it, and
+/// Move to me, Delete (Confirm delete), Undo and Redo stay under it, and
 /// the gizmo and typed fields are in a collapsed Details section.
 /// </summary>
 internal sealed class HumanActorsSection
@@ -38,6 +38,8 @@ internal sealed class HumanActorsSection
     private readonly Func<PlayerPose?> pose;
     private readonly HumanActorDraft draft = new();
     private readonly ActorDeleteConfirmation deletion = new();
+    // UI 3 r1: apply-on-release for the selected human's fields.
+    private readonly EditCommitSession edits = new();
     private volatile string? message;
     private string? draftMessage;
     private int pending;
@@ -156,6 +158,17 @@ internal sealed class HumanActorsSection
         var selected = connection.HumanGizmo?.View.Selected;
         deletion.ObserveSelection(selected, scene,
             deletion.Armed is null || (selected is { } id && Here(scene).Any(human => human.ObjectId == id)));
+        // UI 3 r1: before any commit, even while the editor is hidden (the same rule as the other editors).
+        if (edits.IsOpen && edits.Observe(EditControls.ContextOf(connection,
+                selected is { } shown ? Here(scene).FirstOrDefault(human => human.ObjectId == shown) : null, scene)))
+            draft.Reset();
+    }
+
+    /// <summary>UI 3 r1: unload drops an unfinished field edit; nothing is sent.</summary>
+    internal void DiscardEdits()
+    {
+        edits.Close();
+        draft.Reset();
     }
 
     /// <summary>UI 2: the selected human among these rows, if any (the human gizmo's selection).</summary>
@@ -234,32 +247,29 @@ internal sealed class HumanActorsSection
         if (draft.ObjectId != human.ObjectId)
             draftMessage = null;
         draft.Sync(human, locked);
+        // UI 3 r1: Apply and Reset are gone (fields save when finished); Undo and Redo join Move to me and Delete.
         using (ImRaii.Disabled(locked))
         {
-            if (ImGui.Button("Apply"))
-                ApplyDraft(gizmo);
-            ImGui.SameLine();
-            using (ImRaii.Disabled(!draft.IsDirty))
-            {
-                if (ImGui.Button("Reset"))
-                {
-                    draft.Reset();
-                    draftMessage = null;
-                }
-            }
             if (player is not null)
             {
-                ImGui.SameLine();
                 // Position only: the facing is kept.
-                if (ImGui.Button("Move to me") && !gizmo.Apply(human, player.Position, human.Yaw))
-                    draftMessage = gizmo.View.Message ?? "Another change is in progress; not moved.";
+                if (ImGui.Button("Move to me"))
+                {
+                    DiscardEdits();
+                    if (!gizmo.Apply(human, player.Position, human.Yaw))
+                        draftMessage = gizmo.View.Message ?? "Another change is in progress; not moved.";
+                }
+                ImGui.SameLine();
             }
-            ImGui.SameLine();
             if (deletion.Draw(human.ObjectId, place))
+            {
+                DiscardEdits();
                 Send(run.DeleteHumanAsync(human), "Deleted the human actor. Its look stays in your catalogue.");
+            }
         }
-        if (draft.IsDirty)
-            ImGui.TextDisabled("Not applied yet.");
+        EditControls.DrawHistory(connection, human, locked, DiscardEdits, (target, origin) =>
+            gizmo.Apply(human, target.Position, target.Yaw, origin));
+        EditControls.DrawNotice(connection, human.ObjectId);
         if (draftMessage is { } typed)
             ImGui.TextColored(Waiting, typed);
 
@@ -282,16 +292,41 @@ internal sealed class HumanActorsSection
             var position = draft.Position;
             float x = position.X, y = position.Y, z = position.Z, facing = draft.Facing;
             ImGui.TextUnformatted("Position");
-            ScrubControls.Position("human-position", ref x, ref y, ref z, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
+            var changed = ScrubControls.Position("human-position", ref x, ref y, ref z, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
             ImGui.TextUnformatted("Facing (degrees)");
-            ScrubControls.FacingBar("human", ref facing, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
+            changed |= ScrubControls.FacingBar("human", ref facing, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
             if (!locked)
+            {
                 draft.Edit(new Vector3(x, y, z), facing);
+                StepEdit(gizmo, human, place, changed);
+            }
+            ImGui.TextDisabled(EditControls.EditHint);
         }
     }
 
-    // The existing typed Apply: one update from the shown revision through the gizmo's commit path.
-    private void ApplyDraft(HumanGizmoController gizmo)
+    /// <summary>UI 3 r1: cancellation first (context, then Escape), then completion, which makes the one apply call.</summary>
+    private void StepEdit(HumanGizmoController gizmo, HumanActorState human, SceneLocation place, bool changed)
+    {
+        if (EditControls.ContextOf(connection, human, place) is not { } context)
+        {
+            if (edits.IsOpen)
+                DiscardEdits();
+            return;
+        }
+        switch (edits.Step(context, EditControls.Signals(changed)))
+        {
+            case EditDecision.Commit:
+                CommitDraft(gizmo);
+                break;
+            case EditDecision.Discard:
+                draft.Reset();
+                draftMessage = null;
+                break;
+        }
+    }
+
+    // UI 3 r1: a finished edit: the existing validated draft, then one update through the gizmo's commit path.
+    private void CommitDraft(HumanGizmoController gizmo)
     {
         var result = draft.TryApply();
         switch (result.Status)
@@ -304,9 +339,11 @@ internal sealed class HumanActorsSection
                     draft.Reset();
                 break;
             case FurnitureDraftApplyStatus.NothingChanged:
-                draftMessage = "Nothing to apply.";
+                draftMessage = null;
                 break;
             default:
+                // Nothing is sent; the shared values are shown again.
+                draft.Reset();
                 draftMessage = result.Message;
                 break;
         }

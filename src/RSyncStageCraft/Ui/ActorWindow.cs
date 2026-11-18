@@ -35,8 +35,8 @@ namespace RSyncStageCraft.Ui;
 /// <para>
 /// UI 2: a status dot before each actor's name (the hosts' own per-object
 /// status, the reason on hover and under the selected heading); the selected
-/// actor's heading names it with its catalogue id, Apply, Reset, Move to me
-/// and Delete stay under it and the detailed controls are in a collapsed
+/// actor's heading names it with its catalogue id, Move to me, Delete,
+/// Undo and Redo (UI 3 r1) stay under it and the detailed controls are in a collapsed
 /// Details section; Delete asks for Confirm delete; Place actor here sits
 /// under the search, above the results. Scene here draws the same editor
 /// through <see cref="DrawSelectedHere"/>.
@@ -58,6 +58,8 @@ internal sealed class ActorWindow
     private readonly Func<PlayerPose?> pose;
     private readonly ActorDraft draft = new();
     private readonly ActorDeleteConfirmation deletion = new();
+    // UI 3 r1: apply-on-release for the selected creature's fields.
+    private readonly EditCommitSession edits = new();
     private string search = string.Empty;
     private string appliedSearch = string.Empty;
     private ActorCatalogEntry[] rows;
@@ -153,10 +155,30 @@ internal sealed class ActorWindow
         var scene = location()?.Scene;
         var selected = connection.Gizmo.View.Selected;
         deletion.ObserveSelection(selected, scene, deletion.Armed is null || NonHumanHere(selected, scene));
+        // UI 3 r1: before any commit, even while the editor is hidden: a selection, scene, connection,
+        // session or history change, or a newer revision of the actor, cancels an open field edit.
+        if (edits.IsOpen && edits.Observe(EditControls.ContextOf(connection, NonHumanStateHere(selected, scene), scene)))
+            draft.Reset();
 #if RSC_DEVELOPMENT
         humans.ObserveSelection(scene);
 #endif
     }
+
+    /// <summary>UI 3 r1: unload drops an unfinished field edit; nothing is sent.</summary>
+    internal void DiscardEdits()
+    {
+        edits.Close();
+        draft.Reset();
+#if RSC_DEVELOPMENT
+        humans.DiscardEdits();
+#endif
+    }
+
+    private ActorState? NonHumanStateHere(RscObjectId? objectId, SceneLocation? scene) =>
+        objectId is { } id && scene is { } place
+            ? connection.Runtime.DesiredLocalObjects().OfType<ActorState>()
+                .FirstOrDefault(actor => actor.ObjectId == id && actor.Location == place)
+            : null;
 
     /// <summary>UI 2 r2: whether this id is a desired non-human of this scene (the same snapshot the list reads).</summary>
     private bool NonHumanHere(RscObjectId? objectId, SceneLocation? scene) =>
@@ -426,12 +448,12 @@ internal sealed class ActorWindow
 
     /// <summary>
     /// The selected own actor. UI 2: the heading (name and catalogue id),
-    /// then Apply, Reset, Move to me and Delete (Confirm delete), outside the
-    /// collapse; the collapsed Details hold the kind and model, the gizmo
-    /// (Move and turn, Move, Rotate), the typed X/Y/Z, Facing and Scale and
-    /// the controls. The draft is unchanged: Apply sends exactly one update
-    /// from the shown revision and locks editing until the server's event;
-    /// Reset shows the shared values again.
+    /// then Move to me, Delete (Confirm delete), Undo and Redo, outside the
+    /// collapse; the collapsed Details hold the kind and model, Show gizmo,
+    /// the typed X/Y/Z, Facing and Scale and the controls. UI 3 r1: a finished
+    /// field edit sends exactly one update from the shown revision (Esc,
+    /// a selection or scene change cancels it) and locks editing until the
+    /// server's event.
     /// </summary>
     private void DrawProperties(bool connected, SceneLocation place, ActorState actor, FurnitureGizmoView gizmo, PlayerPose? player)
     {
@@ -443,33 +465,32 @@ internal sealed class ActorWindow
             draftMessage = null;
         draft.Sync(actor, locked);
 
+        // UI 3 r1: Apply and Reset are gone (fields save when finished); Undo and Redo join Move to me
+        // and Delete. Move to me takes the gizmo's apply path (one edit).
         using (ImRaii.Disabled(locked))
         {
-            if (ImGui.Button("Apply"))
-                ApplyDraft();
-            ImGui.SameLine();
-            using (ImRaii.Disabled(!draft.IsDirty))
-            {
-                if (ImGui.Button("Reset"))
-                {
-                    draft.Reset();
-                    draftMessage = null;
-                }
-            }
             if (player is not null)
             {
-                ImGui.SameLine();
                 if (ImGui.Button("Move to me"))
-                    Send(connection.Editor.SetActorTransformAsync(actor, new ActorTransformPatch(
-                            new Vector3State(player.Position.X, player.Position.Y, player.Position.Z), null, null)),
-                        "Moved the actor.");
+                {
+                    DiscardEdits();
+                    if (!connection.Gizmo.ApplyActor(actor, new ActorTransformPatch(
+                            new Vector3State(player.Position.X, player.Position.Y, player.Position.Z), null, null)))
+                        draftMessage = "Another change is in progress; not moved.";
+                }
+                ImGui.SameLine();
             }
-            ImGui.SameLine();
             if (deletion.Draw(actor.ObjectId, place))
+            {
+                DiscardEdits();
                 Send(connection.Editor.DeleteAsync(actor), "Deleted the actor.");
+            }
         }
-        if (draft.IsDirty)
-            ImGui.TextDisabled("Not applied yet.");
+        // Undo sends the transform only: the actor's controls are kept.
+        EditControls.DrawHistory(connection, actor, locked, DiscardEdits, (target, origin) =>
+            connection.Gizmo.ApplyActor(actor, new ActorTransformPatch(
+                new Vector3State(target.Position.X, target.Position.Y, target.Position.Z), target.Yaw, target.Scale), origin));
+        EditControls.DrawNotice(connection, actor.ObjectId);
         if (draftMessage is { } note)
             ImGui.TextColored(Waiting, note);
 
@@ -484,15 +505,19 @@ internal sealed class ActorWindow
             var position = draft.Position;
             float x = position.X, y = position.Y, z = position.Z, facing = draft.Facing, scale = draft.Scale;
             ImGui.TextUnformatted("Position");
-            ScrubControls.Position("actor-position", ref x, ref y, ref z, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
+            var changed = ScrubControls.Position("actor-position", ref x, ref y, ref z, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
             ImGui.TextUnformatted("Facing (degrees)");
-            ScrubControls.FacingBar("actor", ref facing, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
+            changed |= ScrubControls.FacingBar("actor", ref facing, MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
             // UI 3: a value bar with an exact typed value (no label gap); the draft still validates the bounds.
             ImGui.TextUnformatted("Scale");
-            ScrubControls.Bar("actor-scale", ref scale, ActorLimits.MinimumScale, ActorLimits.MaximumScale, "%.3f",
+            changed |= ScrubControls.Bar("actor-scale", ref scale, ActorLimits.MinimumScale, ActorLimits.MaximumScale, "%.3f",
                 $"Scale ({ActorLimits.MinimumScale} to {ActorLimits.MaximumScale})", MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
             if (!locked)
+            {
                 draft.Edit(new Vector3(x, y, z), facing, scale);
+                StepEdit(actor, place, changed);
+            }
+            ImGui.TextDisabled(EditControls.EditHint);
         }
         using (ImRaii.PushId("controls"))
             DrawControls(connected, actor);
@@ -556,7 +581,32 @@ internal sealed class ActorWindow
         }
     }
 
-    private void ApplyDraft()
+    /// <summary>
+    /// UI 3 r1: after the fields were drawn: cancellation first (context,
+    /// then Escape), then completion, which makes the one apply call.
+    /// </summary>
+    private void StepEdit(ActorState actor, SceneLocation place, bool changed)
+    {
+        if (EditControls.ContextOf(connection, actor, place) is not { } context)
+        {
+            if (edits.IsOpen)
+                DiscardEdits();
+            return;
+        }
+        switch (edits.Step(context, EditControls.Signals(changed)))
+        {
+            case EditDecision.Commit:
+                CommitDraft();
+                break;
+            case EditDecision.Discard:
+                draft.Reset();
+                draftMessage = null;
+                break;
+        }
+    }
+
+    /// <summary>UI 3 r1: a finished actor edit: the existing validated draft, then one ApplyActor (origin Edit).</summary>
+    private void CommitDraft()
     {
         var result = draft.TryApply();
         switch (result.Status)
@@ -570,9 +620,11 @@ internal sealed class ActorWindow
                 }
                 break;
             case FurnitureDraftApplyStatus.NothingChanged:
-                draftMessage = "Nothing to apply.";
+                draftMessage = null;
                 break;
             default:
+                // Nothing is sent; the shared values are shown again.
+                draft.Reset();
                 draftMessage = result.Message;
                 break;
         }

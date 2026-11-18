@@ -188,9 +188,12 @@ internal sealed class PluginConnection
             Editor,
             () => Service.SessionSerial,
             objectId => Runtime.DesiredLocalObjects()
-                .FirstOrDefault(state => state.ObjectId == objectId));
+                .FirstOrDefault(state => state.ObjectId == objectId),
+            () => History.Generation);
         // UI 3: a shown gizmo always offers the arrows and the facing ring together (a light still only moves).
         Gizmo.SetMode(Ui.GizmoModes.ComposedMode);
+        // UI 3 r1: the server's completion for each update this client sent goes to the session-only history.
+        Gizmo.Confirmed = receipt => History.Record(receipt);
         // A native fault retired an instance: release its receipt and respawn
         // it. An actor fault redraws actors only (furniture and lights keep theirs).
         Objects.Furniture.InstanceRetired += Runtime.ResetLocalObjects;
@@ -348,8 +351,10 @@ internal sealed class PluginConnection
                 {
                     HumanGizmo = new HumanGizmoController(sharedRun.SendTransformAsync,
                         objectId => Runtime.HumanActors.Read().Humans.FirstOrDefault(human => human.ObjectId == objectId),
-                        () => Service.SessionSerial);
+                        () => Service.SessionSerial,
+                        () => History.Generation);
                     HumanGizmo.SetMode(Ui.GizmoModes.ComposedMode);
+                    HumanGizmo.Confirmed = receipt => History.Record(receipt);
                 }
             }
             catch (Exception exception)
@@ -385,6 +390,26 @@ internal sealed class PluginConnection
 
     /// <summary>UI 3: the one Show gizmo toggle every editor and both overlays share (UI state only).</summary>
     internal Ui.GizmoToggle ShowGizmo { get; } = new();
+
+    /// <summary>UI 3 r1: this session's own confirmed transform edits, for Undo and Redo (never persisted).</summary>
+    internal TransformHistory History { get; } = new();
+
+    /// <summary>UI 3 r1: an object's current authoritative state on this client, of any kind, or null when it is gone.</summary>
+    internal AuthoritativeObjectState? Current(RscObjectId objectId) =>
+        Runtime.DesiredLocalObjects().FirstOrDefault(state => state.ObjectId == objectId)
+#if RSC_DEVELOPMENT
+        // Humans are edited (and so have history) in Debug only.
+        ?? (AuthoritativeObjectState?)Runtime.HumanActors.Read().Humans.FirstOrDefault(human => human.ObjectId == objectId)
+#endif
+        ;
+
+    /// <summary>UI 3 r1: whether either gizmo controller has an operation queued or in flight.</summary>
+    internal bool EditInFlight =>
+        !Gizmo.View.CanEdit
+#if RSC_DEVELOPMENT
+        || HumanGizmo is { View.CanEdit: false }
+#endif
+        ;
     internal RSyncStageCraftRuntime Runtime { get; }
     internal ServerConnectionService Service { get; }
 
@@ -476,6 +501,8 @@ internal sealed class PluginConnection
 
     internal void Shutdown()
     {
+        // UI 3 r1: unload drops the history first; a late completion carries an older generation and is ignored.
+        History.Clear();
         // From here on no copy makes a Glamourer call, whatever the
         // object host's state (a queued framework callback checks this).
         appearanceStopped = true;
