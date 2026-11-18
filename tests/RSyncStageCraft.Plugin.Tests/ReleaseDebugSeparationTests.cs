@@ -1014,7 +1014,7 @@ public sealed class ReleaseDebugSeparationTests
                      ("DrawProperties", "DrawPlaced"), ("DrawLightProperties", "DrawPlaced") })
             Assert.Contains(Plugin.Callers(method => method.Type == furniture && method.Name == target),
                 method => method.Type == furniture && method.Name == caller);
-        Assert.True(Plugin.UserStrings.Contains("Open in its tab"));
+        Assert.Contains("Open in its tab", Plugin.UserStrings);
         // UI 2 item 2: the catalogue is under a header, and Place light is drawn by the tab itself, not by the catalogue's selection.
         Assert.Contains(Plugin.ReferenceCallers(target => target.Type == "Dalamud.Bindings.ImGui.ImGui" && target.Name == "CollapsingHeader"),
             caller => caller.Type == furniture && caller.Name == "Draw");
@@ -1032,7 +1032,7 @@ public sealed class ReleaseDebugSeparationTests
     {
         // UI 2 item 7: the existing delete sends sit behind Confirm delete; only the owner's own editor draws it.
         const string confirmation = "RSyncStageCraft.Ui.ActorDeleteConfirmation";
-        Assert.True(Plugin.UserStrings.Contains("Confirm delete"));
+        Assert.Contains("Confirm delete", Plugin.UserStrings);
         Assert.Contains(Plugin.Callers(target => target.Type == confirmation && target.Name == "Draw"),
             caller => caller.Type == "RSyncStageCraft.Ui.ActorWindow" && caller.Name == "DrawProperties");
         // UI 2 r1: the selection-change path disarms it every frame from the plugin's draw, whichever editor is drawn.
