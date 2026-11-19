@@ -26,69 +26,6 @@ public static class AppearanceCaptureText
         "receive this text. A copied saved design may include its description, tags and mod-association metadata, but Glamourer " +
         "may not preserve every association. Penumbra mod files are never included, and the copy's appearance may differ.";
 
-    /// <summary>The button on another member's published entry.</summary>
-    public const string CopyButton = "Make a copy in Glamourer";
-
-    /// <summary>
-    /// What "Make a Copy" does and does not do, shown in the confirmation
-    /// and again with every result.
-    /// </summary>
-    public static IReadOnlyList<string> CopyFacts { get; } =
-    [
-        "This creates a local Glamourer design only, in your Glamourer folder \"" + AppearanceCopyNames.Folder + "\".",
-        "Nothing is applied: neither your character nor the owner's character changes.",
-        "No Penumbra files are downloaded. Only this appearance's Glamourer text is copied.",
-        "If the entry was captured from a saved design, the copy may include that design's description, tags, colour, " +
-            "display and reset settings, and Penumbra mod associations as metadata (mod folder names, names and settings), " +
-            "but Glamourer may not preserve every mod association. Penumbra mod files are never included. " +
-            "The associated mods may be missing from your Penumbra, so the resulting appearance may differ; no exact match is promised. " +
-            "The downloaded text also contains " +
-            "the design's original name, Glamourer folder, dates and links to the owner's other designs; the copy gets its own name and place.",
-        "Once created, the design stays in your Glamourer even if the owner unpublishes this entry. To remove it, delete it in Glamourer.",
-        "Each confirmation calls Glamourer at most once and creates at most one design. Nothing is retried automatically.",
-    ];
-
-    /// <summary>The outcome line of a copy attempt (followed by <see cref="CopyFacts"/>).</summary>
-    public static string CopyResult(AppearanceCopyOutcome outcome)
-    {
-        ArgumentNullException.ThrowIfNull(outcome);
-        var id = outcome.DesignId is { } guid ? guid.ToString("N")[..8] : null;
-        var inspect = outcome.Inspect.Count == 0
-            ? string.Empty
-            : " Glamourer now lists new design(s) with this name at " +
-              string.Join(", ", outcome.Inspect.Select(path => path.Length == 0 ? "(no folder)" : "\"" + path + "\"")) +
-              ". RSC does not claim them: they may have been made by this copy, by you, by a Glamourer rule or by another plugin. Inspect them in Glamourer.";
-        return outcome.Status switch
-        {
-            AppearanceCopyStatus.Created =>
-                $"Created the Glamourer design \"{outcome.FullPath}\" ({id}).",
-            AppearanceCopyStatus.CreatedElsewhere => outcome.FullPath is { Length: > 0 } path
-                ? $"Created the Glamourer design \"{outcome.DesignName}\" ({id}), but Glamourer placed it at \"{path}\". Move it in Glamourer if you like."
-                : $"Created the Glamourer design \"{outcome.DesignName}\" ({id}), but Glamourer did not place it in a folder. Check it in Glamourer.",
-            AppearanceCopyStatus.Uncertain =>
-                (outcome.ReportedSuccess ? "Glamourer reported success, but the design it reported could not be confirmed in its design list. " : string.Empty) +
-                "It is unknown whether Glamourer created the design, and RSC claims no design. Check Glamourer (folder \"" + AppearanceCopyNames.Folder +
-                "\") before trying again; nothing was retried, moved or deleted." + inspect,
-            AppearanceCopyStatus.CouldNotParse => "Glamourer could not read this appearance. Nothing was created.",
-            AppearanceCopyStatus.Busy => "A copy is already being made.",
-            AppearanceCopyStatus.OwnerUnknown => "Not connected: your account is not known yet. Nothing was created.",
-            AppearanceCopyStatus.OwnEntry => "This is your own entry; only other members' entries can be copied. Nothing was created.",
-            AppearanceCopyStatus.NotPublished => "This entry is no longer published to you. Nothing was created.",
-            AppearanceCopyStatus.TransferFailed => (outcome.Transfer?.Message ?? "The server could not be asked.") + " Nothing was created.",
-            AppearanceCopyStatus.TooLarge =>
-                $"This appearance's Glamourer text is larger than {Size(AppearanceCopyRules.MaximumTextBytes)}. Nothing was created.",
-            AppearanceCopyStatus.InvalidText => "This appearance's Glamourer text is empty or not valid text. Nothing was created.",
-            AppearanceCopyStatus.GlamourerUnavailable => "Glamourer is not available (it must be installed and enabled). Nothing was created.",
-            AppearanceCopyStatus.GlamourerIncompatible => "The installed Glamourer version is not supported. Nothing was created.",
-            AppearanceCopyStatus.DesignListFailed => "Glamourer's design list could not be read, so no name could be chosen safely. Nothing was created.",
-            AppearanceCopyStatus.FolderBlocked =>
-                $"A Glamourer design named \"{AppearanceCopyNames.Folder}\" is in the way of the folder. Rename or move it in Glamourer. Nothing was created.",
-            AppearanceCopyStatus.TooManyCopies => "Too many copies with this name already exist in Glamourer. Nothing was created.",
-            AppearanceCopyStatus.Cancelled => "Cancelled. Nothing was created.",
-            _ => "Unknown result. Check Glamourer.",
-        };
-    }
-
     public static string Title(AppearanceCapturePlan plan)
     {
         ArgumentNullException.ThrowIfNull(plan);
@@ -222,7 +159,6 @@ public static class AppearanceCaptureText
         AppearanceReadStatus.Unavailable => "Capture is not available: Penumbra and Glamourer must be installed, enabled and supported.",
         AppearanceReadStatus.PlayerNotFound => "Your character could not be found right now. Try again in a moment.",
         AppearanceReadStatus.StateLocked => "Another plugin has locked your Glamourer state, so it cannot be read.",
-        AppearanceReadStatus.DesignNotFound => "That saved design no longer exists.",
         AppearanceReadStatus.InvalidData =>
             "Glamourer returned a design RSC cannot use (it may be too large or in an unexpected format). " +
             "Check the design in Glamourer, then capture again.",

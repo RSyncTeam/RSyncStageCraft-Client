@@ -3,9 +3,6 @@ using RSyncStageCraft.Core.Protocol;
 
 namespace RSyncStageCraft.Core.Appearance;
 
-/// <summary>A saved Glamourer design the owner can capture (state only).</summary>
-public sealed record AppearanceDesignEntry(Guid Id, string Name);
-
 public enum AppearanceReadStatus
 {
     Ok,
@@ -15,8 +12,6 @@ public enum AppearanceReadStatus
     PlayerNotFound,
     /// <summary>Another plugin has locked the player's Glamourer state; it cannot be read.</summary>
     StateLocked,
-    /// <summary>The saved design no longer exists.</summary>
-    DesignNotFound,
     /// <summary>Glamourer returned data that is not canonical Base64 within the size limit.</summary>
     InvalidData,
     /// <summary>The read failed.</summary>
@@ -38,12 +33,6 @@ public interface IAppearanceCaptureReader
 {
     /// <summary>The local player's Glamourer state and Penumbra resource list.</summary>
     Task<AppearanceReadResult<AppearanceCaptureRead>> ReadCurrentCharacterAsync(CancellationToken cancellationToken);
-
-    /// <summary>The saved Glamourer designs (id and name).</summary>
-    Task<AppearanceReadResult<IReadOnlyList<AppearanceDesignEntry>>> ListDesignsAsync(CancellationToken cancellationToken);
-
-    /// <summary>One saved design's state, without applying it to anything.</summary>
-    Task<AppearanceReadResult<AppearanceCaptureRead>> ReadDesignAsync(AppearanceDesignEntry design, CancellationToken cancellationToken);
 }
 
 /// <summary>Capture is unavailable (no verified adapter is installed).</summary>
@@ -52,12 +41,6 @@ public sealed class UnavailableAppearanceCaptureReader : IAppearanceCaptureReade
     public static UnavailableAppearanceCaptureReader Instance { get; } = new();
 
     public Task<AppearanceReadResult<AppearanceCaptureRead>> ReadCurrentCharacterAsync(CancellationToken cancellationToken) =>
-        Task.FromResult(new AppearanceReadResult<AppearanceCaptureRead>(AppearanceReadStatus.Unavailable));
-
-    public Task<AppearanceReadResult<IReadOnlyList<AppearanceDesignEntry>>> ListDesignsAsync(CancellationToken cancellationToken) =>
-        Task.FromResult(new AppearanceReadResult<IReadOnlyList<AppearanceDesignEntry>>(AppearanceReadStatus.Unavailable));
-
-    public Task<AppearanceReadResult<AppearanceCaptureRead>> ReadDesignAsync(AppearanceDesignEntry design, CancellationToken cancellationToken) =>
         Task.FromResult(new AppearanceReadResult<AppearanceCaptureRead>(AppearanceReadStatus.Unavailable));
 }
 
@@ -116,20 +99,6 @@ public sealed class AppearanceAuthoring
     public async Task<AppearanceCaptureOutcome> CaptureCurrentCharacterAsync(CancellationToken cancellationToken) =>
         await PlanAsync(await reader.ReadCurrentCharacterAsync(cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
 
-    public Task<AppearanceReadResult<IReadOnlyList<AppearanceDesignEntry>>> ListDesignsAsync(CancellationToken cancellationToken) =>
-        reader.ListDesignsAsync(cancellationToken);
-
-    /// <summary>Reads a saved design's state (not applied to anything) and plans a state-only bundle.</summary>
-    public async Task<AppearanceCaptureOutcome> CaptureDesignAsync(AppearanceDesignEntry design, CancellationToken cancellationToken)
-    {
-        ArgumentNullException.ThrowIfNull(design);
-        var read = await reader.ReadDesignAsync(design, cancellationToken).ConfigureAwait(false);
-        // A saved design never carries Penumbra files, whatever a reader returns.
-        if (read.Ok)
-            read = read with { Value = Normalize(read.Value!, AppearanceCaptureSource.SavedDesign, design.Name, design.Id) };
-        return await PlanAsync(read, cancellationToken).ConfigureAwait(false);
-    }
-
     /// <summary>
     /// Uploads a confirmed capture: each missing blob in full (re-read and
     /// re-hashed while it is encoded; any change fails the upload before the
@@ -184,14 +153,13 @@ public sealed class AppearanceAuthoring
     /// <summary>Null when the snapshot is unchanged; otherwise why nothing may be sent.</summary>
     private async Task<AppearanceTransferStatus?> StillSameAsync(AppearanceCapturePlan plan, CancellationToken cancellationToken)
     {
-        var read = plan.Source == AppearanceCaptureSource.SavedDesign
-            ? plan.Read.DesignId is { } id
-                ? await reader.ReadDesignAsync(new AppearanceDesignEntry(id, plan.Read.DesignName ?? string.Empty), cancellationToken).ConfigureAwait(false)
-                : new AppearanceReadResult<AppearanceCaptureRead>(AppearanceReadStatus.Failed)
-            : await reader.ReadCurrentCharacterAsync(cancellationToken).ConfigureAwait(false);
+        // Cleanup 1: only the current character is captured here, so only it can be read again.
+        if (plan.Source != AppearanceCaptureSource.CurrentCharacter)
+            return AppearanceTransferStatus.CaptureChanged;
+        var read = await reader.ReadCurrentCharacterAsync(cancellationToken).ConfigureAwait(false);
         if (!read.Ok)
             return AppearanceTransferStatus.CaptureChanged;
-        var again = Normalize(read.Value!, plan.Source, plan.Read.DesignName, plan.Read.DesignId);
+        var again = read.Value!;
         // Hashing runs off the framework thread (the read may complete there).
         var fingerprint = await Task.Run(() => AppearanceCapturePlanner.Fingerprint(again), cancellationToken).ConfigureAwait(false);
         if (!string.Equals(fingerprint, plan.Fingerprint, StringComparison.Ordinal) || owner() is not { IsValid: true } self)
@@ -209,16 +177,6 @@ public sealed class AppearanceAuthoring
     /// <summary>The capture's working file is a temporary file of the cache: it counts toward the cache limit.</summary>
     private async Task<IDisposable?> ReserveWorkingFileAsync(long bytes, CancellationToken cancellationToken) =>
         await client.Cache.ReserveAsync(bytes, cancellationToken).ConfigureAwait(false);
-
-    /// <summary>A saved design never carries Penumbra files, whatever a reader returned.</summary>
-    private static AppearanceCaptureRead Normalize(AppearanceCaptureRead read, AppearanceCaptureSource source, string? designName, Guid? designId) =>
-        source == AppearanceCaptureSource.SavedDesign
-            ? read with
-            {
-                Source = AppearanceCaptureSource.SavedDesign, Resources = [], DesignName = designName, DesignId = designId, PenumbraModDirectory = null, Player = null,
-                CharacterRace = null,
-            }
-            : read;
 
     public static bool IsValidName(string? name) =>
         name is not null && name.Trim().Length > 0 && Encoding.UTF8.GetByteCount(name.Trim()) <= MaximumNameBytes &&

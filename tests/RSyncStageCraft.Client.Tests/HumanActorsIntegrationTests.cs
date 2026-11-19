@@ -266,13 +266,12 @@ public sealed class HumanActorsIntegrationTests : IDisposable
         Assert.True(row.IsOwn);
         // Private: not yet offered in Actors.
         Assert.False(row.CanUseInActors);
-        Assert.Equal(HumanLookCatalogue.CopyDisabled, row.CopyRefusal);
 
         Assert.True((await HumanLookCatalogue.PublishAsync(owner.Transfer, id, CancellationToken.None)).Succeeded);
         (_, rows) = await HumanLookCatalogue.LoadAsync(owner.Transfer, PlayerA, CancellationToken.None);
         Assert.True(Assert.Single(rows).CanUseInActors);
 
-        // Another member sees the published look: a human look, never offered for Copy or Actors.
+        // Another member sees the published look: a human look, never offered for Actors.
         var cache = new AppearanceBlobCache(Folder("b-cache"));
         using var b = new AppearanceTransferClient(() => service.Settings(PlayerB.Value), cache, null, service);
         var (seen, others) = await HumanLookCatalogue.LoadAsync(b, PlayerB, CancellationToken.None);
@@ -281,7 +280,6 @@ public sealed class HumanActorsIntegrationTests : IDisposable
         Assert.True(other.IsHumanLook);
         Assert.False(other.IsOwn);
         Assert.False(other.CanUseInActors);
-        Assert.Equal(HumanLookCatalogue.CopyDisabled, other.CopyRefusal);
     }
 
     [Fact]
@@ -294,7 +292,6 @@ public sealed class HumanActorsIntegrationTests : IDisposable
             var row = new HumanLookRow(bundle, format, IsOwn: true);
             Assert.False(row.IsHumanLook);
             Assert.False(row.CanUseInActors);
-            Assert.Null(row.CopyRefusal);
         }
         Assert.True(new HumanLookRow(bundle, AppearanceLimits.HumanPackageFormatVersion, IsOwn: true).CanUseInActors);
         Assert.False(new HumanLookRow(bundle, AppearanceLimits.HumanPackageFormatVersion, IsOwn: false).CanUseInActors);

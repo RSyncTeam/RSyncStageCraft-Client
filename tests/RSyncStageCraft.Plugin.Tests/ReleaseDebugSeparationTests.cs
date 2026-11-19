@@ -481,6 +481,26 @@ public sealed class ReleaseDebugSeparationTests
         Assert.DoesNotContain(Plugin.UserStrings, value => value.StartsWith("Glamourer." + subscriber, StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData("AddDesign")]
+    [InlineData("GetDesignList")]
+    [InlineData("GetDesignListExtended")]
+    [InlineData("GetDesignBase64")]
+    public void NoBuildUsesGlamourersSavedDesignLibrary(string subscriber)
+    {
+        // Cleanup 1: Load saved Glamourer designs, Capture design (state only)
+        // and Make a copy are retired in both builds, with their adapters.
+        Assert.DoesNotContain(Plugin.ReferencedTypeNames, name => name == "Glamourer.Api.IpcSubscribers." + subscriber);
+        Assert.Empty(Plugin.ReferenceCallers(target => target.Type == "Glamourer.Api.IpcSubscribers." + subscriber));
+        Assert.DoesNotContain(Plugin.UserStrings, value => value.StartsWith("Glamourer." + subscriber, StringComparison.Ordinal));
+        Assert.False(Plugin.HasType("RSyncStageCraft.Adapters.DalamudGlamourerDesignIpc"));
+        var client = typeof(RSyncStageCraft.Core.RSyncStageCraftRuntime).Assembly;
+        Assert.Null(client.GetType("RSyncStageCraft.Core.Appearance.AppearanceCopier"));
+        Assert.Null(client.GetType("RSyncStageCraft.Core.Appearance.IGlamourerDesignIpc"));
+        foreach (var label in new[] { "Load saved Glamourer designs", "Capture design (state only)", "Create the copy" })
+            Assert.DoesNotContain(Plugin.UserStrings, value => value.Contains(label, StringComparison.Ordinal));
+    }
+
     [Fact]
     public void EveryGlamourerSubscriberReferencedIsOnTheAllowlistAndNoneIsAnEvent()
     {
@@ -489,7 +509,9 @@ public sealed class ReleaseDebugSeparationTests
         const string prefix = "Glamourer.Api.IpcSubscribers.";
         var allowed = new HashSet<string>(StringComparer.Ordinal)
         {
-            "ApiVersion", "AddDesign", "GetDesignList", "GetDesignListExtended", "GetDesignBase64", "GetStateBase64",
+            // Cleanup 1: the saved-design library calls (AddDesign, GetDesignList,
+            // GetDesignListExtended, GetDesignBase64) are gone from both builds.
+            "ApiVersion", "GetStateBase64",
         };
         if (DebugBuild())
         {

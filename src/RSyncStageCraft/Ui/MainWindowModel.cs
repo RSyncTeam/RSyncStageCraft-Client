@@ -427,9 +427,9 @@ internal static class PluginLines
             return $"{name} is a version RSC cannot use. Update {name}, then press Refresh plugin status.{Effects(name)}";
         return name switch
         {
-            Penumbra => "Penumbra is not available. Capturing your current character is disabled; " +
-                        "saved Glamourer designs can still be captured. Install or enable Penumbra, then press Refresh plugin status.",
-            Glamourer => "Glamourer is not available. Capturing appearances and Make a copy are disabled. " +
+            Penumbra => "Penumbra is not available. Capturing your current character is disabled. " +
+                        "Install or enable Penumbra, then press Refresh plugin status.",
+            Glamourer => "Glamourer is not available. Capturing appearances is disabled. " +
                          "Install or enable Glamourer, then press Refresh plugin status.",
             _ => $"{name} is not available. Install or enable {name}, then press Refresh plugin status.",
         };
@@ -441,30 +441,23 @@ internal static class PluginLines
     /// <summary>What a missing plugin disables (no plugin is needed to connect, place or draw).</summary>
     private static string Effects(string name) => name switch
     {
-        Penumbra => " Capturing your current character is disabled; saved Glamourer designs can still be captured.",
-        Glamourer => " Capturing appearances and Make a copy are disabled.",
+        Penumbra => " Capturing your current character is disabled.",
+        Glamourer => " Capturing appearances is disabled.",
         _ => string.Empty,
     };
 }
 
 /// <summary>
 /// Which Appearances actions the plugins allow.
-/// Penumbra is needed only to capture the current character; Glamourer for
-/// every capture (current character and saved designs) and for Make a copy.
+/// Capturing the current character needs both Penumbra and Glamourer.
 /// A button is disabled while its plugin is unavailable; the capture reader
-/// and the copier still refuse on their own if a plugin goes away between
-/// the frame that showed the button and the click (the existing backstops).
+/// still refuses on its own if a plugin goes away between the frame that
+/// showed the button and the click (the existing backstop).
 /// </summary>
 internal sealed record AppearanceGate(bool PenumbraReady, bool GlamourerReady, IReadOnlyList<string> MissingLines)
 {
     /// <summary>"Capture my current character".</summary>
     internal bool CanCaptureCurrent => PenumbraReady && GlamourerReady;
-
-    /// <summary>"Load saved Glamourer designs" and "Capture design (state only)".</summary>
-    internal bool CanUseSavedDesigns => GlamourerReady;
-
-    /// <summary>"Make a copy" and "Create the copy".</summary>
-    internal bool CanCopy => GlamourerReady;
 
     /// <summary>From the last plugin status observation. A plugin with no health entry counts as unavailable.</summary>
     internal static AppearanceGate From(IReadOnlyList<DependencyHealth> dependencies)
@@ -488,18 +481,13 @@ internal sealed record AppearanceGate(bool PenumbraReady, bool GlamourerReady, I
 
 /// <summary>
 /// The catch-all text for a failed appearance operation.
-/// Neither text promises that nothing changed: an upload, rename or copy may
-/// have taken effect. A copy's result is in Glamourer, not in the list.
+/// It does not promise that nothing changed: an upload or rename may have
+/// taken effect.
 /// </summary>
 internal static class AppearanceOperationText
 {
     internal const string FailedText =
         "Something went wrong (details in the log). Refresh the list to see the current state, then try again.";
-
-    internal const string CopyFailedText =
-        "Something went wrong (details in the log). Check Glamourer for the copy before trying again.";
-
-    internal static string Failed(bool copy) => copy ? CopyFailedText : FailedText;
 
     /// <summary>
     /// When closing the window discards an

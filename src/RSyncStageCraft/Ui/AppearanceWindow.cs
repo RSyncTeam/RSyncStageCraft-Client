@@ -18,9 +18,8 @@ namespace RSyncStageCraft.Ui;
 /// explicit revision, and manage the owner's entries (rename, publish to this
 /// private group, unpublish, delete). Other group members' published entries
 /// are listed read-only; the server enforces ownership anyway. Nothing is
-/// applied to any character or puppet here. Another member's
-/// published entry can be copied into the recipient's own Glamourer as a new
-/// local design, after an explicit confirmation (one design per confirmation).
+/// applied to any character or puppet here, and nothing is written to
+/// Glamourer's design library.
 /// <para>
 /// Threading: work runs on the thread pool one operation at a time; its
 /// completion is queued and applied by <see cref="ProcessCompletions"/>,
@@ -37,7 +36,6 @@ namespace RSyncStageCraft.Ui;
 internal sealed class AppearanceWindow
 {
     private const string NewEntryDefaultName = "My appearance";
-    private const string DesignEntryDefaultName = "My saved design";
     private static readonly Vector4 Good = new(0.45f, 0.85f, 0.45f, 1f);
     private static readonly Vector4 Waiting = new(0.95f, 0.8f, 0.35f, 1f);
     private static readonly Vector4 Bad = new(0.95f, 0.45f, 0.4f, 1f);
@@ -63,18 +61,13 @@ internal sealed class AppearanceWindow
     private string? message;
     private AppearanceUsage? usage;
     private IReadOnlyList<AppearanceBundleSummary> bundles = [];
-    private IReadOnlyList<AppearanceDesignEntry> designs = [];
     private AppearanceCapturePlan? plan;
     private CancellationTokenSource? operation;
     private string? busyLabel;
-    private Guid? selectedDesign;
     private string newName = NewEntryDefaultName;
     private bool asRevision;
     private ContentHash? revisionTarget;
     private ContentHash? confirmDelete;
-    private ContentHash? confirmCopy;
-    private bool copyRunning;
-    private string? copyResult;
     private bool refreshAfter;
 
     // Set from the upload's thread: while a commit request is in flight the
@@ -147,16 +140,13 @@ internal sealed class AppearanceWindow
         }
         if (message is { } text)
             ImGui.TextWrapped(text);
-        if (copyResult is { } result)
-            DrawCopyResult(result);
 
         DrawUsage();
         ImGui.Spacing();
         ImGui.Separator();
 #if RSC_DEVELOPMENT
         // UI 1: human looks first (save, upload, then publish and choose in My appearances below).
-        // UI 2: the older capture and saved-design controls are not offered in Debug; existing entries
-        // (and Make a copy for others' published ones) are still listed below, unchanged.
+        // UI 2: the older capture controls are not offered in Debug; existing entries are still listed below.
         humanLooks.Draw(connection);
         RefreshAfterHumanUpload();
         DrawEntries(authoring, self);
@@ -209,11 +199,6 @@ internal sealed class AppearanceWindow
             message = AppearanceOperationText.AfterCloseDiscard(message, planMessage);
             planMessage = null;
         }
-        // A copy still asking the server is cancelled; once Glamourer is
-        // called the attempt finishes on its own (no partial step).
-        if (copyRunning)
-            operation?.Cancel();
-        confirmCopy = null;
     }
 
     private void DrawUsage()
@@ -239,7 +224,7 @@ internal sealed class AppearanceWindow
         ImGui.TextUnformatted("Capture");
         ImGui.TextWrapped(AppearanceCaptureText.ReadOnlyNote);
         // One line per missing plugin, saying what it disables (no banner),
-        // also while a capture is under review (Make a copy is below).
+        // also while a capture is under review.
         foreach (var line in allowed.MissingLines)
         {
             ImGui.PushTextWrapPos(0f);
@@ -255,33 +240,6 @@ internal sealed class AppearanceWindow
         {
             if (ImGui.Button("Capture my current character"))
                 Run("Reading your appearance...", authoring.CaptureCurrentCharacterAsync, OnCaptured);
-        }
-        ImGui.SameLine();
-        using (ImRaii.Disabled(Busy || !allowed.CanUseSavedDesigns))
-        {
-            if (ImGui.Button("Load saved Glamourer designs"))
-                Run("Reading your saved designs...", authoring.ListDesignsAsync, OnDesigns);
-        }
-        if (designs.Count == 0)
-            return;
-        ImGui.TextDisabled($"A saved design is captured as Glamourer state only ({AppearanceCaptureText.StateOnlyLabel}).");
-        using (var child = ImRaii.Child("##appearance-designs", new Vector2(-1, 140), true))
-        {
-            if (child.Success)
-            {
-                foreach (var design in designs)
-                {
-                    using var id = ImRaii.PushId(design.Id.ToString("N"));
-                    if (ImGui.Selectable($"{design.Name}##design", selectedDesign == design.Id))
-                        selectedDesign = design.Id;
-                }
-            }
-        }
-        var chosen = designs.FirstOrDefault(design => design.Id == selectedDesign);
-        using (ImRaii.Disabled(Busy || chosen is null || !allowed.CanUseSavedDesigns))
-        {
-            if (ImGui.Button("Capture design (state only)") && chosen is not null)
-                Run("Reading the design...", token => authoring.CaptureDesignAsync(chosen, token), OnCaptured);
         }
     }
 
@@ -408,80 +366,14 @@ internal sealed class AppearanceWindow
             ImGui.SameLine();
             ImGui.TextDisabled($"by {OwnerLabel(bundle)} · {AppearanceCaptureText.Size(bundle.TotalBytes)}");
 #if RSC_DEVELOPMENT
-            // I1: a human look is for human actors; Make a Copy is not offered, with the reason.
-            // An unread manifest might be a human look: Copy is held back until it is classified (fails closed).
-            if ((formats.ContainsKey(bundle.BundleId) ? HumanRow(bundle, self).CopyRefusal : HumanLookCatalogue.CopyUnclassified) is { } copyRefusal)
+            // I1: another member's human look is labelled as one (it is used for human actors).
+            if (formats.ContainsKey(bundle.BundleId) && HumanRow(bundle, self).IsHumanLook)
             {
-                if (formats.ContainsKey(bundle.BundleId))
-                {
-                    ImGui.SameLine();
-                    ImGui.TextColored(Waiting, HumanLookCatalogue.Kind);
-                }
-                ImGui.TextDisabled(copyRefusal);
-                continue;
+                ImGui.SameLine();
+                ImGui.TextColored(Waiting, HumanLookCatalogue.Kind);
             }
 #endif
-            // Only another member's published entry, and only while this
-            // account's own id is known (fails closed otherwise).
-            if (connection.AppearanceCopy is not { } copier || self is not { } user || bundle.Owner == user.Value || !bundle.Published)
-                continue;
-            if (confirmCopy == bundle.BundleId)
-            {
-                DrawCopyConfirmation(copier, bundle);
-            }
-            else
-            {
-                using (ImRaii.Disabled(Busy || !allowed.CanCopy))
-                {
-                    if (ImGui.Button(AppearanceCaptureText.CopyButton))
-                        confirmCopy = bundle.BundleId;
-                }
-            }
         }
-    }
-
-    private void DrawCopyConfirmation(AppearanceCopier copier, AppearanceBundleSummary bundle)
-    {
-        ImGui.Indent(0f);
-        ImGui.PushTextWrapPos(0f);
-        ImGui.TextUnformatted($"Make a copy of \"{Label(bundle)}\" by {OwnerLabel(bundle)} in your Glamourer?");
-        foreach (var fact in AppearanceCaptureText.CopyFacts)
-            ImGui.TextUnformatted("- " + fact);
-        ImGui.PopTextWrapPos();
-        using (ImRaii.Disabled(Busy || !allowed.CanCopy))
-        {
-            if (ImGui.Button("Create the copy"))
-            {
-                // One confirmation, one attempt: the confirmation closes on its
-                // first click, the window runs one operation at a time, and the
-                // copier refuses a second attempt while one runs.
-                confirmCopy = null;
-                copyResult = null;
-                copyRunning = true;
-                Run("Making a copy in Glamourer...", token => copier.CopyAsync(bundle, token), OnCopied);
-            }
-        }
-        ImGui.SameLine();
-        if (ImGui.Button("Cancel##copy"))
-            confirmCopy = null;
-        ImGui.Unindent(0f);
-    }
-
-    private void DrawCopyResult(string result)
-    {
-        ImGui.PushTextWrapPos(0f);
-        ImGui.TextUnformatted(result);
-        foreach (var fact in AppearanceCaptureText.CopyFacts)
-            ImGui.TextUnformatted("- " + fact);
-        ImGui.PopTextWrapPos();
-        if (ImGui.Button("Dismiss##copy-result"))
-            copyResult = null;
-    }
-
-    private void OnCopied(AppearanceCopyOutcome outcome)
-    {
-        copyRunning = false;
-        copyResult = AppearanceCaptureText.CopyResult(outcome);
     }
 
     private void DrawOwnEntry(AppearanceAuthoring authoring, AppearanceBundleSummary bundle)
@@ -647,26 +539,13 @@ internal sealed class AppearanceWindow
         }
         DiscardPlan();
         plan = outcome.Plan;
-        // A neutral default: the local design name is selection data and goes
-        // to the server only if the owner types it as the entry's name.
-        newName = outcome.Plan.Source == AppearanceCaptureSource.SavedDesign ? DesignEntryDefaultName : NewEntryDefaultName;
+        newName = NewEntryDefaultName;
         asRevision = false;
         revisionTarget = null;
         message = outcome.Plan.CanUpload
             ? "Review what would be uploaded, then confirm or discard."
             : AppearanceCaptureText.Refusal(outcome.Plan.Refusal, outcome.Plan.ConflictingGamePath);
         planMessage = message;
-    }
-
-    private void OnDesigns(AppearanceReadResult<IReadOnlyList<AppearanceDesignEntry>> result)
-    {
-        if (!result.Ok)
-        {
-            message = AppearanceCaptureText.Read(result.Status);
-            return;
-        }
-        designs = result.Value!.OrderBy(design => design.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
-        message = designs.Count == 0 ? "You have no saved Glamourer designs." : null;
     }
 
     private void OnUploaded(AppearanceUploadOutcome outcome)
@@ -814,7 +693,7 @@ internal sealed class AppearanceWindow
                 apply = () =>
                 {
                     log?.Invoke($"RSC appearance operation \"{label}\" failed ({type}).");
-                    message = AppearanceOperationText.Failed(copyRunning);
+                    message = AppearanceOperationText.FailedText;
                 };
             }
             completions.Enqueue(() =>
@@ -826,13 +705,12 @@ internal sealed class AppearanceWindow
                 catch (Exception exception) when (exception is not OutOfMemoryException)
                 {
                     log?.Invoke($"RSC appearance result could not be applied ({exception.GetType().Name}).");
-                    message = AppearanceOperationText.Failed(copyRunning);
+                    message = AppearanceOperationText.FailedText;
                 }
                 finally
                 {
                     operation = null;
                     busyLabel = null;
-                    copyRunning = false;
                     Volatile.Write(ref uploadPhase, -1);
                     cancel.Dispose();
                 }

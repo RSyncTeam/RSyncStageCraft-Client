@@ -36,7 +36,6 @@ internal sealed class PluginConnection
     private readonly Func<ActorSuppression> actorsSuppressed;
     private readonly ITargetManager targets;
     private readonly Action<string> log;
-    private volatile bool appearanceStopped;
     // Written on the game thread: GPose or a cutscene was active at the last frame.
     private volatile bool actorsWereSuppressed;
     private readonly object gate = new();
@@ -226,19 +225,12 @@ internal sealed class PluginConnection
                 () => Service.SelfUserId,
                 appearanceCache.TemporaryDirectory,
                 captureOptions);
-            // "Make a Copy": a local Glamourer design from another member's
-            // published entry; only Glamourer.AddDesign and the read-only
-            // design list are bound.
-            AppearanceCopy = new AppearanceCopier(
-                appearanceTransfer, dispatcher, new DalamudGlamourerDesignIpc(pluginInterface), () => Service.SelfUserId,
-                () => dispatcher.IsUnloading || appearanceStopped, log);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             appearanceCache = null;
             appearanceTransfer = null;
             Appearance = null;
-            AppearanceCopy = null;
             log("RSC appearances are unavailable: the appearance cache folder could not be prepared.");
         }
 #if RSC_DEVELOPMENT
@@ -416,9 +408,6 @@ internal sealed class PluginConnection
     /// <summary>The owner's appearance capture and catalogue.</summary>
     internal AppearanceAuthoring? Appearance { get; }
 
-    /// <summary>"Make a Copy" as a local Glamourer design; null when appearances are unavailable.</summary>
-    internal AppearanceCopier? AppearanceCopy { get; }
-
     internal bool HasStoredKey
     {
         get
@@ -503,9 +492,6 @@ internal sealed class PluginConnection
     {
         // UI 3 r1: unload drops the history first; a late completion carries an older generation and is ignored.
         History.Clear();
-        // From here on no copy makes a Glamourer call, whatever the
-        // object host's state (a queued framework callback checks this).
-        appearanceStopped = true;
 #if RSC_DEVELOPMENT
         // T3-1 (S2): its command first, then its puppet, before the framework update and the actor host stop.
         t31?.Shutdown();

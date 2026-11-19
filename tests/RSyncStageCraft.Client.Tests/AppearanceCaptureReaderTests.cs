@@ -126,12 +126,6 @@ public sealed class AppearanceCaptureReaderTests : IDisposable
         var reader = new GameAppearanceCaptureReader(new FrameworkDispatcher(), new FakeLocator(Player), ipc);
 
         Assert.Equal(AppearanceReadStatus.Unavailable, (await reader.ReadCurrentCharacterAsync(CancellationToken.None)).Status);
-        if (glamourer != AppearanceApiState.Ready)
-        {
-            Assert.Equal(AppearanceReadStatus.Unavailable, (await reader.ListDesignsAsync(CancellationToken.None)).Status);
-            Assert.Equal(AppearanceReadStatus.Unavailable,
-                (await reader.ReadDesignAsync(new AppearanceDesignEntry(Guid.NewGuid(), "x"), CancellationToken.None)).Status);
-        }
         Assert.DoesNotContain(ipc.Calls, call => call.StartsWith("Get", StringComparison.Ordinal));
     }
 
@@ -167,11 +161,9 @@ public sealed class AppearanceCaptureReaderTests : IDisposable
     [InlineData("-_-_")]            // URL alphabet
     public async Task MalformedOrNullGlamourerDataIsRefused(string? data)
     {
-        var ipc = new FakeIpc { StateText = data, DesignText = data };
+        var ipc = new FakeIpc { StateText = data };
         var reader = new GameAppearanceCaptureReader(new FrameworkDispatcher(), new FakeLocator(Player), ipc);
         Assert.Equal(AppearanceReadStatus.InvalidData, (await reader.ReadCurrentCharacterAsync(CancellationToken.None)).Status);
-        var design = await reader.ReadDesignAsync(new AppearanceDesignEntry(Guid.NewGuid(), "x"), CancellationToken.None);
-        Assert.Equal(data is null ? AppearanceReadStatus.DesignNotFound : AppearanceReadStatus.InvalidData, design.Status);
     }
 
     [Fact]
@@ -182,11 +174,9 @@ public sealed class AppearanceCaptureReaderTests : IDisposable
         Assert.Equal(limit, atLimit.Length);
         Assert.True(GameAppearanceCaptureReader.IsCanonicalBase64(atLimit));
         var over = Convert.ToBase64String(new byte[limit / 4 * 3 + 3]);
-        var ipc = new FakeIpc { StateText = over, DesignText = over };
+        var ipc = new FakeIpc { StateText = over };
         var reader = new GameAppearanceCaptureReader(new FrameworkDispatcher(), new FakeLocator(Player), ipc);
         Assert.Equal(AppearanceReadStatus.InvalidData, (await reader.ReadCurrentCharacterAsync(CancellationToken.None)).Status);
-        Assert.Equal(AppearanceReadStatus.InvalidData,
-            (await reader.ReadDesignAsync(new AppearanceDesignEntry(Guid.NewGuid(), "x"), CancellationToken.None)).Status);
     }
 
     [Fact]
@@ -195,79 +185,31 @@ public sealed class AppearanceCaptureReaderTests : IDisposable
         // The Appearances buttons follow the last plugin status;
         // if a plugin goes away between that frame and the click, the reader
         // refuses on its own and makes no read call (the existing backstop).
-        var id = Guid.NewGuid();
-        var ipc = new FakeIpc { Designs = new() { [id] = "Evening" }, DesignText = State };
+        var ipc = new FakeIpc();
         var reader = new GameAppearanceCaptureReader(new FrameworkDispatcher(), new FakeLocator(Player), ipc);
 
         ipc.Penumbra = AppearanceApiState.Unavailable;
         Assert.Equal(AppearanceReadStatus.Unavailable, (await reader.ReadCurrentCharacterAsync(CancellationToken.None)).Status);
         Assert.DoesNotContain(ipc.Calls, call => call.StartsWith("Get", StringComparison.Ordinal));
 
-        // Penumbra alone does not block saved designs while Glamourer is there.
-        var list = await reader.ListDesignsAsync(CancellationToken.None);
-        Assert.Equal(AppearanceReadStatus.Ok, list.Status);
-        Assert.Equal(AppearanceReadStatus.Ok, (await reader.ReadDesignAsync(list.Value![0], CancellationToken.None)).Status);
-        Assert.DoesNotContain(ipc.Calls, call => call is "GetModDirectory" or "GetGameObjectResourcePaths" or "GetStateBase64");
-
         ipc.Calls.Clear();
+        ipc.Penumbra = AppearanceApiState.Ready;
         ipc.Glamourer = AppearanceApiState.Unavailable;
-        Assert.Equal(AppearanceReadStatus.Unavailable, (await reader.ListDesignsAsync(CancellationToken.None)).Status);
-        Assert.Equal(AppearanceReadStatus.Unavailable, (await reader.ReadDesignAsync(list.Value[0], CancellationToken.None)).Status);
+        Assert.Equal(AppearanceReadStatus.Unavailable, (await reader.ReadCurrentCharacterAsync(CancellationToken.None)).Status);
         Assert.DoesNotContain(ipc.Calls, call => call.StartsWith("Get", StringComparison.Ordinal));
-    }
-
-    [Fact]
-    public async Task SavedDesignsAreListedAndReadWithoutAnyPlayerCall()
-    {
-        var id = Guid.NewGuid();
-        var ipc = new FakeIpc { Designs = new() { [id] = "Evening" }, DesignText = State };
-        var locator = new FakeLocator(Player);
-        var reader = new GameAppearanceCaptureReader(new FrameworkDispatcher(), locator, ipc);
-
-        var list = await reader.ListDesignsAsync(CancellationToken.None);
-        Assert.Equal(new AppearanceDesignEntry(id, "Evening"), Assert.Single(list.Value!));
-        var design = await reader.ReadDesignAsync(list.Value![0], CancellationToken.None);
-        Assert.Equal(AppearanceReadStatus.Ok, design.Status);
-        Assert.Equal(AppearanceCaptureSource.SavedDesign, design.Value!.Source);
-        Assert.Empty(design.Value.Resources);
-        Assert.Null(design.Value.Player);
-        Assert.Equal(new[] { "GlamourerState", "GetDesignList", "GlamourerState", "GetDesignBase64" }, ipc.Calls);
-        Assert.Equal(0, locator.Lookups);
-
-        // The design id and name never enter the bundle.
-        using var plan = await AppearanceCapturePlanner.PlanAsync(new RscUserId("alice"), design.Value, Path.Combine(root, "work"));
-        var manifest = System.Text.Encoding.UTF8.GetString(plan.Manifest!.CanonicalBytes);
-        Assert.DoesNotContain(id.ToString(), manifest, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain(id.ToString("N"), manifest, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("Evening", manifest, StringComparison.Ordinal);
-
-        ipc.Designs = null;
-        Assert.Equal(AppearanceReadStatus.Failed, (await reader.ListDesignsAsync(CancellationToken.None)).Status);
     }
 
     [Fact]
     public async Task IpcExceptionsNamingLocalPathsBecomeStatusesOnly()
     {
         var secretPath = Path.Combine(root, "mods", "private folder", "secret.tex");
-        foreach (var failing in new[] { "GetModDirectory", "GetGameObjectResourcePaths", "GetStateBase64", "GetDesignList", "GetDesignBase64", "PenumbraState" })
+        foreach (var failing in new[] { "GetModDirectory", "GetGameObjectResourcePaths", "GetStateBase64", "PenumbraState" })
         {
             var ipc = new FakeIpc { Throw = failing, ThrowText = $"could not read {secretPath}" };
             var reader = new GameAppearanceCaptureReader(new FrameworkDispatcher(), new FakeLocator(Player), ipc);
-            var results = new object[]
-            {
-                await reader.ReadCurrentCharacterAsync(CancellationToken.None),
-                await reader.ListDesignsAsync(CancellationToken.None),
-                await reader.ReadDesignAsync(new AppearanceDesignEntry(Guid.NewGuid(), "x"), CancellationToken.None),
-            };
-            foreach (var result in results)
-                Assert.DoesNotContain(secretPath, result.ToString(), StringComparison.OrdinalIgnoreCase);
-            var current = ((AppearanceReadResult<AppearanceCaptureRead>)results[0]).Status;
-            var designs = ((AppearanceReadResult<IReadOnlyList<AppearanceDesignEntry>>)results[1]).Status;
-            var design = ((AppearanceReadResult<AppearanceCaptureRead>)results[2]).Status;
-            Assert.Equal(failing is "GetModDirectory" or "GetGameObjectResourcePaths" or "GetStateBase64" or "PenumbraState"
-                ? AppearanceReadStatus.Failed : AppearanceReadStatus.Ok, current);
-            Assert.Equal(failing == "GetDesignList" ? AppearanceReadStatus.Failed : AppearanceReadStatus.Ok, designs);
-            Assert.Equal(failing == "GetDesignBase64" ? AppearanceReadStatus.Failed : AppearanceReadStatus.Ok, design);
+            var current = await reader.ReadCurrentCharacterAsync(CancellationToken.None);
+            Assert.DoesNotContain(secretPath, current.ToString(), StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(AppearanceReadStatus.Failed, current.Status);
         }
 
         // While the plugin unloads (the dispatcher may run work inline on any
@@ -275,13 +217,11 @@ public sealed class AppearanceCaptureReaderTests : IDisposable
         var unloadingIpc = new FakeIpc();
         var whileUnloading = new GameAppearanceCaptureReader(new FrameworkDispatcher(), new FakeLocator(Player), unloadingIpc, () => true);
         Assert.Equal(AppearanceReadStatus.Unavailable, (await whileUnloading.ReadCurrentCharacterAsync(CancellationToken.None)).Status);
-        Assert.Equal(AppearanceReadStatus.Unavailable, (await whileUnloading.ListDesignsAsync(CancellationToken.None)).Status);
         Assert.Empty(unloadingIpc.Calls);
 
         // A dispatcher that cannot run the call (unloading) is "unavailable", not an exception.
         var unloading = new GameAppearanceCaptureReader(new FrameworkDispatcher { Refuse = true }, new FakeLocator(Player), new FakeIpc());
         Assert.Equal(AppearanceReadStatus.Unavailable, (await unloading.ReadCurrentCharacterAsync(CancellationToken.None)).Status);
-        Assert.Equal(AppearanceReadStatus.Unavailable, (await unloading.ListDesignsAsync(CancellationToken.None)).Status);
     }
 
     [Fact]
@@ -471,21 +411,6 @@ public sealed class AppearanceCaptureReaderTests : IDisposable
         Assert.Equal(1, locator.RaceReads);
     }
 
-    [Fact]
-    public async Task SavedDesignsNeverReadTheRace()
-    {
-        var ipc = new FakeIpc();
-        var id = Guid.NewGuid();
-        ipc.Designs = new() { [id] = "Synthetic design" };
-        var locator = new FakeLocator(Player);
-        var reader = new GameAppearanceCaptureReader(new FrameworkDispatcher(), locator, ipc, readCharacterRace: true);
-
-        await reader.ListDesignsAsync(CancellationToken.None);
-        await reader.ReadDesignAsync(new AppearanceDesignEntry(id, "Synthetic design"), CancellationToken.None);
-
-        Assert.Equal(0, locator.RaceReads);
-    }
-
     /// <summary>Runs the call inline, marking it as on the framework thread.</summary>
     private sealed class FrameworkDispatcher : IGameThreadDispatcher
     {
@@ -567,8 +492,6 @@ public sealed class AppearanceCaptureReaderTests : IDisposable
         public Dictionary<string, HashSet<string>>?[]? Paths { get; set; }
         public int StateCode { get; init; }
         public string? StateText { get; init; } = State;
-        public string? DesignText { get; init; } = State;
-        public Dictionary<Guid, string>? Designs { get; set; } = new();
         public string? Throw { get; init; }
         public string ThrowText { get; init; } = "failed";
         public Action? AfterResourcePaths { get; set; }
@@ -595,9 +518,6 @@ public sealed class AppearanceCaptureReaderTests : IDisposable
                 StateIndex = objectIndex;
                 return (StateCode, StateText);
             });
-
-        public Dictionary<Guid, string>? GetDesignList() => Call(nameof(GetDesignList), () => Designs);
-        public string? GetDesignBase64(Guid designId) => Call(nameof(GetDesignBase64), () => DesignText);
 
         private T Call<T>(string name, Func<T> result)
         {
