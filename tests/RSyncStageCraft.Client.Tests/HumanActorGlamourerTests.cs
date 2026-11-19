@@ -681,6 +681,28 @@ public sealed class HumanActorGlamourerTests
     }
 
     [Fact]
+    public void TheFakesReadsOfALockedStateObeyTheKey()
+    {
+        // Actor-state lock r2: as in Glamourer 1.7.1.3, only the lock's own key reads a locked state.
+        scene.Add(200, -1, kind: 1).Name = FirstName;
+        var state = new FakeHumanActorGlamourer.State(Key);
+        glamourer.States[(FirstName, FakeHumanActorGlamourer.World)] = state;
+        Assert.Equal(HumanActorGlamourerStage.InvalidKey, glamourer.GetStateJson(200, Key + 1).Code);
+        Assert.Null(glamourer.GetStateJson(200, Key + 1).Json);
+        Assert.Equal(HumanActorGlamourerStage.InvalidKey, glamourer.GetState(200, Key + 1).Code);
+        Assert.Equal(HumanActorGlamourerStage.InvalidKey, glamourer.GetStateJson(200, 0).Code);
+        Assert.Equal(HumanActorGlamourerStage.Success, glamourer.GetStateJson(200, Key).Code);
+        Assert.Equal(HumanActorGlamourerStage.Success, glamourer.GetState(200, Key).Code);
+        // Unlocked, any key reads it.
+        state.LockKey = 0;
+        Assert.Equal(HumanActorGlamourerStage.Success, glamourer.GetStateJson(200, Key + 1).Code);
+        Assert.Equal(HumanActorGlamourerStage.Success, glamourer.GetState(200, Key + 1).Code);
+        // An explicit failure override still wins.
+        glamourer.GetJsonAnswer = HumanActorGlamourerStage.InvalidState;
+        Assert.Equal(HumanActorGlamourerStage.InvalidState, glamourer.GetStateJson(200, Key).Code);
+    }
+
+    [Fact]
     public void TheGlamourerStageNeedsThePenumbraStage()
     {
         var alone = new HumanActorGlamourerStage(glamourer, lines.Add, Prefix);
@@ -731,8 +753,9 @@ public sealed class HumanActorGlamourerTests
 /// Glamourer 1.7.1.3: an apply with <c>ApplyFlag.Lock</c> locks the state
 /// under the apply's key; a revert under the lock's key unlocks it before
 /// restoring (another key answers InvalidKey); <c>CanUnlock</c> reads locked
-/// and whether the given key may unlock it; a matching-key read succeeds
-/// whether locked or not. Calls are logged into the scene's list, in order.
+/// and whether the given key may unlock it; a read of a locked state
+/// answers InvalidKey under any other key, and any key reads an unlocked
+/// state. Calls are logged into the scene's list, in order.
 /// </summary>
 public sealed class FakeHumanActorGlamourer : IHumanActorGlamourer
 {
@@ -769,6 +792,8 @@ public sealed class FakeHumanActorGlamourer : IHumanActorGlamourer
     public Action? DuringGetJson { get; set; }
     /// <summary>Actor-state lock: runs once, inside the next <see cref="CanUnlock"/>, before it answers.</summary>
     public Action? DuringCanUnlock { get; set; }
+    /// <summary>Actor-state lock r2: runs once, inside the next <see cref="RevertState"/>, before it answers.</summary>
+    public Action? DuringRevert { get; set; }
     public int? GetAnswer { get; set; }
     public bool GetReturnsNoItems { get; set; }
     public int? RevertAnswer { get; set; }
@@ -833,6 +858,8 @@ public sealed class FakeHumanActorGlamourer : IHumanActorGlamourer
             return (HumanActorGlamourerStage.ActorNotFound, null);
         if (!States.TryGetValue(identity, out var state))
             States[identity] = state = new State(0);
+        if (state.LockKey != 0 && state.LockKey != key)
+            return (HumanActorGlamourerStage.InvalidKey, null);
         return (HumanActorGlamourerStage.Success, new Dictionary<string, ulong>(state.Items, StringComparer.Ordinal));
     }
 
@@ -852,12 +879,18 @@ public sealed class FakeHumanActorGlamourer : IHumanActorGlamourer
             return (answer, null);
         if (IdentityAt(objectIndex) is not { } identity)
             return (HumanActorGlamourerStage.ActorNotFound, null);
-        return (HumanActorGlamourerStage.Success, States.ContainsKey(identity) ? StateJson : "{}");
+        // Actor-state lock r2: as in Glamourer 1.7.1.3, a locked state is read only under its own key.
+        if (States.TryGetValue(identity, out var state) && state.LockKey != 0 && state.LockKey != key)
+            return (HumanActorGlamourerStage.InvalidKey, null);
+        return (HumanActorGlamourerStage.Success, state is not null ? StateJson : "{}");
     }
 
     public int RevertState(int objectIndex, uint key, ulong flags)
     {
         Record("revert", objectIndex, key, flags);
+        var during = DuringRevert;
+        DuringRevert = null;
+        during?.Invoke();
         if (Throws.Contains("revert"))
             throw new InvalidOperationException();
         if (RevertAnswer is { } answer)

@@ -110,9 +110,10 @@ public enum HumanGlamourerState
 /// no repair. The cleanup is unchanged: <c>RevertState</c> with the key and
 /// 0x06, which Glamourer 1.7.1.3 unlocks before restoring, then the
 /// not-locked check. There is no separate unlock call, no retry and no forced
-/// unlock. Each provider call these steps add is preceded by a fresh
-/// ownership check (the <c>owner</c> callback), and a lost actor gets no
-/// further call. RSC does not log its per-spawn key; Glamourer's own
+/// unlock. The apply, and each provider call these steps add, is preceded by
+/// a fresh ownership check (the <c>owner</c> callback), and a lost actor gets
+/// no further call; the baseline checks ownership again after the cleanup
+/// returns. RSC does not log its per-spawn key; Glamourer's own
 /// diagnostic logging may.</para>
 /// </summary>
 public sealed class HumanActorGlamourerStage
@@ -299,6 +300,9 @@ public sealed class HumanActorGlamourerStage
                 return changed;
             if (Probe(objectIndex, "before the apply") is { } probe)
                 return probe;
+            // Actor-state lock r2 (entries only): the object may have changed inside the probe; nothing is applied then.
+            if (Entry is not null && Fresh(owner) is { } lostAtProbe)
+                return $"glamourer: {lostAtProbe} (after the probe before the apply); no apply was made";
 
             // From here a state may exist until the answer proves otherwise.
             State = HumanGlamourerState.Uncertain;

@@ -925,7 +925,8 @@ public sealed class HumanActorBaseline
             return Decline("there is no actor to remove");
         if (OwnershipMismatch(current) is { } lost)
             return Lost(lost);
-        var empty = Delete(current);
+        if (Delete(current) is not { } empty)
+            return false;
         log(prefix + $"removed: deleted, slot empty {(empty ? "yes" : "no")}.");
         if (!empty)
             Stop ??= "the slot did not read back empty after the delete";
@@ -947,7 +948,11 @@ public sealed class HumanActorBaseline
             log(prefix + $"unload: residue {Residue}.");
             return;
         }
-        var empty = Delete(current);
+        if (Delete(current) is not { } empty)
+        {
+            log(prefix + $"unload: residue {Residue}.");
+            return;
+        }
         log(prefix + $"unload: deleted, slot empty {(empty ? "yes" : "no")}, residue {Residue}.");
     }
 
@@ -1545,7 +1550,12 @@ public sealed class HumanActorBaseline
         return null;
     }
 
-    private bool Delete(Actor owned)
+    /// <summary>
+    /// Hides, cleans up and deletes the actor. True when its slot read back
+    /// empty, false when not; null when ownership was lost during the Glamourer
+    /// cleanup, in which case nothing after it touches the object or its index.
+    /// </summary>
+    private bool? Delete(Actor owned)
     {
         backend.SetAlpha(owned.Address, 0f);
         // HV-4: the Customize+ profile goes first, by its receipt: last applied, first removed.
@@ -1555,6 +1565,18 @@ public sealed class HumanActorBaseline
         var fresh = owned.Plan is null ? null : new Func<string?>(() => GlamourerChecks(owned));
         if (glamourer?.Revert(owned.GlobalIndex, GlamourerChecks(owned), fresh) is { } glamourerProblem)
             Stop ??= glamourerProblem;
+        // Actor-state lock r2: the object may have changed inside the revert or its lock check. If so, the existing
+        // loss handling: forgotten, counted as residue, the collection released by its id only, the index never targeted.
+        if (glamourer is not null && OwnershipMismatch(owned) is { } lostInCleanup)
+        {
+            actor = null;
+            Residue++;
+            Stop ??= "ownership: " + lostInCleanup;
+            glamourer.Abandon(lostInCleanup);
+            ReleasePenumbra(-1);
+            log(prefix + $"STOP: the actor is no longer provably RSC's (during the Glamourer cleanup: {lostInCleanup}); it is not touched again.");
+            return null;
+        }
         // HV-2: the mod and the collection go before the actor they apply to.
         ReleasePenumbra(owned.GlobalIndex);
         backend.DisableDraw(owned.Address);
@@ -1601,7 +1623,12 @@ public sealed class HumanActorBaseline
             }
             else
             {
-                deleted = Delete(owned) ? "deleted, slot empty yes" : "deleted, slot empty no";
+                deleted = Delete(owned) switch
+                {
+                    true => "deleted, slot empty yes",
+                    false => "deleted, slot empty no",
+                    null => "not deleted: ownership was lost during the Glamourer cleanup",
+                };
             }
         }
         log(prefix + $"STOP at {step}: {why}; {deleted}.");

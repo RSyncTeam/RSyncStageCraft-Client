@@ -258,39 +258,44 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
     }
 
     [Theory]
-    [InlineData("missing", "glamourer: the state is not locked after the readback; the state is applied and is not repaired")]
-    [InlineData("another key", "glamourer: the lock check after the readback with this spawn's key reads not unlockable: the state is locked under another key; " +
+    [InlineData("missing", new[] { "apply", "getjson", "canunlock", "revert", "canunlock" },
+        "glamourer: the state is not locked after the readback; the state is applied and is not repaired")]
+    [InlineData("another key at the readback", new[] { "apply", "getjson", "revert" },
+        "glamourer: the readback answered InvalidKey; the state is uncertain")]
+    [InlineData("another key after the readback", new[] { "apply", "getjson", "canunlock", "revert" },
+        "glamourer: the lock check after the readback with this spawn's key reads not unlockable: the state is locked under another key; " +
         "the state is applied and is not repaired")]
-    [InlineData("unanswered", "glamourer: the lock check after the readback with this spawn's key did not answer (InvalidOperationException); the state is applied")]
-    public void AMissingOrForeignLockStopsHiddenWithTheStateStillApplied(string how, string stop)
+    [InlineData("unanswered", new[] { "apply", "getjson", "canunlock", "revert", "canunlock" },
+        "glamourer: the lock check after the readback with this spawn's key did not answer (InvalidOperationException); the state is applied")]
+    public void AMissingOrForeignLockStopsHiddenAndIsNeverRepaired(string how, string[] calls, string stop)
     {
-        // The appearance reads back equal in every case: equality alone does not show the lock.
-        glamourer.DuringGetJson = () =>
+        switch (how)
         {
-            switch (how)
-            {
-                case "missing":
-                    glamourer.States[Identity].LockKey = 0;
-                    break;
-                case "another key":
-                    glamourer.States[Identity].LockKey = Key + 7;
-                    break;
-                default:
-                    glamourer.Throws.Add("canunlock");
-                    break;
-            }
-        };
+            case "missing":
+                // Unlocked reads succeed under any key, so the appearance reads back equal: equality alone does not show the lock.
+                glamourer.DuringGetJson = () => glamourer.States[Identity].LockKey = 0;
+                break;
+            case "another key at the readback":
+                // As in Glamourer, a locked state is not read under any other key: the readback itself is refused.
+                glamourer.DuringGetJson = () => glamourer.States[Identity].LockKey = Key + 7;
+                break;
+            case "another key after the readback":
+                // A foreign lock appearing after a successful readback, inside the first lock read.
+                glamourer.DuringCanUnlock = () => glamourer.States[Identity].LockKey = Key + 7;
+                break;
+            default:
+                glamourer.DuringGetJson = () => glamourer.Throws.Add("canunlock");
+                break;
+        }
         var baseline = Baseline();
         Assert.True(baseline.Spawn(Plan()));
         RunUntil(baseline, HumanActorPhase.Visible);
         Assert.Equal(stop, baseline.Stop);
         Assert.DoesNotContain("alpha 200 1", scene.Calls);
         Assert.False(scene.Exists(200));
-        // No polling and no repair: one apply, one readback, one lock read, then the existing cleanup (one revert with the key and 0x06).
+        // No polling and no repair: at most one readback and one lock read, then the existing cleanup (one revert with the key and 0x06).
         // Another key's lock refuses that revert (InvalidKey), so no lock check follows it.
-        Assert.Equal(how == "another key"
-            ? new[] { "apply", "getjson", "canunlock", "revert" }
-            : new[] { "apply", "getjson", "canunlock", "revert", "canunlock" }, CallsFromTheApply());
+        Assert.Equal(calls, CallsFromTheApply());
         var revert = glamourer.Log.Single(entry => entry.Call == "revert");
         Assert.Equal((Key, 0x06UL), (revert.Key, revert.Flags));
         if (how == "missing")
@@ -305,6 +310,84 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
             Assert.Equal(1, glamourerStage.CleanupFailures);
             Assert.Contains(lines, line => line == Prefix + "glamourer residue: an applied or uncertain state for this spawn's synthetic name may be left " +
                 "in Glamourer's memory, possibly still locked under this spawn's key; its final state is unknown; CLEANUP FAILURE.");
+        }
+    }
+
+    [Fact]
+    public void AnOwnershipChangeInsideTheFinalProbePreventsTheApply()
+    {
+        // Actor-state lock r2: armed for the probe just before the apply only (not the early or first-draw probe).
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(Plan()));
+        RunUntil(baseline, HumanActorPhase.Dressing);
+        Assert.Equal(HumanActorPhase.Dressing, baseline.Phase);
+        Assert.DoesNotContain(glamourer.Log, entry => entry.Call == "apply");
+        var name = scene.At(200).Name;
+        var unlocks = glamourer.Log.Count(entry => entry.Call == "unlock");
+        var from = scene.Calls.Count;
+        glamourer.DuringUnlock = ReplaceWithTheSameName;
+        baseline.OnFrameworkUpdate();
+        // The probe answered NothingDone for the replacement's identity; nothing was applied or written after it.
+        Assert.Equal(unlocks + 1, glamourer.Log.Count(entry => entry.Call == "unlock"));
+        Assert.Equal("glamourer: its client-object slot no longer holds it (after the probe before the apply); no apply was made", baseline.Stop);
+        Assert.Equal("glamourer unlock 200", scene.Calls.Skip(from).Single(call => call.Contains(" 200", StringComparison.Ordinal)));
+        Assert.DoesNotContain(glamourer.Log, entry => entry.Call is "apply" or "getjson" or "canunlock" or "revert");
+        Assert.Empty(glamourer.States);
+        Assert.True(scene.Exists(200));
+        Assert.Equal(name, scene.At(200).Name);
+        Assert.Equal(1f, scene.At(200).Alpha);
+        Assert.Equal(HumanGlamourerState.None, glamourerStage!.State);
+        Assert.Equal(0, glamourerStage.CleanupFailures);
+        Assert.Equal(1, baseline.Residue);
+        Assert.Equal(0, baseline.LiveCount);
+    }
+
+    [Theory]
+    [InlineData("revert", "glamourer revert 200",
+        "glamourer cleanup: lock check not called after the revert: its client-object slot no longer holds it")]
+    [InlineData("lock check", "glamourer canunlock 200", "ownership: its client-object slot no longer holds it")]
+    public void AnOwnershipChangeInsideTheGlamourerCleanupLeavesTheReplacementUntouched(string during, string last, string stop)
+    {
+        // Actor-state lock r2: the object is replaced inside the cleanup's revert, or inside its final lock check.
+        var baseline = Visible();
+        var name = scene.At(200).Name;
+        if (during == "revert")
+            glamourer.DuringRevert = ReplaceWithTheSameName;
+        else
+            glamourer.DuringCanUnlock = ReplaceWithTheSameName;
+        var from = scene.Calls.Count;
+        var logged = glamourer.Log.Count;
+        Assert.False(baseline.Remove());
+        Assert.Equal(stop, baseline.Stop);
+        var calls = scene.Calls.Skip(from).ToList();
+        var at = calls.IndexOf(last);
+        Assert.True(at >= 0, string.Join(" | ", calls));
+        // Nothing after that call targets the object or its index: no Glamourer call, Penumbra detach, undraw or slot deletion.
+        Assert.DoesNotContain(calls.Skip(at + 1), call => call.Contains(" 200", StringComparison.Ordinal));
+        Assert.Equal(during == "revert" ? new[] { "revert" } : new[] { "revert", "canunlock" },
+            glamourer.Log.Skip(logged).Select(entry => entry.Call).ToArray());
+        // The collection is RSC's by its id and is still released.
+        Assert.Contains("penumbra delete", calls.Skip(at + 1));
+        // The replacement is intact, and the loss is reported honestly.
+        Assert.True(scene.Exists(200));
+        Assert.Equal(name, scene.At(200).Name);
+        Assert.Equal(1f, scene.At(200).Alpha);
+        Assert.Equal(1, baseline.Residue);
+        Assert.Equal(0, baseline.LiveCount);
+        Assert.Equal(0, baseline.UnconfirmedDeletions);
+        Assert.DoesNotContain(lines, line => line.StartsWith(Prefix + "removed: deleted", StringComparison.Ordinal));
+        Assert.Contains(lines, line => line.StartsWith(Prefix + "STOP: the actor is no longer provably RSC's (during the Glamourer cleanup: ",
+            StringComparison.Ordinal));
+        if (during == "revert")
+        {
+            Assert.Equal(HumanGlamourerState.Left, glamourerStage!.State);
+            Assert.Equal(1, glamourerStage.CleanupFailures);
+        }
+        else
+        {
+            // The revert and its lock check answered before the loss was seen: the state is reported reverted, the actor as residue.
+            Assert.Equal(HumanGlamourerState.Reverted, glamourerStage!.State);
+            Assert.Equal(0, glamourerStage.CleanupFailures);
         }
     }
 
