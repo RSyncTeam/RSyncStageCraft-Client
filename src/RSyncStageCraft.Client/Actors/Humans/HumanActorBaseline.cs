@@ -865,7 +865,8 @@ public sealed class HumanActorBaseline
             case HumanActorPhase.Dressing:
                 // HV-5: the entry's state, once, still at alpha 0.
                 current.GlamourerTried = true;
-                if (glamourer!.Apply(current.GlobalIndex, GlamourerChecks(current)) is { } refusedDress)
+                // The lock and its confirmation: the checks are made again before each provider call after the apply.
+                if (glamourer!.Apply(current.GlobalIndex, GlamourerChecks(current), () => GlamourerChecks(current)) is { } refusedDress)
                 {
                     Halt("glamourer", refusedDress.StartsWith(GlamourerPrefix, StringComparison.Ordinal)
                         ? refusedDress[GlamourerPrefix.Length..] : refusedDress, current);
@@ -1219,7 +1220,7 @@ public sealed class HumanActorBaseline
         // U-4: after a redraw, the entry's state is read back again; nothing is applied again.
         if (again && !current.Reread)
         {
-            if (glamourer.Reread(current.GlobalIndex, GlamourerChecks(current)) is { } differs)
+            if (glamourer.Reread(current.GlobalIndex, GlamourerChecks(current), () => GlamourerChecks(current)) is { } differs)
             {
                 Halt("reconfirm glamourer", differs.StartsWith(GlamourerPrefix, StringComparison.Ordinal) ? differs[GlamourerPrefix.Length..] : differs, current);
                 return;
@@ -1550,7 +1551,9 @@ public sealed class HumanActorBaseline
         // HV-4: the Customize+ profile goes first, by its receipt: last applied, first removed.
         RemoveCustomizePlus();
         // HV-3: the Glamourer state is reverted while the actor still exists, before the Penumbra release.
-        if (glamourer?.Revert(owned.GlobalIndex, GlamourerChecks(owned)) is { } glamourerProblem)
+        // An entry's state (locked when applied): the checks are made again between the revert and the lock check. HV-3 and HV-4 unchanged.
+        var fresh = owned.Plan is null ? null : new Func<string?>(() => GlamourerChecks(owned));
+        if (glamourer?.Revert(owned.GlobalIndex, GlamourerChecks(owned), fresh) is { } glamourerProblem)
             Stop ??= glamourerProblem;
         // HV-2: the mod and the collection go before the actor they apply to.
         ReleasePenumbra(owned.GlobalIndex);

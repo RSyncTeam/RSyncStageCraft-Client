@@ -7,9 +7,10 @@ namespace RSyncStageCraft.Core.Actors.Humans;
 /// <summary>
 /// HV-3's whole Glamourer surface (the pinned Glamourer.Api 2.8.2
 /// subscribers), by object index only. There is no by-name call, no
-/// <c>DeletePlayerState</c>, no lock, no design application and no event
-/// subscription. Every call is made on the game thread. A provider that does
-/// not answer throws; the stage treats every throw after an apply was
+/// <c>DeletePlayerState</c>, no <c>UnlockAll</c>, no design application and
+/// no event subscription. The only lock is the HV-5 entry's own, made by the
+/// apply with this spawn's key. Every call is made on the game thread. A
+/// provider that does not answer throws; the stage treats every throw after an apply was
 /// requested as an uncertain state. The only implementation is the plugin's
 /// Debug-only HV-3 adapter.
 /// </summary>
@@ -78,7 +79,8 @@ public enum HumanGlamourerState
 /// against; the plugin generation is recorded.</item>
 /// <item>The early probe, before HV-2 adds its mod: <c>UnlockState</c> must
 /// answer NothingDone (no state for the actor's identity). It changes nothing:
-/// the key is this spawn's, and RSC never locks.</item>
+/// the key is this spawn's, and no state exists yet that it could lock or
+/// unlock.</item>
 /// <item>After HV-2 has shown the actor: the probe again, then
 /// <c>ApplyState</c> (flags 0x02: equipment only, no lock, no Once), then
 /// <c>GetState</c>, back to back. RSC makes no other call between them and
@@ -94,10 +96,24 @@ public enum HumanGlamourerState
 /// reloads anything.
 /// <para>HV-5 M2 (BC-5, owner decisions D8 b, D10 and D12): with
 /// <see cref="Entry"/> set, the apply sends the entry's stored state with its
-/// flags (Equipment and Customization), still with no lock, and the readback
-/// compares the actor's whole state, every top-level component, with the
-/// entry's stored reference; the revert uses the same flags. Without it, HV-3
-/// and HV-4 are unchanged.</para>
+/// flags (Equipment and Customization), and the readback compares the
+/// actor's whole state, every top-level component, with the entry's stored
+/// reference; the revert uses the same flags. Without it, HV-3 and HV-4 are
+/// unchanged.</para>
+/// <para>Actor-state lock (entries only): the apply adds
+/// <see cref="Lock"/> to the entry's stored flags (sent as 0x0E; the stored
+/// flags stay 0x06), so the state is held by Glamourer's cooperative state
+/// lock under this spawn's key while RSC owns the actor. It is not a security
+/// boundary. After the readback, and after any reread, the lock is confirmed
+/// with <c>CanUnlock</c> under the key (locked, can unlock) and under key 0
+/// (locked, cannot unlock); a missing lock halts the actor, with no polling and
+/// no repair. The cleanup is unchanged: <c>RevertState</c> with the key and
+/// 0x06, which Glamourer 1.7.1.3 unlocks before restoring, then the
+/// not-locked check. There is no separate unlock call, no retry and no forced
+/// unlock. Each provider call these steps add is preceded by a fresh
+/// ownership check (the <c>owner</c> callback), and a lost actor gets no
+/// further call. RSC does not log its per-spawn key; Glamourer's own
+/// diagnostic logging may.</para>
 /// </summary>
 public sealed class HumanActorGlamourerStage
 {
@@ -109,8 +125,14 @@ public sealed class HumanActorGlamourerStage
     /// <summary><c>ApplyFlag.Equipment</c> alone, for the apply and the revert.</summary>
     public const ulong EquipmentOnly = 0x02;
 
-    /// <summary>HV-5 (D10): <c>ApplyFlag.Equipment | ApplyFlag.Customization</c>, no lock and no Once.</summary>
+    /// <summary>HV-5 (D10): <c>ApplyFlag.Equipment | ApplyFlag.Customization</c>, as stored: no lock and no Once.</summary>
     public const ulong EquipmentAndCustomization = 0x06;
+
+    /// <summary>
+    /// <c>ApplyFlag.Lock</c> (Glamourer.Api 2.8.2): added by the entry apply only,
+    /// never stored and never sent with the revert.
+    /// </summary>
+    public const ulong Lock = 0x08;
 
     public const int Success = 0;
     public const int NothingDone = 1;
@@ -257,8 +279,13 @@ public sealed class HumanActorGlamourerStage
         }
     }
 
-    /// <summary>Step 3: null when applied and read back; otherwise why not (the state is then None, Uncertain or Applied).</summary>
-    public string? Apply(int objectIndex, string? unowned)
+    /// <summary>
+    /// Step 3: null when applied and read back (and, for an entry, locked);
+    /// otherwise why not (the state is then None, Uncertain or Applied).
+    /// <paramref name="owner"/> is the baseline's checks, made again before
+    /// each provider call after the apply; null makes no fresh check.
+    /// </summary>
+    public string? Apply(int objectIndex, string? unowned, Func<string?>? owner = null)
     {
         if (Enter() is { } reentered)
             return "glamourer: " + reentered;
@@ -278,7 +305,10 @@ public sealed class HumanActorGlamourerStage
             int answer;
             try
             {
-                answer = glamourer.ApplyState(Entry?.State ?? Payload, objectIndex, key, Flags);
+                // The entry's state is locked with this spawn's key; the stored flags are not changed.
+                answer = Entry is { } locking
+                    ? glamourer.ApplyState(locking.State, objectIndex, key, locking.Flags | Lock)
+                    : glamourer.ApplyState(Payload, objectIndex, key, Flags);
             }
             catch (Exception exception) when (exception is not OutOfMemoryException)
             {
@@ -299,7 +329,11 @@ public sealed class HumanActorGlamourerStage
             }
 
             if (Entry is { } entry)
-                return EntryReadback(objectIndex, entry);
+            {
+                if (Fresh(owner) is { } lostAfterApply)
+                    return $"glamourer: {lostAfterApply} (after the apply); the state is uncertain and may be locked";
+                return EntryReadback(objectIndex, entry, owner);
+            }
             (int Code, IReadOnlyDictionary<string, ulong>? Items) read;
             try
             {
@@ -329,12 +363,13 @@ public sealed class HumanActorGlamourerStage
     /// <summary>
     /// HV-5 M2 r2 (U-4): after a redraw seen while the actor was visible, the
     /// entry's state is read back again and compared with the stored reference
-    /// as after the apply. Nothing is applied, reverted or unlocked: a
-    /// difference is never repaired, it halts the actor. Null when equal;
-    /// otherwise why not. The state stays applied either way, so the cleanup
-    /// reverts it with the entry's flags.
+    /// as after the apply, and its lock is confirmed again. Nothing is applied,
+    /// reverted, locked or unlocked: a difference or a missing lock is never
+    /// repaired, it halts the actor. Null when equal and locked; otherwise why
+    /// not. The state stays applied either way, so the cleanup reverts it with
+    /// the entry's flags. <paramref name="owner"/> as for <see cref="Apply"/>.
     /// </summary>
-    public string? Reread(int objectIndex, string? unowned)
+    public string? Reread(int objectIndex, string? unowned, Func<string?>? owner = null)
     {
         if (Enter() is { } reentered)
             return "glamourer: " + reentered;
@@ -346,7 +381,7 @@ public sealed class HumanActorGlamourerStage
                 return "glamourer: " + unowned;
             if (Changed() is { } changed)
                 return "glamourer: " + changed;
-            return EntryReadback(objectIndex, entry, again: true);
+            return EntryReadback(objectIndex, entry, owner, again: true);
         }
         finally
         {
@@ -357,10 +392,13 @@ public sealed class HumanActorGlamourerStage
     /// <summary>
     /// Cleanup, before the Penumbra release, while the actor still exists.
     /// <paramref name="unowned"/> is the baseline's checks; when it is not null
-    /// no call is made. Null when nothing was applied or the state was reverted
-    /// and read back as not locked; otherwise the cleanup failure.
+    /// no call is made. <paramref name="owner"/> makes them again between the
+    /// revert and the lock check. Null when nothing was applied or the state
+    /// was reverted and read back as not locked; otherwise the cleanup failure.
+    /// The revert with the key and the stored flags is also the unlock:
+    /// Glamourer 1.7.1.3 unlocks a state under its key before restoring it.
     /// </summary>
-    public string? Revert(int objectIndex, string? unowned)
+    public string? Revert(int objectIndex, string? unowned, Func<string?>? owner = null)
     {
         if (Enter() is { } reentered)
             return Fail(reentered);
@@ -389,6 +427,8 @@ public sealed class HumanActorGlamourerStage
             }
             if (answer != Success)
                 return Leave($"the revert answered {Describe(answer)}");
+            if (Fresh(owner) is { } lostAfterRevert)
+                return Leave("lock check not called after the revert: " + lostAfterRevert);
             (int Code, bool IsLocked, bool CanUnlock) locked;
             try
             {
@@ -426,8 +466,13 @@ public sealed class HumanActorGlamourerStage
 
     public string Status() => $"glamourer {State}, reverted states {RevertedStates}, cleanup failures {CleanupFailures}";
 
-    /// <summary>HV-5: the readback of an entry's state, back to back with the apply. The state is Applied only when every component is equal.</summary>
-    private string? EntryReadback(int objectIndex, HumanGlamourerPayload entry, bool again = false)
+    /// <summary>
+    /// HV-5: the readback of an entry's state, back to back with the apply (or
+    /// again after a redraw), then the lock confirmation. The state is Applied
+    /// once every component is equal; it stays Applied when the lock is then
+    /// found missing, so the cleanup still reverts it.
+    /// </summary>
+    private string? EntryReadback(int objectIndex, HumanGlamourerPayload entry, Func<string?>? owner, bool again = false)
     {
         (int Code, string? Json) read;
         try
@@ -446,19 +491,60 @@ public sealed class HumanActorGlamourerStage
             return $"glamourer: the readback differs from the stored reference in {string.Join(", ", compared.Differing)} " +
                 $"(fields: {compared.FieldList()}); the state is uncertain";
         State = HumanGlamourerState.Applied;
+        // A matching-key read succeeds whether or not the state is locked: equality alone does not show the lock.
+        if (ConfirmLocked(objectIndex, owner, again ? "after the reread" : "after the readback") is { } unlocked)
+            return unlocked;
         if (again)
         {
             log(prefix + $"glamourer: read back again after the redraw (no apply): equal to the stored reference in every applied field " +
                 $"({HumanGlamourerComparison.Components(read.Json)}; {compared.Unapplied} field(s) the entry does not apply not compared); " +
-                WeaponScope(compared));
+                "still locked under this spawn's key; " + WeaponScope(compared));
             return null;
         }
         log(prefix + $"glamourer: API {glamourer.ApiVersion?.Major}.{glamourer.ApiVersion?.Minor}, Glamourer {RequiredGlamourerVersion}, " +
-            $"Penumbra {RequiredPenumbraVersion}; parent -1; probe: no state (twice); apply Success (flags 0x{entry.Flags:X2}, unlocked); " +
+            $"Penumbra {RequiredPenumbraVersion}; parent -1; probe: no state (twice); apply Success (flags 0x{(entry.Flags | Lock):X2}: " +
+            $"the entry's 0x{entry.Flags:X2} and Glamourer's cooperative lock under this spawn's key); " +
             $"readback equal to the stored reference in every applied field ({HumanGlamourerComparison.Components(read.Json)}; " +
-            $"{compared.Unapplied} field(s) the entry does not apply not compared); " + WeaponScope(compared));
+            $"{compared.Unapplied} field(s) the entry does not apply not compared); lock confirmed; " + WeaponScope(compared));
         return null;
     }
+
+    /// <summary>
+    /// The entry's lock, read twice and never changed: under this spawn's key
+    /// it must read locked and unlockable, and under key 0 locked and not
+    /// unlockable. Each read is preceded by a fresh ownership check. Null when
+    /// both hold; otherwise why not, with the state left Applied (no polling,
+    /// no repair).
+    /// </summary>
+    private string? ConfirmLocked(int objectIndex, Func<string?>? owner, string when)
+    {
+        foreach (var (asKey, keyName, expectUnlockable) in new[] { (key, "this spawn's key", true), (0u, "key 0", false) })
+        {
+            if (Fresh(owner) is { } lost)
+                return $"glamourer: {lost} (before the lock check {when}); the state is applied and locked or unknown";
+            (int Code, bool IsLocked, bool CanUnlock) read;
+            try
+            {
+                read = glamourer.CanUnlock(objectIndex, asKey);
+            }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
+            {
+                return $"glamourer: the lock check {when} with {keyName} did not answer ({exception.GetType().Name}); the state is applied";
+            }
+            if (read.Code != Success)
+                return $"glamourer: the lock check {when} with {keyName} answered {Describe(read.Code)}; the state is applied";
+            if (!read.IsLocked)
+                return $"glamourer: the state is not locked {when}; the state is applied and is not repaired";
+            if (read.CanUnlock != expectUnlockable)
+                return $"glamourer: the lock check {when} with {keyName} reads " +
+                    (expectUnlockable ? "not unlockable: the state is locked under another key" : "unlockable without the key") +
+                    "; the state is applied and is not repaired";
+        }
+        return null;
+    }
+
+    /// <summary>The baseline's checks, made again now; null when they hold or when no callback was given.</summary>
+    private static string? Fresh(Func<string?>? owner) => owner?.Invoke();
 
     /// <summary>
     /// HV-6 G8 r3: the weapon scope as logged. Slot names and counts only.
@@ -533,8 +619,11 @@ public sealed class HumanActorGlamourerStage
     private string Leave(string why)
     {
         State = HumanGlamourerState.Left;
-        log(prefix + "glamourer residue: an applied or uncertain state for this spawn's synthetic name is left in Glamourer's memory; " +
-            "CLEANUP FAILURE.");
+        // The entry's state was applied with the lock: a left or unanswered one may still be locked, and its final state is unknown.
+        log(prefix + (Entry is null
+            ? "glamourer residue: an applied or uncertain state for this spawn's synthetic name is left in Glamourer's memory; CLEANUP FAILURE."
+            : "glamourer residue: an applied or uncertain state for this spawn's synthetic name may be left in Glamourer's memory, " +
+                "possibly still locked under this spawn's key; its final state is unknown; CLEANUP FAILURE."));
         return Fail(why);
     }
 

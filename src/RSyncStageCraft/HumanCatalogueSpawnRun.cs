@@ -14,7 +14,8 @@ namespace RSyncStageCraft;
 /// It composes HV-1's baseline with its native adapter, HV-2's Penumbra
 /// stage (split, two-phase, with the entry's package, HV-5's own tag and
 /// collection name, releasing by deletion), HV-3's Glamourer stage (the
-/// entry's state, Equipment and Customization, no lock), the Customize+ stage
+/// entry's state, Equipment and Customization, held by Glamourer's
+/// cooperative lock under the spawn's key until the revert), the Customize+ stage
 /// (the detach always; HV-4's fixed profile only with <c>test-scale</c>) and
 /// W-3. It exists only in a Debug build loaded as a dev plugin.
 /// <list type="bullet">

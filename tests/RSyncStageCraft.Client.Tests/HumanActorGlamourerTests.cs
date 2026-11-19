@@ -124,6 +124,8 @@ public sealed class HumanActorGlamourerTests
     public void EveryCallIsByIndexWithThisSpawnsKeyAndTheEquipmentFlagAlone()
     {
         var baseline = Applied();
+        // Actor-state lock: HV-3's synthetic state is never locked (the lock is the HV-5 entry's only).
+        Assert.All(glamourer.States.Values, state => Assert.Equal(0u, state.LockKey));
         Assert.True(baseline.Remove());
         Assert.All(glamourer.Log, call => Assert.Equal(200, call.Index));
         Assert.All(glamourer.Log.Where(call => call.Call != "canunlock"), call => Assert.Equal(Key, call.Key));
@@ -725,8 +727,12 @@ public sealed class HumanActorGlamourerTests
 /// name has no state, and a reused name finds its retained one. An index with
 /// no object answers ActorNotFound. Each state has its lock key, items and
 /// whether it was reverted. Answer codes follow Glamourer's (UnlockState
-/// NothingDone without a state, InvalidKey under another key). Calls are
-/// logged into the scene's list, in order.
+/// NothingDone without a state, InvalidKey under another key). As in
+/// Glamourer 1.7.1.3: an apply with <c>ApplyFlag.Lock</c> locks the state
+/// under the apply's key; a revert under the lock's key unlocks it before
+/// restoring (another key answers InvalidKey); <c>CanUnlock</c> reads locked
+/// and whether the given key may unlock it; a matching-key read succeeds
+/// whether locked or not. Calls are logged into the scene's list, in order.
 /// </summary>
 public sealed class FakeHumanActorGlamourer : IHumanActorGlamourer
 {
@@ -759,6 +765,10 @@ public sealed class FakeHumanActorGlamourer : IHumanActorGlamourer
     public Action? DuringApply { get; set; }
     /// <summary>G8 r2: runs once, inside the next <see cref="UnlockState"/>, before it answers.</summary>
     public Action? DuringUnlock { get; set; }
+    /// <summary>Actor-state lock: runs once, inside the next <see cref="GetStateJson"/>, before it answers.</summary>
+    public Action? DuringGetJson { get; set; }
+    /// <summary>Actor-state lock: runs once, inside the next <see cref="CanUnlock"/>, before it answers.</summary>
+    public Action? DuringCanUnlock { get; set; }
     public int? GetAnswer { get; set; }
     public bool GetReturnsNoItems { get; set; }
     public int? RevertAnswer { get; set; }
@@ -800,7 +810,7 @@ public sealed class FakeHumanActorGlamourer : IHumanActorGlamourer
             return ApplyAnswer.Value;
         if (IdentityAt(objectIndex) is not { } identity)
             return HumanActorGlamourerStage.ActorNotFound;
-        var state = new State(0);
+        var state = new State((flags & HumanActorGlamourerStage.Lock) != 0 ? key : 0);
         foreach (var (slot, item) in HumanActorGlamourerStage.Slots)
             state.Items[slot] = item;
         States[identity] = state;
@@ -833,6 +843,9 @@ public sealed class FakeHumanActorGlamourer : IHumanActorGlamourer
     public (int Code, string? Json) GetStateJson(int objectIndex, uint key)
     {
         Record("getjson", objectIndex, key, 0);
+        var during = DuringGetJson;
+        DuringGetJson = null;
+        during?.Invoke();
         if (Throws.Contains("getjson"))
             throw new InvalidOperationException();
         if (GetJsonAnswer is { } answer)
@@ -854,6 +867,10 @@ public sealed class FakeHumanActorGlamourer : IHumanActorGlamourer
         // Glamourer answers NothingDone when the actor has no state.
         if (!States.TryGetValue(identity, out var state))
             return HumanActorGlamourerStage.NothingDone;
+        if (state.LockKey != 0 && state.LockKey != key)
+            return HumanActorGlamourerStage.InvalidKey;
+        // Glamourer 1.7.1.3's ResetState unlocks under the key before restoring.
+        state.LockKey = 0;
         state.Items.Clear();
         state.Reverted = true;
         return HumanActorGlamourerStage.Success;
@@ -862,14 +879,19 @@ public sealed class FakeHumanActorGlamourer : IHumanActorGlamourer
     public (int Code, bool IsLocked, bool CanUnlock) CanUnlock(int objectIndex, uint key)
     {
         Record("canunlock", objectIndex, key, 0);
+        var during = DuringCanUnlock;
+        DuringCanUnlock = null;
+        during?.Invoke();
         if (Throws.Contains("canunlock"))
             throw new InvalidOperationException();
         if (CanUnlockAnswer is { } answer)
             return (answer, false, false);
         if (IdentityAt(objectIndex) is not { } identity)
             return (HumanActorGlamourerStage.ActorNotFound, false, false);
-        var locked = StillLocked || (States.TryGetValue(identity, out var state) && state.LockKey != 0);
-        return (HumanActorGlamourerStage.Success, locked, !locked);
+        var lockKey = States.TryGetValue(identity, out var state) ? state.LockKey : 0u;
+        var locked = StillLocked || lockKey != 0;
+        // StillLocked stands for a lock under some other key: no key given here may unlock it.
+        return (HumanActorGlamourerStage.Success, locked, !locked || (!StillLocked && lockKey == key));
     }
 
     private void Record(string call, int index, uint key, ulong flags)
