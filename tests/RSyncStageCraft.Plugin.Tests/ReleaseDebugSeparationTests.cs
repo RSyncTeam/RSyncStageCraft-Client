@@ -946,6 +946,8 @@ public sealed class ReleaseDebugSeparationTests
         HumanPuppetNamespace + "HumanGizmoPhase", HumanPuppetNamespace + "HumanGizmoView", HumanPuppetNamespace + "HumanGizmoController",
         HumanPuppetNamespace + "HumanActorDraft", HumanPuppetNamespace + "HumanActorDraftApply",
         HumanPuppetNamespace + "HumanPlaceGuard", HumanPuppetNamespace + "HumanLookSelection",
+        HumanPuppetNamespace + "HumanLookUploadPublishStatus", HumanPuppetNamespace + "HumanLookUploadPublishOutcome",
+        HumanPuppetNamespace + "HumanLookUploadPublish",
     ];
 
     private static readonly string[] I1UiTypes =
@@ -971,11 +973,12 @@ public sealed class ReleaseDebugSeparationTests
         Assert.Equal(Debug, Plugin.HasField("RSyncStageCraft.Ui.PluginUi", "humanGizmoOverlay"));
         Assert.Equal(Debug, Plugin.HasMethod(Hv6RunType, "PlaceLookAsync"));
         Assert.Equal(Debug, Plugin.HasMethod(Hv6RunType, "get_HostStatus"));
-        foreach (var text in new[] { "Human actors", "Place human here", "Upload entry", "Use in Actors", "Load my human looks",
+        foreach (var text in new[] { "Human actors", "Place human here", "Upload & Publish", "Use in Actors", "Load my human looks",
                      "Save as human look", "Load saved looks" })
             Assert.Equal(Debug, Plugin.UserStrings.Contains(text));
         // UI 1: the "(Debug)" section titles and the r0 title "Place a human" are gone from both builds.
-        foreach (var text in new[] { "Human actors (Debug)", "Human looks (Debug)", "Place a human" })
+        // Upload & Publish replaced the "Upload entry" button in both builds.
+        foreach (var text in new[] { "Human actors (Debug)", "Human looks (Debug)", "Place a human", "Upload entry" })
             Assert.False(Plugin.UserStrings.Contains(text), text);
         // Release keeps its upload path's default manifest read (format 1 only) and its unavailable human host.
         if (!DebugBuild())
@@ -1290,6 +1293,27 @@ public sealed class ReleaseDebugSeparationTests
         // A6: Unpublish and Delete read the host's published snapshot only.
         Assert.Contains(Plugin.ReferenceCallers(target => target.Type == HumanPuppetNamespace + "HumanHostStatusSnapshot" && target.Name == "UsedHere"),
             caller => caller.Type == window && caller.Name == "DrawHumanLookOperations");
+    }
+
+    [Fact]
+    public void UploadAndPublishRunsOnlyInItsOwnStepAndNeverPlacesUnpublishesOrDeletes()
+    {
+        // Upload & Publish: the combined action is the run's own step; the standalone upload step stays and never publishes.
+        if (!DebugBuild()) return;
+        static bool In(MethodName caller, string method) =>
+            caller.Type.StartsWith(Hv6RunType + "+<" + method + ">", StringComparison.Ordinal) ||
+            caller.Type.StartsWith(Hv6RunType, StringComparison.Ordinal) && caller.Name.StartsWith("<" + method + ">", StringComparison.Ordinal);
+        var runs = Plugin.ReferenceCallers(target => target.Type == HumanPuppetNamespace + "HumanLookUploadPublish" && target.Name == "RunAsync").ToArray();
+        Assert.NotEmpty(runs);
+        Assert.All(runs, caller => Assert.True(In(caller, "UploadPublishAsync"), caller.ToString()));
+        // Neither upload step places, moves or deletes an actor, or unpublishes or deletes a bundle.
+        var forbidden = Plugin.ReferenceCallers(target => target.Name is "PlaceHumanAsync" or "SetHumanTransformAsync" or "DeleteAsync" or
+            "UnpublishAsync" or "DeleteBundleAsync").ToArray();
+        Assert.DoesNotContain(forbidden, caller => In(caller, "UploadPublishAsync"));
+        Assert.DoesNotContain(forbidden, caller => In(caller, "UploadAsync"));
+        // The standalone upload's state machine still sends no publication edit.
+        Assert.DoesNotContain(Plugin.ReferenceCallers(target => target.Name is "PublishAsync" or "RunAsync" or "UpdateBundleAsync"),
+            caller => In(caller, "UploadAsync"));
     }
 
     [Fact]

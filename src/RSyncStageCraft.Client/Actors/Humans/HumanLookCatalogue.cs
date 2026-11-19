@@ -260,6 +260,126 @@ public static class HumanLookCatalogue
         return (list.Result, rows);
     }
 }
+
+/// <summary>Upload &amp; Publish: how one combined action ended.</summary>
+public enum HumanLookUploadPublishStatus
+{
+    /// <summary>The upload was refused or failed and nothing was committed: nothing was published or chosen.</summary>
+    NotUploaded,
+    /// <summary>The commit answer was lost: the bundle may or may not exist. Nothing was published or chosen.</summary>
+    UploadUncertain,
+    /// <summary>The upload is confirmed, but its own bundle could not be confirmed in the catalogue: no publication edit was sent.</summary>
+    NotPublished,
+    /// <summary>The upload is confirmed; the server definitely refused the publication. Nothing is retried or undone.</summary>
+    PublishRejected,
+    /// <summary>The upload is confirmed; the publication's answer was lost, so it may or may not have been published.</summary>
+    PublishUnknown,
+    /// <summary>The signed-in connection changed before the look was chosen: nothing was chosen (anything already confirmed stays).</summary>
+    Obsolete,
+    /// <summary>Published (or already published), but the refreshed catalogue could not offer it, so it was not chosen.</summary>
+    PublishedNotChosen,
+    /// <summary>Published and chosen for Actors. Nothing was placed.</summary>
+    Ready,
+}
+
+/// <summary>What Upload &amp; Publish did. <c>PublishSent</c>: a publication edit was sent (its answer is in the status).</summary>
+public sealed record HumanLookUploadPublishOutcome(HumanLookUploadPublishStatus Status, ContentHash? BundleId, bool PublishSent, string Line);
+
+/// <summary>
+/// Upload &amp; Publish (Debug only): one action that runs the existing steps in
+/// order and stops at the first one that is not confirmed. The upload is
+/// <see cref="HumanLookCatalogue.UploadAsync"/> unchanged (it never publishes);
+/// then the catalogue is read to confirm the bundle is the signed-in account's
+/// own; a private bundle gets one <see cref="HumanLookCatalogue.PublishAsync"/>
+/// (an already published one gets no edit); then the catalogue is reloaded
+/// through <see cref="HumanLookCatalogue.LoadAsync"/> and the look is chosen
+/// through <see cref="HumanLookSelection"/>. Nothing is retried, unpublished,
+/// deleted or placed. <paramref name="current"/> is the caller's check that
+/// the signed-in connection the action started on is still the current one;
+/// it is asked before the publication edit, before the reload is applied and
+/// before the look is chosen.
+/// </summary>
+public static class HumanLookUploadPublish
+{
+    public const string ReadyPrefix = "Ready in Actors: ";
+    public const string NothingPublished = " Nothing was published or chosen for Actors.";
+
+    /// <summary>
+    /// True when a failed publication edit was definitely not applied (a
+    /// refusal, or no request sent); false when its answer may have been lost.
+    /// </summary>
+    public static bool PublishDefinitelyRefused(AppearanceTransferStatus status) =>
+        status is AppearanceTransferStatus.Disabled or AppearanceTransferStatus.InvalidCredentials or AppearanceTransferStatus.Redirected or
+            AppearanceTransferStatus.NotFound or AppearanceTransferStatus.Forbidden or AppearanceTransferStatus.Refused or
+            AppearanceTransferStatus.StillReferenced or AppearanceTransferStatus.InvalidMetadata or AppearanceTransferStatus.ServerBusy;
+
+    public static async Task<HumanLookUploadPublishOutcome> RunAsync(Func<CancellationToken, Task<HumanLookUploadOutcome>> upload, RscUserId self,
+        AppearanceTransferClient transfer, HumanLookSelection selection, Func<bool> current, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(upload);
+        ArgumentNullException.ThrowIfNull(transfer);
+        ArgumentNullException.ThrowIfNull(selection);
+        ArgumentNullException.ThrowIfNull(current);
+        var uploaded = await upload(cancellationToken).ConfigureAwait(false);
+        // Only a confirmed upload of a known bundle goes on; a failed or uncertain one never publishes or chooses.
+        if (uploaded.Status == HumanLookUploadStatus.CommitUncertain)
+            return new(HumanLookUploadPublishStatus.UploadUncertain, uploaded.BundleId, false, uploaded.Line + NothingPublished);
+        if (uploaded.Status == HumanLookUploadStatus.NotUploaded || uploaded.BundleId is not { } id)
+            return new(HumanLookUploadPublishStatus.NotUploaded, null, false, uploaded.Line + NothingPublished);
+        var shortId = id.Value[..8];
+        if (!current())
+            return Obsolete(id, false, $"bundle {shortId} was uploaded, but the connection or account changed, so it was not published or chosen.");
+        // The bundle's owner and publication state, read now: only the signed-in account's own bundle is published.
+        var list = await transfer.ListBundlesAsync(cancellationToken).ConfigureAwait(false);
+        if (!list.Result.Succeeded)
+            return new(HumanLookUploadPublishStatus.NotPublished, id, false,
+                $"bundle {shortId} was uploaded, but the catalogue could not be read ({list.Result.Status}), so no publication edit was sent. " +
+                "Publish it in My appearances.");
+        var listed = list.Bundles.FirstOrDefault(bundle => bundle.BundleId == id);
+        if (listed is null || listed.Owner != self.Value)
+            return new(HumanLookUploadPublishStatus.NotPublished, id, false,
+                $"bundle {shortId} was uploaded, but it is not listed as your own, so no publication edit was sent.");
+        var sent = false;
+        if (!listed.Published)
+        {
+            if (!current())
+                return Obsolete(id, false, $"bundle {shortId} was uploaded, but the connection or account changed, so it was not published or chosen.");
+            sent = true;
+            var published = await HumanLookCatalogue.PublishAsync(transfer, id, cancellationToken).ConfigureAwait(false);
+            if (!published.Succeeded)
+                return PublishDefinitelyRefused(published.Status)
+                    ? new(HumanLookUploadPublishStatus.PublishRejected, id, true,
+                        $"bundle {shortId} was uploaded, but publishing it was refused ({HumanLookCatalogue.Outcome(published, string.Empty)}). " +
+                        "It stays private and was not chosen for Actors; nothing is retried or undone.")
+                    : new(HumanLookUploadPublishStatus.PublishUnknown, id, true,
+                        $"bundle {shortId} was uploaded, but the publication's answer was lost ({published.Status}): it may or may not be published. " +
+                        "It was not chosen for Actors; nothing is retried or undone. Press Refresh in My appearances to see its state.");
+        }
+        var state = sent ? "published" : "already published";
+        // The existing reload and selection path: a newer load (or another account's) is never replaced by this one.
+        var ticket = selection.BeginLoad();
+        var (loadResult, rows) = await HumanLookCatalogue.LoadAsync(transfer, self, cancellationToken).ConfigureAwait(false);
+        if (!current())
+            return Obsolete(id, sent, $"bundle {shortId} was {state}, but the connection or account changed, so it was not chosen for Actors.");
+        if (!loadResult.Succeeded || !selection.CompleteLoad(ticket, self, rows))
+            return new(HumanLookUploadPublishStatus.PublishedNotChosen, id, sent,
+                $"bundle {shortId} was {state}, but the human looks could not be refreshed, so it was not chosen for Actors. " +
+                "Press Load my human looks in Actors.");
+        if (!current())
+            return Obsolete(id, sent, $"bundle {shortId} was {state}, but the connection or account changed, so it was not chosen for Actors.");
+        selection.Choose(id);
+        if (selection.Chosen(self) is not { } chosen || chosen.Bundle.BundleId != id)
+            return new(HumanLookUploadPublishStatus.PublishedNotChosen, id, sent,
+                $"bundle {shortId} was {state}, but the refreshed list does not offer it as your own published human look, so it is not chosen for Actors.");
+        return new(HumanLookUploadPublishStatus.Ready, id, sent,
+            $"{ReadyPrefix}\"{HumanLookSelection.Name(chosen)}\" (bundle {shortId}) is {state} to the group and chosen. " +
+            "Open Actors and press Place human here to place it.");
+    }
+
+    private static HumanLookUploadPublishOutcome Obsolete(ContentHash id, bool sent, string line) =>
+        new(HumanLookUploadPublishStatus.Obsolete, id, sent, line);
+}
+
 /// <summary>
 /// I1 r1: the last classified catalogue rows and the look chosen for Actors.
 /// Ownership is checked against the signed-in id given at each read, never

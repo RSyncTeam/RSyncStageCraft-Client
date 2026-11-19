@@ -9,13 +9,14 @@ namespace RSyncStageCraft.Ui;
 
 /// <summary>
 /// UI 1: the Appearances tab's human-look controls, separated from the removed
-/// debug test panel with their behaviour unchanged. Save as human look and
-/// Upload entry queue the same steps as before (and as the console); those
-/// steps run their own checks again. Save captures your own character into
-/// this client's local store; UI 2: Save and Load saved looks also run while
-/// connected (both stay local). Upload entry, connected at
-/// SyncReady and signed in, uploads a saved look and sends no publication
-/// edit. Neither one publishes. UI 2: Save includes your active Customize+
+/// debug test panel. Save as human look queues the same capture step as
+/// before (and as the console); Upload &amp; Publish queues the console's
+/// <c>upload-publish</c> step; both steps run their own checks again. Save
+/// captures your own character into this client's local store and never
+/// uploads; UI 2: Save and Load saved looks also run while connected (both
+/// stay local). Upload &amp; Publish, connected at SyncReady and signed in,
+/// uploads a saved look, publishes it to the group only once the upload is
+/// confirmed, and then chooses it for Actors; it never places. UI 2: Save includes your active Customize+
 /// profile by default (read once; "without" stays selectable); Upload's
 /// stored-profile choice is unchanged, off by default, and reads nothing in
 /// Customize+. Nothing in Customize+ is changed at either step.
@@ -36,32 +37,34 @@ internal sealed class HumanLookControls
         "A human look is your own character's modded appearance (Penumbra files and Glamourer state), optionally with a Customize+ profile. " +
         "It is the only kind of appearance that can be placed as a human actor in Actors.";
     internal const string StepSave = "1. Save your look on this client";
-    internal const string StepUpload = "2. Upload a saved look";
-    internal const string StepPublish = "3. Publish it and choose it for Actors";
+    internal const string StepUpload = "2. Upload & Publish a saved look";
+    internal const string StepPublish = "3. Place it in Actors";
     internal const string StepPublishNote =
-        "An uploaded look is listed under My appearances. A new upload starts private; content that was already uploaded keeps its publication state. " +
-        "If it is private, Publish it there; then press Use in Actors.";
+        "When Upload & Publish reports Ready in Actors, open Actors and press Place human here. Nothing is placed before that. " +
+        "My appearances keeps Publish, Unpublish, Delete and Use in Actors for every look.";
     internal const string SaveNeedsIdle =
         "Save as human look waits until no human actor is shown or prepared on this client and no stored files are held.";
     internal const string LocalOnlyNote =
-        "Saving and loading stay on this client, connected or not. Nothing is uploaded until you press Upload entry.";
+        "Saving and loading stay on this client, connected or not. Nothing is uploaded until you press Upload & Publish.";
     internal const string SaveWithoutProfile = "Save without Customize+";
     internal const string SaveWithProfile = "Include my active Customize+ profile";
     internal const string SaveWithoutProfileNote =
         "Only the Penumbra files and Glamourer state are saved. Customize+ is not read.";
     internal const string ProfileDisclosure =
         "Your active Customize+ profile is read once, when you press Save as human look, and stored with this saved look. " +
-        "Nothing in Customize+ is changed. If you later upload the look with this profile and publish it, the profile's proportions are shared with the group.";
+        "Nothing in Customize+ is changed. If you later Upload & Publish the look with this profile, the profile's proportions are shared with the group.";
     internal const string UploadWithoutProfile = "Upload without its stored profile";
     internal const string UploadWithProfile = "Include the stored Customize+ profile";
     internal const string NoStoredProfile = "This saved look has no stored Customize+ profile, so it uploads without one.";
     internal const string StoredProfileDisclosure =
         "The profile stored with this saved look when it was saved is uploaded, not your current Customize+ profile. Nothing in Customize+ is read or changed. " +
-        "If you publish the look, the profile's proportions are shared with the group.";
+        "Upload & Publish shares the look, with this profile's proportions, with your private group.";
     internal const string UploadWithoutProfileNote =
         "The stored profile stays on this client and is not uploaded. Customize+ is not read.";
     internal const string UploadNote =
-        "Uploads the saved look to My appearances and sends no publication edit: a new entry starts private; an identical existing entry keeps its state.";
+        "Uploads the selected saved look to My appearances and shares it with your private group (publishes it), with its stored Customize+ profile " +
+        "only if you include it above. Your current Customize+ profile is never read. Publishing happens only after the upload is confirmed; " +
+        "then the look is chosen in Actors. Placing stays a separate step.";
     internal const string AfterSaveNote = "After saving, press Load saved looks to list it.";
 
     /// <summary>
@@ -183,14 +186,15 @@ internal sealed class HumanLookControls
         {
             ImGui.TextDisabled(NoStoredProfile);
         }
-        var uploadBlock = HumanUploadGate.Refusal(state, connection.Service.SelfUserId) is { } refusal ? "Upload entry: " + refusal + "."
-            : !view.SharedAvailable ? "Upload entry: the human host is unavailable on this client."
+        var uploadBlock = HumanUploadGate.Refusal(state, connection.Service.SelfUserId) is { } refusal ? "Upload & Publish: " + refusal + "."
+            : !view.SharedAvailable ? "Upload & Publish: the human host is unavailable on this client."
             : chosen is null ? "Choose a saved look (press Load saved looks first)."
             : null;
         using (ImRaii.Disabled(view.ActionPending || uploadBlock is not null))
         {
-            if (ImGui.Button("Upload entry") && chosen is not null)
-                run.RequestStep("upload " + chosen.Label + (entryProfile ? " with-customize+" : string.Empty));
+            // One action per press: the button stays disabled while any step is queued or running.
+            if (ImGui.Button("Upload & Publish") && chosen is not null)
+                run.RequestStep("upload-publish " + chosen.Label + (entryProfile ? " with-customize+" : string.Empty));
         }
         ImGui.PushTextWrapPos(0f);
         ImGui.TextDisabled(uploadBlock ?? UploadNote);

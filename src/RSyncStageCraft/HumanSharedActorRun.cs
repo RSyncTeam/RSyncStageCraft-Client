@@ -17,6 +17,8 @@ namespace RSyncStageCraft;
 /// <summary>
 /// What HV-6 needs from the connection: the appearance transfer and cache, the object sends, the account and the place.
 /// I1: the connection state, for the Upload entry gate (SyncReady); unknown is treated as not SyncReady.
+/// Upload &amp; Publish: the human-look selection Actors reads, and the synced connection's serial
+/// (<c>ServerConnectionService.SessionSerial</c>), which ties the action's completion to the connection it started on.
 /// </summary>
 internal sealed record HumanSharedServices(
     AppearanceTransferClient Transfer,
@@ -24,7 +26,9 @@ internal sealed record HumanSharedServices(
     FurnitureEditor Editor,
     Func<RscUserId?> Self,
     Func<SceneLocation?> Here,
-    Func<ServerConnectionState>? State = null);
+    Func<ServerConnectionState>? State = null,
+    HumanLookSelection? Looks = null,
+    Func<long>? Session = null);
 
 /// <summary>
 /// HV-6 only: the shared human actor's connected host and its steps, a Debug
@@ -352,8 +356,8 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
                 return;
             }
         }
-        // I1: Upload entry is gated on SyncReady and a signed-in account, before any request.
-        if (step == HumanSharedStep.Upload &&
+        // I1: Upload entry is gated on SyncReady and a signed-in account, before any request (Upload & Publish too).
+        if ((step is HumanSharedStep.Upload or HumanSharedStep.UploadPublish) &&
             HumanUploadGate.Refusal(services.State?.Invoke() ?? ServerConnectionState.Disabled, services.Self()) is { } gateRefusal)
         {
             Uploaded($"upload refused: {gateRefusal}. Nothing was uploaded.");
@@ -372,6 +376,20 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             {
                 var running = versions();
                 task = Task.Run(() => UploadAsync(label, withProfile, self, running, token), token);
+                break;
+            }
+            case HumanSharedStep.UploadPublish:
+            {
+                // The connection this action started on: its completion chooses a look only while it is still the current one.
+                var serial = services.Session?.Invoke() ?? 0;
+                if (services.Looks is not { } looks || serial == 0)
+                {
+                    Uploaded("upload refused: Upload & Publish is unavailable on this connection. Nothing was uploaded.");
+                    return;
+                }
+                var running = versions();
+                task = Task.Run(() => UploadPublishAsync(label, withProfile, self, running, looks,
+                    () => services.Session!.Invoke() == serial && services.Self() == self, token), token);
                 break;
             }
             case HumanSharedStep.Share:
@@ -797,6 +815,41 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             // I1 r1: the failure could follow a sent commit, so it is never reported as "nothing was committed".
             Uploaded($"upload failed ({exception.GetType().Name}); if a commit request was already sent, the bundle may have been committed " +
                 "(a new bundle starts private; an identical existing one keeps its published state). No publication edit was sent; nothing is retried or deleted. Press Refresh in My appearances to see.");
+        }
+    }
+
+    /// <summary>
+    /// Upload &amp; Publish: the same package and upload as <see cref="UploadAsync"/>,
+    /// then <see cref="HumanLookUploadPublish"/> (publication only after a
+    /// confirmed upload, then the reload and the choice for Actors). Its
+    /// outcome is reported like an upload's, so Appearances refreshes once.
+    /// Nothing is retried, unpublished, deleted or placed.
+    /// </summary>
+    private async Task UploadPublishAsync(string label, bool withProfile, RscUserId self, HumanCatalogueVersions running, HumanLookSelection looks,
+        Func<bool> current, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (Package(label, withProfile, self, running, out var refusal) is not { } package)
+            {
+                Uploaded($"upload refused: {refusal}. Nothing was uploaded or published.");
+                return;
+            }
+            var name = HumanCatalogueLabel.Normalize(label, out _) ?? label.Trim();
+            Uploaded((await HumanLookUploadPublish.RunAsync(
+                    token => HumanLookCatalogue.UploadAsync(package, name, self, store(), services.Cache, services.Transfer, token),
+                    self, services.Transfer, looks, current, cancellationToken)
+                .ConfigureAwait(false)).Line);
+        }
+        catch (OperationCanceledException)
+        {
+            Uploaded("upload & publish cancelled; if a request was in flight, its result is unknown. Nothing was chosen for Actors; " +
+                "nothing is retried or undone. Press Refresh in My appearances to see.");
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            Uploaded($"upload & publish failed ({exception.GetType().Name}); a commit or publication may already have happened. " +
+                "Nothing was chosen for Actors; nothing is retried or undone. Press Refresh in My appearances to see.");
         }
     }
 

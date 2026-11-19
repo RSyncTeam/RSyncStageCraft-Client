@@ -693,6 +693,253 @@ public sealed class HumanActorsIntegrationTests : IDisposable
         Assert.Equal(0, owner.Cache.Usage.InUseEntries);
     }
 
+    // ---- Upload & Publish: the existing upload, then publication, then the choice for Actors ----
+
+    private static Task<HumanLookUploadPublishOutcome> UploadPublish(Owner owner, HumanLookSelection selection, Func<bool>? current = null) =>
+        HumanLookUploadPublish.RunAsync(
+            token => HumanLookCatalogue.UploadAsync(owner.Package, HumanCatalogueFixture.Label, PlayerA, owner.Store, owner.Cache, owner.Transfer, token),
+            PlayerA, owner.Transfer, selection, current ?? (() => true), CancellationToken.None);
+
+    private static bool IsPatch(string request) => request.StartsWith("PATCH ", StringComparison.Ordinal);
+
+    private static bool IsPatchRequest(HttpRequestMessage request) => request.Method == HttpMethod.Patch;
+
+    [Fact]
+    public void UploadAndPublishIsAStepOfItsOwnBesideTheStandaloneUpload()
+    {
+        Assert.Equal(HumanSharedStep.UploadPublish, HumanSharedCommand.TryParse("upload-publish Rsc One CP with-customize+", out var label, out var withProfile));
+        Assert.Equal(("Rsc One CP", true), (label, withProfile));
+        Assert.Equal(HumanSharedStep.UploadPublish, HumanSharedCommand.TryParse("upload-publish Rsc One", out label, out withProfile));
+        Assert.Equal(("Rsc One", false), (label, withProfile));
+        Assert.Equal(HumanSharedStep.None, HumanSharedCommand.TryParse("upload-publish", out _, out _));
+        Assert.Equal(HumanSharedStep.None, HumanSharedCommand.TryParse("upload-publish ", out _, out _));
+        // The standalone upload is unchanged.
+        Assert.Equal(HumanSharedStep.Upload, HumanSharedCommand.TryParse("upload Rsc One", out label, out _));
+        Assert.Equal("Rsc One", label);
+    }
+
+    [Fact]
+    public async Task UploadAndPublishUploadsThenPublishesThenChoosesTheLookForActorsAndPlacesNothing()
+    {
+        var service = new FakeAppearanceService { AcceptHumanPackages = true };
+        using var owner = NewOwner(service);
+        var selection = new HumanLookSelection();
+        var id = owner.Package.Manifest.BundleId;
+
+        var outcome = await UploadPublish(owner, selection);
+
+        Assert.Equal(HumanLookUploadPublishStatus.Ready, outcome.Status);
+        Assert.Equal(id, outcome.BundleId);
+        Assert.True(outcome.PublishSent);
+        Assert.StartsWith(HumanLookUploadPublish.ReadyPrefix, outcome.Line, StringComparison.Ordinal);
+        Assert.Contains(HumanCatalogueFixture.Label, outcome.Line, StringComparison.Ordinal);
+        Assert.Contains(id.Value[..8], outcome.Line, StringComparison.Ordinal);
+        // Two edits, in order: the upload's name, then only Published: true.
+        Assert.Equal(2, service.Edits.Count);
+        Assert.Equal(new[] { $"name={HumanCatalogueFixture.Label}" }, EditMembers(service.Edits[0].Body));
+        Assert.Equal(new[] { "published=True" }, EditMembers(service.Edits[1].Body));
+        var listed = await Listed(owner);
+        Assert.True(listed.Published);
+        Assert.Equal(HumanCatalogueFixture.Label, listed.Name);
+        // Chosen through the existing selection, for this account.
+        Assert.True(selection.IsLoadedFor(PlayerA));
+        Assert.Equal(id, selection.Chosen(PlayerA)?.Bundle.BundleId);
+        Assert.Null(selection.Chosen(PlayerB));
+        // Placement stays separate: only appearance requests were sent, and no delete.
+        Assert.DoesNotContain(service.RequestsOf(PlayerA.Value), IsDelete);
+        Assert.Equal(0, owner.Cache.Usage.InUseEntries);
+    }
+
+    [Fact]
+    public async Task ReusedContentThatIsAlreadyPublishedIsChosenWithNoEdit()
+    {
+        var service = new FakeAppearanceService { AcceptHumanPackages = true };
+        using var owner = NewOwner(service);
+        Assert.Equal(HumanLookUploadStatus.Uploaded, (await Upload(owner)).Status);
+        var id = owner.Package.Manifest.BundleId;
+        Assert.True((await HumanLookCatalogue.PublishAsync(owner.Transfer, id, CancellationToken.None)).Succeeded);
+        Assert.True((await owner.Transfer.UpdateBundleAsync(id, new AppearanceBundleEdit(Description: "kept"))).Succeeded);
+        var before = await Listed(owner);
+        service.ClearRequests();
+        var selection = new HumanLookSelection();
+
+        var outcome = await UploadPublish(owner, selection);
+
+        Assert.Equal(HumanLookUploadPublishStatus.Ready, outcome.Status);
+        Assert.False(outcome.PublishSent);
+        Assert.Contains("already published", outcome.Line, StringComparison.Ordinal);
+        Assert.Empty(service.Edits);
+        Assert.DoesNotContain(service.RequestsOf(PlayerA.Value), IsPatch);
+        var after = await Listed(owner);
+        Assert.Equal((before.Published, before.Name, before.Description, before.Folder), (after.Published, after.Name, after.Description, after.Folder));
+        Assert.Equal(id, selection.Chosen(PlayerA)?.Bundle.BundleId);
+    }
+
+    [Fact]
+    public async Task ReusedPrivateContentIsPublishedOnceAndASecondPressMakesNoEditOrDuplicate()
+    {
+        var service = new FakeAppearanceService { AcceptHumanPackages = true };
+        using var owner = NewOwner(service);
+        Assert.Equal(HumanLookUploadStatus.Uploaded, (await Upload(owner)).Status);
+        Assert.False((await Listed(owner)).Published);
+        service.ClearRequests();
+        var selection = new HumanLookSelection();
+
+        var first = await UploadPublish(owner, selection);
+
+        Assert.Equal(HumanLookUploadPublishStatus.Ready, first.Status);
+        Assert.True(first.PublishSent);
+        var edit = Assert.Single(service.Edits);
+        Assert.Equal(new[] { "published=True" }, EditMembers(edit.Body));
+        Assert.True((await Listed(owner)).Published);
+        service.ClearRequests();
+
+        var second = await UploadPublish(owner, selection);
+
+        Assert.Equal(HumanLookUploadPublishStatus.Ready, second.Status);
+        Assert.False(second.PublishSent);
+        Assert.Empty(service.Edits);
+        // Listed() asserts exactly one entry for the bundle.
+        Assert.Equal(HumanCatalogueFixture.Label, (await Listed(owner)).Name);
+        Assert.Equal(owner.Package.Manifest.BundleId, selection.Chosen(PlayerA)?.Bundle.BundleId);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AFailedOrUncertainUploadNeverPublishesOrChooses(bool answerLost)
+    {
+        var service = new FakeAppearanceService { AcceptHumanPackages = true };
+        using var owner = NewOwner(service);
+        // The first commit request is refused (nothing committed) or its answer is lost (it may have committed).
+        var commits = 0;
+        service.Intercept = (request, _) =>
+            request.Method == HttpMethod.Post && FakeAppearanceService.Relative(request) == "bundles" && Interlocked.Increment(ref commits) == 1
+                ? answerLost
+                    ? Task.FromException<HttpResponseMessage>(new HttpRequestException("the answer was lost"))
+                    : Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden))
+                : null;
+        var selection = new HumanLookSelection();
+
+        var outcome = await UploadPublish(owner, selection);
+
+        Assert.Equal(answerLost ? HumanLookUploadPublishStatus.UploadUncertain : HumanLookUploadPublishStatus.NotUploaded, outcome.Status);
+        Assert.False(outcome.PublishSent);
+        Assert.EndsWith(HumanLookUploadPublish.NothingPublished, outcome.Line, StringComparison.Ordinal);
+        Assert.Empty(service.Edits);
+        Assert.DoesNotContain(service.RequestsOf(PlayerA.Value), IsPatch);
+        Assert.DoesNotContain(service.RequestsOf(PlayerA.Value), IsDelete);
+        Assert.Equal(1, commits);
+        Assert.False(selection.IsLoadedFor(PlayerA));
+        Assert.Null(selection.Chosen(PlayerA));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARejectedOrUnknownPublicationIsReportedWithNoRetryUndoOrChoice(bool answerLost)
+    {
+        var service = new FakeAppearanceService { AcceptHumanPackages = true };
+        using var owner = NewOwner(service);
+        Assert.Equal(HumanLookUploadStatus.Uploaded, (await Upload(owner)).Status);
+        service.ClearRequests();
+        // The only edit of a reused private bundle is its publication: refused, or its answer lost.
+        var patches = 0;
+        service.Intercept = (request, _) =>
+        {
+            if (!IsPatchRequest(request))
+                return null;
+            Interlocked.Increment(ref patches);
+            return answerLost
+                ? Task.FromException<HttpResponseMessage>(new HttpRequestException("the answer was lost"))
+                : Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden));
+        };
+        var selection = new HumanLookSelection();
+
+        var outcome = await UploadPublish(owner, selection);
+
+        Assert.Equal(answerLost ? HumanLookUploadPublishStatus.PublishUnknown : HumanLookUploadPublishStatus.PublishRejected, outcome.Status);
+        Assert.True(outcome.PublishSent);
+        Assert.Contains(answerLost ? "may or may not be published" : "publishing it was refused", outcome.Line, StringComparison.Ordinal);
+        Assert.Contains("nothing is retried or undone", outcome.Line, StringComparison.Ordinal);
+        // One publication attempt; no unpublication, deletion or second attempt.
+        Assert.Equal(1, patches);
+        Assert.Single(service.RequestsOf(PlayerA.Value), IsPatch);
+        Assert.DoesNotContain(service.RequestsOf(PlayerA.Value), IsDelete);
+        Assert.False(selection.IsLoadedFor(PlayerA));
+        Assert.Null(selection.Chosen(PlayerA));
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, false)]
+    [InlineData(2, true)]
+    [InlineData(3, true)]
+    public async Task ACompletionFromAnObsoleteConnectionNeverChoosesALook(int stillCurrent, bool published)
+    {
+        // The connection is current for the first stillCurrent checks only: after the upload, before the
+        // publication, after the reload, and before the choice.
+        var service = new FakeAppearanceService { AcceptHumanPackages = true };
+        using var owner = NewOwner(service);
+        var selection = new HumanLookSelection();
+        var checks = 0;
+
+        var outcome = await UploadPublish(owner, selection, () => ++checks <= stillCurrent);
+
+        Assert.Equal(HumanLookUploadPublishStatus.Obsolete, outcome.Status);
+        Assert.Equal(stillCurrent + 1, checks);
+        Assert.Equal(published, outcome.PublishSent);
+        Assert.Equal(published, (await Listed(owner)).Published);
+        Assert.DoesNotContain("Ready in Actors", outcome.Line, StringComparison.Ordinal);
+        // A reload completed only before the last check, and nothing was chosen.
+        Assert.Equal(stillCurrent == 3, selection.IsLoadedFor(PlayerA));
+        Assert.Null(selection.Chosen(PlayerA));
+        Assert.DoesNotContain(service.RequestsOf(PlayerA.Value), IsDelete);
+    }
+
+    [Fact]
+    public async Task APublishedLookTheRefreshCannotOfferIsReportedAsNotChosen()
+    {
+        var service = new FakeAppearanceService { AcceptHumanPackages = true };
+        using var owner = NewOwner(service);
+        Assert.Equal(HumanLookUploadStatus.Uploaded, (await Upload(owner)).Status);
+        // After the publication, the reload's manifest read fails, so the row cannot be classified as a human look.
+        var publishedNow = false;
+        service.Intercept = (request, _) =>
+        {
+            if (IsPatchRequest(request))
+                publishedNow = true;
+            return publishedNow && request.Method == HttpMethod.Get &&
+                request.RequestUri!.AbsolutePath.EndsWith("/manifest", StringComparison.Ordinal)
+                    ? Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError))
+                    : null;
+        };
+        var selection = new HumanLookSelection();
+
+        var outcome = await UploadPublish(owner, selection);
+
+        Assert.Equal(HumanLookUploadPublishStatus.PublishedNotChosen, outcome.Status);
+        Assert.True(outcome.PublishSent);
+        Assert.True((await Listed(owner)).Published);
+        Assert.Contains("not chosen for Actors", outcome.Line, StringComparison.Ordinal);
+        Assert.DoesNotContain("Ready in Actors", outcome.Line, StringComparison.Ordinal);
+        Assert.Null(selection.Chosen(PlayerA));
+    }
+
+    [Theory]
+    [InlineData(AppearanceTransferStatus.Forbidden, true)]
+    [InlineData(AppearanceTransferStatus.Refused, true)]
+    [InlineData(AppearanceTransferStatus.ServerBusy, true)]
+    [InlineData(AppearanceTransferStatus.ConnectionInterrupted, false)]
+    [InlineData(AppearanceTransferStatus.TimedOut, false)]
+    [InlineData(AppearanceTransferStatus.ServerError, false)]
+    [InlineData(AppearanceTransferStatus.InvalidResponse, false)]
+    [InlineData(AppearanceTransferStatus.Cancelled, false)]
+    public void APublicationIsDefinitelyRefusedOnlyOnAnAnswerThatSaysSo(AppearanceTransferStatus status, bool refused)
+    {
+        Assert.Equal(refused, HumanLookUploadPublish.PublishDefinitelyRefused(status));
+    }
+
     // ---- The human gizmo and the typed draft -----------------------------------
 
     private sealed class GizmoFixture

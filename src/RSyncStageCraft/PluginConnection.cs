@@ -319,7 +319,7 @@ internal sealed class PluginConnection
             {
                 var sharedServices = appearanceCache is not null && appearanceTransfer is not null
                     ? new HumanSharedServices(appearanceTransfer, appearanceCache, Editor, () => Service.SelfUserId, () => location.Current?.Scene,
-                        () => Service.Status.State)
+                        () => Service.Status.State, HumanLooks, () => Service.SessionSerial)
                     : null;
                 hv5 = new HumanCatalogueRun(pluginInterface, commands, framework, clientState, condition, objects, data, playerState,
                     paths.ConfigDirectory,

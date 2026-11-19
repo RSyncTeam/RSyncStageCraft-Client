@@ -564,6 +564,9 @@ public enum HumanSharedStep
 
     /// <summary>I1: uploads the entry's package as an own, private bundle; never publishes.</summary>
     Upload,
+
+    /// <summary>Upload &amp; Publish: the same upload, then (only when confirmed) publication and the choice for Actors; never places.</summary>
+    UploadPublish,
 }
 
 /// <summary>
@@ -572,7 +575,8 @@ public enum HumanSharedStep
 /// label (the bundle id is derived from it, never typed), with the optional
 /// <c> with-customize+</c> suffix; <c>move-shared</c>, <c>remove-shared</c> and
 /// <c>shared-status</c> take nothing. I1: <c>upload</c> names an entry the
-/// same way and only uploads it (the bundle stays private).
+/// same way and only uploads it (the bundle stays private). Upload &amp; Publish:
+/// <c>upload-publish</c> names an entry the same way.
 /// </summary>
 public static class HumanSharedCommand
 {
@@ -583,6 +587,7 @@ public static class HumanSharedCommand
     public const string RemoveVerb = "remove-shared";
     public const string StatusVerb = "shared-status";
     public const string UploadVerb = "upload";
+    public const string UploadPublishVerb = "upload-publish";
 
     public static HumanSharedStep TryParse(string? step, out string label, out bool withProfile)
     {
@@ -600,7 +605,7 @@ public static class HumanSharedCommand
                 return HumanSharedStep.Status;
         }
         foreach (var (verb, kind) in new[] { (ShareVerb, HumanSharedStep.Share), (UnshareVerb, HumanSharedStep.Unshare), (PlaceVerb, HumanSharedStep.Place),
-                     (UploadVerb, HumanSharedStep.Upload) })
+                     (UploadVerb, HumanSharedStep.Upload), (UploadPublishVerb, HumanSharedStep.UploadPublish) })
         {
             var lead = verb + " ";
             if (!step.StartsWith(lead, StringComparison.Ordinal))

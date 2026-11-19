@@ -161,7 +161,7 @@ internal sealed class AppearanceWindow
 
 #if RSC_DEVELOPMENT
     /// <summary>
-    /// I1 r1: once each time an Upload entry ends, its outcome is shown and the
+    /// I1 r1: once each time an upload (Upload &amp; Publish, or the console's upload) ends, its outcome is shown and the
     /// list is reloaded (after the running operation, if any), so the entry
     /// and its current state appear (Publish when it is private). Nothing else is sent.
     /// </summary>
@@ -179,7 +179,7 @@ internal sealed class AppearanceWindow
             return;
         uploadsSeen = ended;
         if (run.LastUpload is { } line)
-            message = "Upload entry: " + line;
+            message = "Last upload: " + line;
         if (Busy)
             refreshAfter = true;
         else
