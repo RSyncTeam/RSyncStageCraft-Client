@@ -372,6 +372,30 @@ internal sealed unsafe class HumanPuppetNativeBackend : IHumanPuppetBackend
     }
 
     /// <summary>
+    /// SK-1, read only, memory only: each partial skeleton's resource file
+    /// name, in slot order (null for a slot with no resource), from the same
+    /// handles <see cref="SkeletonSummary"/> reads; null when there is no
+    /// human draw object or skeleton. For the diagnostic's classification
+    /// only: the names are never logged.
+    /// </summary>
+    internal static IReadOnlyList<string?>? SkeletonFiles(nint address)
+    {
+        var gameObject = (GameObjectStruct*)address;
+        if (gameObject == null || !IsHumanDrawObject(gameObject))
+            return null;
+        var skeleton = (RenderSkeleton*)((CharacterBase*)gameObject->DrawObject)->Skeleton;
+        if (skeleton == null)
+            return null;
+        var files = new List<string?>(skeleton->PartialSkeletonCount);
+        for (var i = 0; i < skeleton->PartialSkeletonCount; i++)
+        {
+            var handle = skeleton->PartialSkeletons[i].SkeletonResourceHandle;
+            files.Add(handle == null ? null : handle->FileName.ToString());
+        }
+        return files;
+    }
+
+    /// <summary>
     /// HV-5 M3, read only, memory only: for each partial skeleton of the
     /// object's human draw object, in slot order, its bone names (null for a
     /// slot with no skeleton resource; empty when the resource has no Havok

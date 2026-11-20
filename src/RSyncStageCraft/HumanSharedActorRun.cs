@@ -648,7 +648,8 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             address => HumanCatalogueSkeletonSummary.Mismatch(entry.SkeletonSummary, ActorSkeleton(address)),
             new HumanGlamourerPayload(entry.GlamourerState, HumanActorGlamourerStage.EquipmentAndCustomization, entry.GlamourerReference),
             ready.Deformer, TestScale: false, new HumanCatalogueDeformerRecheck(entry, ReadNow, followed.Cancel.Token), HumanPuppetNativeBackend.HumanDrawObject,
-            profile, PlacementOf(target));
+            profile, PlacementOf(target),
+            SkeletonDiagnostic: halted => HumanSkeletonDiagnosticRead.Read(halted, entry.SkeletonSummary, backend, penumbraIpc));
         var counts = entry.Counts;
         log(LogPrefix + $"spawning shared human {followed.Short}: versions as recorded; {ready.Holds.Count} file(s) held and verified in the cache; " +
             $"package {ready.Package.Redirects} redirect(s); skeleton group " +

@@ -165,6 +165,11 @@ public enum HumanActorPhase
 /// <item><paramref name="DrawObject"/>: the address of the actor's human draw
 /// object, or 0 (U-4: compared only, to see it lost or replaced while the
 /// actor is visible). Required for a spawn from an entry.</item>
+/// <item><paramref name="SkeletonDiagnostic"/> (SK-1): called once when phase
+/// 2's skeleton comparison halts the actor, before the halt's cleanup and only
+/// while ownership holds; its text is logged after the STOP line. It never
+/// changes the halt, its reason or the cleanup, and a failure in it is logged
+/// as unavailable.</item>
 /// </list>
 /// The label is not part of the plan: it never reaches the actor or a provider.
 /// </summary>
@@ -182,7 +187,8 @@ public sealed record HumanActorSpawnPlan(
     IHumanActorShowCheck? ShowCheck = null,
     Func<nint, nint>? DrawObject = null,
     HumanCustomizePlusPayload? Profile = null,
-    HumanActorPlacement? Placement = null)
+    HumanActorPlacement? Placement = null,
+    Func<HumanSkeletonDiagnosticTarget, string>? SkeletonDiagnostic = null)
 {
     /// <summary>True when a Customize+ profile is applied before the show: the test scale or the entry's profile.</summary>
     public bool AppliesProfile => TestScale || Profile is not null;
@@ -1182,7 +1188,13 @@ public sealed class HumanActorBaseline
         if (SkeletonMismatch(current) is { } skeleton)
         {
             if (!inWindow)
+            {
+                // SK-1: the facts are read while the actor exists and is provably RSC's; the halt is unchanged.
+                var diagnostic = SkeletonDiagnostic(current);
                 Halt(again ? "reconfirm skeleton" : "skeleton", skeleton, current);
+                if (diagnostic is not null)
+                    log(prefix + diagnostic);
+            }
             return;
         }
         if (!current.CustomizePlusTried)
@@ -1363,6 +1375,28 @@ public sealed class HumanActorBaseline
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
             return $"the actor's skeleton could not be read ({exception.GetType().Name})";
+        }
+    }
+
+    /// <summary>
+    /// SK-1: the plan's skeleton diagnostic, before the halt's cleanup; null
+    /// without one. Nothing is read from the actor unless the ownership checks
+    /// hold; any failure is text, never an exception, so the halt always runs.
+    /// </summary>
+    private string? SkeletonDiagnostic(Actor owned)
+    {
+        if (owned.Plan?.SkeletonDiagnostic is not { } diagnose)
+            return null;
+        try
+        {
+            if (OwnershipMismatch(owned) is { } lost)
+                return $"{HumanSkeletonDiagnostic.Lead}): actor not read: ownership not held ({lost}).";
+            return diagnose(new HumanSkeletonDiagnosticTarget(owned.Address, owned.GlobalIndex, owned.Updates - owned.DressUpdate,
+                () => OwnershipMismatch(owned)));
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            return $"{HumanSkeletonDiagnostic.Lead}): unavailable ({exception.GetType().Name}).";
         }
     }
 

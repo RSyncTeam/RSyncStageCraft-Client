@@ -1177,6 +1177,89 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
     }
 
     [Fact]
+    public void ASkeletonHaltReadsItsDiagnosticBeforeTheCleanupAndLogsItAfterTheUnchangedStop()
+    {
+        const string why = "the actor's skeleton summary differs from the entry's (partial 3 differs in bones, names, parents, reference pose)";
+        skeleton = _ => why;
+        HumanSkeletonDiagnosticTarget? seen = null;
+        var existed = false;
+        string? ownership = "unset";
+        var callsAtRead = -1;
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(Plan() with
+        {
+            SkeletonDiagnostic = target =>
+            {
+                seen = target;
+                existed = scene.Exists(200);
+                ownership = target.OwnershipLost();
+                callsAtRead = scene.Calls.Count;
+                return "skeleton diagnostic (SK-1; synthetic).";
+            },
+        }));
+        RunUntil(baseline, HumanActorPhase.Visible);
+
+        // The halt, its reason and its cleanup are unchanged.
+        Assert.Equal("skeleton: " + why, baseline.Stop);
+        Assert.Contains("glamourer revert 200", scene.Calls);
+        Assert.DoesNotContain("alpha 200 1", scene.Calls);
+        Assert.False(scene.Exists(200));
+        // The diagnostic ran once, on the existing, owned actor, before the cleanup.
+        Assert.True(existed);
+        Assert.Null(ownership);
+        Assert.Equal(200, seen!.GlobalIndex);
+        Assert.True(seen.UpdatesSinceApply >= HumanActorBaseline.GlamourerQuiet + HumanActorBaseline.SettleLimit);
+        Assert.DoesNotContain("glamourer revert 200", scene.Calls.Take(callsAtRead));
+        // Its text follows the STOP line.
+        var stop = lines.FindIndex(line => line.StartsWith(Prefix + "STOP at skeleton: " + why, StringComparison.Ordinal));
+        Assert.True(stop >= 0);
+        Assert.Equal(Prefix + "skeleton diagnostic (SK-1; synthetic).", lines[stop + 1]);
+    }
+
+    [Fact]
+    public void AFailingSkeletonDiagnosticNeverPreventsTheHaltOrItsCleanup()
+    {
+        skeleton = _ => "the actor's skeleton summary differs from the entry's (partial 3 differs in names)";
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(Plan() with { SkeletonDiagnostic = _ => throw new InvalidOperationException("synthetic") }));
+        RunUntil(baseline, HumanActorPhase.Visible);
+
+        Assert.Equal("skeleton: the actor's skeleton summary differs from the entry's (partial 3 differs in names)", baseline.Stop);
+        Assert.Contains("glamourer revert 200", scene.Calls);
+        Assert.False(scene.Exists(200));
+        var stop = lines.FindIndex(line => line.StartsWith(Prefix + "STOP at skeleton: ", StringComparison.Ordinal));
+        Assert.Equal(Prefix + "skeleton diagnostic (SK-1): unavailable (InvalidOperationException).", lines[stop + 1]);
+    }
+
+    [Fact]
+    public void TheSkeletonDiagnosticsOwnershipProbeSeesALossAndTheHaltThenTouchesNothing()
+    {
+        skeleton = _ => "the actor's skeleton summary differs from the entry's (partial 3 differs in names)";
+        string? before = "unset";
+        string? after = null;
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(Plan() with
+        {
+            SkeletonDiagnostic = target =>
+            {
+                before = target.OwnershipLost();
+                scene.Replace(200);
+                after = target.OwnershipLost();
+                return "skeleton diagnostic (SK-1; synthetic).";
+            },
+        }));
+        RunUntil(baseline, HumanActorPhase.Visible);
+
+        Assert.Null(before);
+        Assert.NotNull(after);
+        Assert.StartsWith("skeleton: ", baseline.Stop, StringComparison.Ordinal);
+        Assert.DoesNotContain("glamourer revert 200", scene.Calls);
+        var stop = lines.FindIndex(line => line.StartsWith(Prefix + "STOP at skeleton: ", StringComparison.Ordinal));
+        Assert.Contains("; not deleted: ", lines[stop], StringComparison.Ordinal);
+        Assert.Equal(Prefix + "skeleton diagnostic (SK-1; synthetic).", lines[stop + 1]);
+    }
+
+    [Fact]
     public void ASavedHairAndGearThatDifferFromThePlayersCurrentOnesPassPhaseOneAndAreConfirmedAfterGlamourer()
     {
         // U-1: before Glamourer the copy wears the player's current hair and gear: its whole skeleton
