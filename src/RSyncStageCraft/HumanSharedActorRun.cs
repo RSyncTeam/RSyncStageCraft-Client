@@ -649,7 +649,8 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             new HumanGlamourerPayload(entry.GlamourerState, HumanActorGlamourerStage.EquipmentAndCustomization, entry.GlamourerReference),
             ready.Deformer, TestScale: false, new HumanCatalogueDeformerRecheck(entry, ReadNow, followed.Cancel.Token), HumanPuppetNativeBackend.HumanDrawObject,
             profile, PlacementOf(target),
-            SkeletonDiagnostic: halted => HumanSkeletonDiagnosticRead.Read(halted, entry.SkeletonSummary, backend, penumbraIpc));
+            SkeletonDiagnostic: halted => HumanSkeletonDiagnostic.Collect(halted, entry.SkeletonSummary,
+                new HumanSkeletonDiagnosticRead(backend, penumbraIpc)));
         var counts = entry.Counts;
         log(LogPrefix + $"spawning shared human {followed.Short}: versions as recorded; {ready.Holds.Count} file(s) held and verified in the cache; " +
             $"package {ready.Package.Redirects} redirect(s); skeleton group " +

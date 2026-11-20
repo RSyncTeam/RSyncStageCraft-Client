@@ -78,5 +78,139 @@ public sealed class HumanSkeletonDiagnosticTests
         Assert.Contains("partial 1: actor no partial; player now not read, equal to the entry's not read; ", line, StringComparison.Ordinal);
         Assert.EndsWith("actor map not used: ownership not held after the Penumbra call (gone); player map not read.", line, StringComparison.Ordinal);
     }
+
+    private const nint Actor = 0x2000;
+    private const nint Player = 0x1000;
+    private const nint Other = 0x3000;
+    private static readonly string[] Stored = ["skeleton partials: 1", "skeleton 0: bones 10, names a, parents b, reference pose c"];
+
+    [Fact]
+    public void TheReadsRunInOrderAndThePlayersSkeletonIsReadOnlyAfterItIsConfirmedAgain()
+    {
+        var reads = new FakeReads();
+        var line = HumanSkeletonDiagnostic.Collect(Target(), Stored, reads);
+
+        Assert.Equal(new[]
+        {
+            "files 0x2000", "player", "identity 0x1000", "maps 200 0", "player", "identity 0x1000", "files 0x1000", "summary 0x1000",
+        }, reads.Calls);
+        Assert.Contains("partial 0: actor skeleton hair c1701 0001, vanilla; player now skeleton hair c1701 0001, vanilla, equal to the entry's yes; ",
+            line, StringComparison.Ordinal);
+        Assert.EndsWith("actor map read; player map read.", line, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("removed")]
+    [InlineData("replaced at another address")]
+    [InlineData("replaced at the same address")]
+    [InlineData("unreadable")]
+    public void APlayerThatChangesDuringThePenumbraCallIsNeverReadThroughItsOldAddress(string change)
+    {
+        var reads = new FakeReads();
+        reads.DuringMaps = () =>
+        {
+            switch (change)
+            {
+                case "removed":
+                    reads.Table = 0;
+                    break;
+                case "replaced at another address":
+                    reads.Table = Other;
+                    break;
+                case "replaced at the same address":
+                    reads.PlayerIdentity = new HumanSkeletonDiagnosticIdentity(0, 0x99, 0x99);
+                    break;
+                default:
+                    reads.IdentityThrows = true;
+                    break;
+            }
+        };
+
+        var line = HumanSkeletonDiagnostic.Collect(Target(), Stored, reads);
+
+        var call = reads.Calls.IndexOf("maps 200 0");
+        Assert.True(call > 0);
+        // After the call: only table and identity reads; no skeleton read of any player address.
+        Assert.DoesNotContain(reads.Calls.Skip(call + 1), entry => entry.StartsWith("files ", StringComparison.Ordinal) ||
+            entry.StartsWith("summary ", StringComparison.Ordinal));
+        Assert.Contains("player now not read, equal to the entry's not read", line, StringComparison.Ordinal);
+        Assert.EndsWith("player map unavailable: the player changed or could not be confirmed after the Penumbra call; its skeleton was not read.",
+            line, StringComparison.Ordinal);
+        // The actor's own facts are kept.
+        Assert.Contains("actor map read; ", line, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AnActorLostDuringThePenumbraCallKeepsItsMapUnusedAndIsNotReadAgain()
+    {
+        var lost = false;
+        var reads = new FakeReads();
+        reads.DuringMaps = () => lost = true;
+        var line = HumanSkeletonDiagnostic.Collect(Target(() => lost ? "gone" : null), Stored, reads);
+
+        Assert.Single(reads.Calls, entry => entry == "files 0x2000");
+        Assert.Contains("actor map not used: ownership not held after the Penumbra call (gone); ", line, StringComparison.Ordinal);
+        Assert.Contains("partial 0: actor skeleton hair c1701 0001, by name only, map not read; ", line, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AFailingReadIsNotReadAndNeverAnException()
+    {
+        var reads = new FakeReads { MapsThrow = true };
+        var line = HumanSkeletonDiagnostic.Collect(Target(), Stored, reads);
+        Assert.EndsWith("actor map not read: the call failed; player map not read: the call failed.", line, StringComparison.Ordinal);
+    }
+
+    private static HumanSkeletonDiagnosticTarget Target(Func<string?>? lost = null) => new(Actor, 200, 95, lost ?? (() => null));
+
+    /// <summary>Synthetic reads: a one-partial actor and player; every read is recorded.</summary>
+    private sealed class FakeReads : IHumanSkeletonDiagnosticReads
+    {
+        public List<string> Calls { get; } = [];
+        public nint Table { get; set; } = Player;
+        public HumanSkeletonDiagnosticIdentity PlayerIdentity { get; set; } = new(0, 0x10, 0x10);
+        public bool IdentityThrows { get; set; }
+        public bool MapsThrow { get; set; }
+        public Action? DuringMaps { get; set; }
+
+        public nint LocalPlayer
+        {
+            get
+            {
+                Calls.Add("player");
+                return Table;
+            }
+        }
+
+        public HumanSkeletonDiagnosticIdentity? Identity(nint address)
+        {
+            Calls.Add(FormattableString.Invariant($"identity 0x{address:x}"));
+            if (IdentityThrows)
+                throw new InvalidOperationException("synthetic");
+            return address == Player ? PlayerIdentity : new HumanSkeletonDiagnosticIdentity(7, 0x77, 0x77);
+        }
+
+        public IReadOnlyList<string?>? SkeletonFiles(nint address)
+        {
+            Calls.Add(FormattableString.Invariant($"files 0x{address:x}"));
+            return [Hair];
+        }
+
+        public IReadOnlyList<string>? SkeletonSummary(nint address)
+        {
+            Calls.Add(FormattableString.Invariant($"summary 0x{address:x}"));
+            return Stored;
+        }
+
+        public (IReadOnlyList<AppearanceResourceEntry>? First, IReadOnlyList<AppearanceResourceEntry>? Second)? ResourcePaths(int first, int second)
+        {
+            Calls.Add(FormattableString.Invariant($"maps {first} {second}"));
+            DuringMaps?.Invoke();
+            if (MapsThrow)
+                throw new InvalidOperationException("synthetic");
+            IReadOnlyList<AppearanceResourceEntry> map = [new AppearanceResourceEntry(Hair, [Hair])];
+            return (map, map);
+        }
+    }
 }
 #endif

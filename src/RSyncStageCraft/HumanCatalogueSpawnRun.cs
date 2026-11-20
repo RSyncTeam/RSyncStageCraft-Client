@@ -337,7 +337,8 @@ internal sealed class HumanCatalogueSpawnRun
             address => HumanCatalogueSkeletonSummary.Mismatch(entry.SkeletonSummary, ActorSkeleton(address)),
             new HumanGlamourerPayload(entry.GlamourerState, HumanActorGlamourerStage.EquipmentAndCustomization, entry.GlamourerReference),
             ready.Deformer, testScale, new HumanCatalogueDeformerRecheck(entry, ReadNow, stopping.Token), HumanPuppetNativeBackend.HumanDrawObject,
-            profile, SkeletonDiagnostic: halted => HumanSkeletonDiagnosticRead.Read(halted, entry.SkeletonSummary, backend, penumbraIpc));
+            profile, SkeletonDiagnostic: halted => HumanSkeletonDiagnostic.Collect(halted, entry.SkeletonSummary,
+                new HumanSkeletonDiagnosticRead(backend, penumbraIpc)));
         log(LogPrefix + $"spawning entry {entry.ShortId}: versions as recorded; {ready.Holds.Count} stored file(s) held and verified; " +
             $"package {ready.Package.Redirects} redirect(s), {ready.Package.Swaps} swap(s); skeleton group " +
             (entry.Skeleton is { } group ? $"c{group.RaceCode:D4} ({group.Members.Count}, deformer {(group.Deformer ? "yes" : "no")})" : "none") +

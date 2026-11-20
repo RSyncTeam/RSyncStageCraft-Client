@@ -17,6 +17,33 @@ public sealed record HumanSkeletonDiagnosticTarget(nint Address, int GlobalIndex
     public override string ToString() => "SK-1 target";
 }
 
+/// <summary>SK-1: a live object's identity as the object table and its own ids give it.</summary>
+public readonly record struct HumanSkeletonDiagnosticIdentity(int GlobalIndex, ulong GameObjectId, uint EntityId);
+
+/// <summary>
+/// SK-1 (Debug only): the diagnostic's reads, each read only and memory only.
+/// <c>LocalPlayer</c> reads the object table only (never through an address);
+/// <c>Identity</c> reads the object at an address the caller has just seen in
+/// the table; the skeleton reads dereference the address they are given.
+/// </summary>
+public interface IHumanSkeletonDiagnosticReads
+{
+    /// <summary>The object table's local-player entry, or 0.</summary>
+    nint LocalPlayer { get; }
+
+    /// <summary>The object's index and ids, or null when it cannot be read.</summary>
+    HumanSkeletonDiagnosticIdentity? Identity(nint address);
+
+    /// <summary>Each partial's resource file name in slot order (null for an empty slot), or null.</summary>
+    IReadOnlyList<string?>? SkeletonFiles(nint address);
+
+    /// <summary>The object's skeleton summary in the stored form, or null.</summary>
+    IReadOnlyList<string>? SkeletonSummary(nint address);
+
+    /// <summary>Penumbra's per-object maps for two indices in one call, or null.</summary>
+    (IReadOnlyList<AppearanceResourceEntry>? First, IReadOnlyList<AppearanceResourceEntry>? Second)? ResourcePaths(int first, int second);
+}
+
 /// <summary>
 /// SK-1 (Debug only): pure text for the skeleton diagnostic line. For each
 /// partial, by index, it names the resource the actor and the player loaded,
@@ -65,6 +92,88 @@ public static class HumanSkeletonDiagnostic
         parts.Add($"actor map {actorMapNote}; player map {playerMapNote}");
         return FormattableString.Invariant($"{Lead}; updates since the apply {updatesSinceApply}; it names what each side loaded, not why they differ): ") +
             string.Join("; ", parts) + ".";
+    }
+
+    /// <summary>
+    /// SK-1's reads in order, on the game thread at a phase-2 skeleton halt,
+    /// after the baseline's ownership checks held: the actor's partials' file
+    /// names; the local player and its identity; the actor's ownership again;
+    /// one Penumbra call for both; the actor's ownership again (an actor map
+    /// read across a loss is not used); the same local player again (the table's
+    /// entry at the same address with the same index and ids), and only then
+    /// the player's own partials and summary. A player that changed or cannot
+    /// be confirmed after the call has its map discarded and its skeleton not
+    /// read. Nothing is read from the actor after the call. Each read's
+    /// failure is "not read", never an exception.
+    /// </summary>
+    public static string Collect(HumanSkeletonDiagnosticTarget target, IReadOnlyList<string> stored, IHumanSkeletonDiagnosticReads reads)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(stored);
+        ArgumentNullException.ThrowIfNull(reads);
+
+        var actorFiles = Guarded(() => reads.SkeletonFiles(target.Address));
+        var player = Guarded(() => reads.LocalPlayer);
+        var identity = player == 0 ? null : Guarded(() => reads.Identity(player));
+
+        IReadOnlyList<AppearanceResourceEntry>? actorMap = null;
+        IReadOnlyList<AppearanceResourceEntry>? playerMap = null;
+        IReadOnlyList<string?>? playerFiles = null;
+        IReadOnlyList<string>? playerSummary = null;
+        string actorNote;
+        string playerNote;
+        if (Guarded(target.OwnershipLost, "the check failed") is { } before)
+        {
+            actorNote = $"not read: ownership not held before the Penumbra call ({before})";
+            playerNote = "not read";
+        }
+        else if (identity is not { } seen)
+        {
+            actorNote = "not read: no player identity";
+            playerNote = "not read: no player identity";
+        }
+        else
+        {
+            var maps = Guarded(() => reads.ResourcePaths(target.GlobalIndex, seen.GlobalIndex));
+            if (Guarded(target.OwnershipLost, "the check failed") is { } after)
+                actorNote = $"not used: ownership not held after the Penumbra call ({after})";
+            else
+            {
+                actorMap = maps?.First;
+                actorNote = maps is null ? "not read: the call failed" : actorMap is null ? "not read: none or incomplete" : "read";
+            }
+            if (!SamePlayer(reads, player, seen))
+                playerNote = "unavailable: the player changed or could not be confirmed after the Penumbra call; its skeleton was not read";
+            else
+            {
+                playerMap = maps?.Second;
+                playerNote = maps is null ? "not read: the call failed" : playerMap is null ? "not read: none or incomplete" : "read";
+                playerFiles = Guarded(() => reads.SkeletonFiles(player));
+                playerSummary = Guarded(() => reads.SkeletonSummary(player));
+            }
+        }
+        return Describe(target.UpdatesSinceApply, stored, actorFiles, actorMap, actorNote, playerFiles, playerMap, playerNote, playerSummary);
+    }
+
+    /// <summary>The table's local-player entry is still that address, and the object there still has that index and those ids.</summary>
+    private static bool SamePlayer(IHumanSkeletonDiagnosticReads reads, nint player, HumanSkeletonDiagnosticIdentity seen)
+    {
+        if (Guarded(() => reads.LocalPlayer) != player)
+            return false;
+        return Guarded(() => reads.Identity(player)) is { } now && now == seen;
+    }
+
+    /// <summary>One read; its failure is the fallback, never an exception.</summary>
+    private static T? Guarded<T>(Func<T?> read, T? otherwise = default)
+    {
+        try
+        {
+            return read();
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            return otherwise;
+        }
     }
 
     /// <summary>
