@@ -109,10 +109,39 @@ public static class AppearanceCaptureText
             : null;
     }
 
-    /// <summary>Why a skeleton group was refused, in words.</summary>
+    /// <summary>Why a skeleton group was refused, in words. RD-1: a race refusal also names the codes it compared.</summary>
     public static string SkeletonGroupReason(AppearanceSkeletonGroupOutcome group)
     {
         ArgumentNullException.ThrowIfNull(group);
+        var codes = group.Reason is AppearanceSkeletonGroupReason.RaceUnknown or AppearanceSkeletonGroupReason.RaceUnconfirmed or
+            AppearanceSkeletonGroupReason.RaceMismatch
+            ? RaceCodes(group.Race)
+            : string.Empty;
+        return Reason(group) + codes;
+    }
+
+    /// <summary>
+    /// RD-1: the race codes a race refusal compared, as a suffix (empty when
+    /// none were kept). Race codes and raw customize bytes only: no path,
+    /// name or file data. A disagreement shows which sources differ, not why.
+    /// </summary>
+    public static string RaceCodes(AppearanceRaceEvidence? race)
+    {
+        if (race is null)
+            return string.Empty;
+        var character = race.CharacterCode is { } code
+            ? FormattableString.Invariant($"c{code:D4} (from the game object's customize data)")
+            : race.Character is { } raw
+                ? FormattableString.Invariant($"race {raw.Race}, clan {raw.Tribe}, gender {raw.Sex} (no playable race code)")
+                : "not read";
+        var bases = race.PenumbraBaseCodes.Count == 0
+            ? "none reported"
+            : string.Join(", ", race.PenumbraBaseCodes.Select(baseCode => FormattableString.Invariant($"c{baseCode:D4}")));
+        return $" [codes compared: character {character}; Penumbra base skeleton {bases}. The codes show which sources disagree, not why.]";
+    }
+
+    private static string Reason(AppearanceSkeletonGroupOutcome group)
+    {
         return group.Reason switch
         {
             AppearanceSkeletonGroupReason.TooManyMembers => $"more than {SkeletonResourceGroupAssembler.MaximumMembers} skeleton files",

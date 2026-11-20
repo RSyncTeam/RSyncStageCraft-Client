@@ -129,13 +129,16 @@ public sealed record AppearanceSkeletonGroupOutcome(
     ushort? RaceCode = null,
     int Members = 0,
     SkeletonGroupRefusal? Assembly = null,
-    SkeletonStructureProblem? Problem = null)
+    SkeletonStructureProblem? Problem = null,
+    AppearanceRaceEvidence? Race = null)
 {
     public static AppearanceSkeletonGroupOutcome NotPresent { get; } = new(AppearanceSkeletonGroupState.NotPresent);
 
+    /// <summary>RD-1: <paramref name="race"/> is what the race check compared, set only on its own refusals (text only).</summary>
     internal static AppearanceSkeletonGroupOutcome Refused(
-        AppearanceSkeletonGroupReason reason, string? gamePath = null, SkeletonGroupRefusal? assembly = null, SkeletonStructureProblem? problem = null) =>
-        new(AppearanceSkeletonGroupState.Refused, reason, gamePath, Assembly: assembly, Problem: problem);
+        AppearanceSkeletonGroupReason reason, string? gamePath = null, SkeletonGroupRefusal? assembly = null, SkeletonStructureProblem? problem = null,
+        AppearanceRaceEvidence? race = null) =>
+        new(AppearanceSkeletonGroupState.Refused, reason, gamePath, Assembly: assembly, Problem: problem, Race: race);
 }
 
 /// <summary>Why a capture cannot be uploaded at all.</summary>
@@ -626,8 +629,9 @@ public static class AppearanceCapturePlanner
         var required = local.Keys.Union(swappedMembers, StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
         if (required.Count == 0)
             return new(AppearanceSkeletonGroupOutcome.NotPresent);
-        static SkeletonGroupPlan Refuse(AppearanceSkeletonGroupReason reason, string? gamePath = null, SkeletonGroupRefusal? assembly = null, SkeletonStructureProblem? problem = null) =>
-            new(AppearanceSkeletonGroupOutcome.Refused(reason, gamePath, assembly, problem));
+        static SkeletonGroupPlan Refuse(AppearanceSkeletonGroupReason reason, string? gamePath = null, SkeletonGroupRefusal? assembly = null,
+            SkeletonStructureProblem? problem = null, AppearanceRaceEvidence? race = null) =>
+            new(AppearanceSkeletonGroupOutcome.Refused(reason, gamePath, assembly, problem, race));
 
         // Checked before any file is read.
         if (required.Count > SkeletonResourceGroupAssembler.MaximumMembers)
@@ -638,14 +642,15 @@ public static class AppearanceCapturePlanner
             return Refuse(AppearanceSkeletonGroupReason.SwappedMember, swappedMembers.Min);
         if (!options.AllowDeformer && required.Contains(SkeletonResourcePaths.DeformerGamePath, StringComparer.Ordinal))
             return Refuse(AppearanceSkeletonGroupReason.DeformerNotAllowed, SkeletonResourcePaths.DeformerGamePath);
-        switch (AppearanceRaceCodes.Confirm(read.CharacterRace, reportedGamePaths, out var raceCode))
+        // RD-1: the same decision; the compared codes go only into the refusal's text.
+        switch (AppearanceRaceCodes.Confirm(read.CharacterRace, reportedGamePaths, out var raceCode, out var raceEvidence))
         {
             case AppearanceRaceCheck.Unknown:
-                return Refuse(AppearanceSkeletonGroupReason.RaceUnknown);
+                return Refuse(AppearanceSkeletonGroupReason.RaceUnknown, race: raceEvidence);
             case AppearanceRaceCheck.Unconfirmed:
-                return Refuse(AppearanceSkeletonGroupReason.RaceUnconfirmed);
+                return Refuse(AppearanceSkeletonGroupReason.RaceUnconfirmed, race: raceEvidence);
             case AppearanceRaceCheck.Mismatch:
-                return Refuse(AppearanceSkeletonGroupReason.RaceMismatch);
+                return Refuse(AppearanceSkeletonGroupReason.RaceMismatch, race: raceEvidence);
         }
 
         // Each member's local sources: contained, of the right type, and read

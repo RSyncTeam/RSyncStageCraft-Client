@@ -122,11 +122,12 @@ internal sealed class HumanLookControls
         ImGui.SetNextItemWidth(240);
         ImGui.InputText("Look label", ref lookLabel, 64);
         var validLook = HumanCatalogueLabel.Normalize(lookLabel, out var lookRefusal) is not null;
-        if (ImGui.RadioButton(SaveWithoutProfile, !lookProfile))
-            lookProfile = false;
-        ImGui.SameLine();
+        // The default choice first: Include my active Customize+ profile, then Save without Customize+.
         if (ImGui.RadioButton(SaveWithProfile, lookProfile))
             lookProfile = true;
+        ImGui.SameLine();
+        if (ImGui.RadioButton(SaveWithoutProfile, !lookProfile))
+            lookProfile = false;
         ImGui.PushTextWrapPos(0f);
         ImGui.TextDisabled(lookProfile ? ProfileDisclosure : SaveWithoutProfileNote);
         ImGui.PopTextWrapPos();

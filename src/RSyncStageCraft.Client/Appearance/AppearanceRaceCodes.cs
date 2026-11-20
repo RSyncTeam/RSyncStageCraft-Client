@@ -6,6 +6,16 @@ namespace RSyncStageCraft.Core.Appearance;
 /// </summary>
 public readonly record struct AppearanceCharacterRace(byte Race, byte Tribe, byte Sex);
 
+/// <summary>
+/// RD-1: what the race check compared, kept only so a refusal can name it.
+/// <c>Character</c> is the raw customize read (null when not
+/// read); <c>CharacterCode</c> its playable race code (null when
+/// it has none); <c>PenumbraBaseCodes</c> the distinct race codes
+/// of the base skeletons Penumbra reported, in order. It never changes the
+/// check's result, and a disagreement it shows is not by itself a cause.
+/// </summary>
+public sealed record AppearanceRaceEvidence(AppearanceCharacterRace? Character, ushort? CharacterCode, IReadOnlyList<ushort> PenumbraBaseCodes);
+
 /// <summary>Whether a skeleton group's target race could be established.</summary>
 public enum AppearanceRaceCheck
 {
@@ -73,19 +83,31 @@ public static class AppearanceRaceCodes
     /// <paramref name="reportedGamePaths"/> (every source: vanilla, swapped or
     /// local) must name exactly that one code.
     /// </summary>
-    public static AppearanceRaceCheck Confirm(AppearanceCharacterRace? race, IEnumerable<string> reportedGamePaths, out ushort code)
+    public static AppearanceRaceCheck Confirm(AppearanceCharacterRace? race, IEnumerable<string> reportedGamePaths, out ushort code) =>
+        Confirm(race, reportedGamePaths, out code, out _);
+
+    /// <summary>
+    /// <see cref="Confirm(AppearanceCharacterRace?, IEnumerable{string}, out ushort)"/>, also
+    /// returning what was compared (RD-1). The base skeletons are collected even
+    /// when the character's race is unknown, only for <paramref name="evidence"/>;
+    /// the result is the same as without it.
+    /// </summary>
+    public static AppearanceRaceCheck Confirm(AppearanceCharacterRace? race, IEnumerable<string> reportedGamePaths, out ushort code,
+        out AppearanceRaceEvidence evidence)
     {
         ArgumentNullException.ThrowIfNull(reportedGamePaths);
         code = 0;
-        if (race is not { } read || !TryFromCustomize(read, out var mapped))
-            return AppearanceRaceCheck.Unknown;
-        var bases = new HashSet<ushort>();
+        var bases = new SortedSet<ushort>();
         foreach (var gamePath in reportedGamePaths)
         {
             if (SkeletonResourcePaths.TryClassify(gamePath, out var path) &&
                 path is { Role: SkeletonResourceRole.Skeleton, Slot: SkeletonPartialSlot.Base })
                 bases.Add(path.RaceCode);
         }
+        ushort? character = race is { } known && TryFromCustomize(known, out var playable) ? playable : null;
+        evidence = new AppearanceRaceEvidence(race, character, bases.ToArray());
+        if (character is not { } mapped)
+            return AppearanceRaceCheck.Unknown;
         if (bases.Count != 1)
             return AppearanceRaceCheck.Unconfirmed;
         if (bases.Single() != mapped)

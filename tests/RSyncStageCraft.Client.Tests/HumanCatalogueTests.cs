@@ -197,6 +197,23 @@ public sealed class HumanCatalogueTests : IDisposable
     }
 
     [Fact]
+    public async Task AHumanLookCaptureWhoseRacesDisagreeIsRefusedNamingBothCodes()
+    {
+        // RD-1: a mod-served base skeleton for c1801 while the customize data reads Viera, Rava, male (c1701).
+        var read = Read(Local(Write("base.sklb", Sklb()), BaseSklb), Local(Write("a.mdl", Bytes(9)), Model)) with
+        {
+            Race = new AppearanceCharacterRace(8, 15, 0),
+        };
+
+        var (plan, refusal) = await HumanCataloguePlanner.PlanAsync(read, CancellationToken.None);
+
+        Assert.Null(plan);
+        Assert.StartsWith("the skeleton group was refused: RaceMismatch, Penumbra's base skeleton is for a different race", refusal, StringComparison.Ordinal);
+        Assert.Contains("[codes compared: character c1701 (from the game object's customize data); Penumbra base skeleton c1801. " +
+            "The codes show which sources disagree, not why.]", refusal, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task ASwappedGroupMemberRefusesTheCapture()
     {
         var read = Read(Swap(BaseSklb, "chara/human/c0101/skeleton/base/b0001/skl_c0101b0001.sklb"), Local(Write("a.mdl", Bytes(9)), Model));

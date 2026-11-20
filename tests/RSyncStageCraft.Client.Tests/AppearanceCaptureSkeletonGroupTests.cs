@@ -350,6 +350,55 @@ public sealed class AppearanceCaptureSkeletonGroupTests : IDisposable
         AssertRefusedGroup(plan, reason, null, [HairSklb]);
     }
 
+    // RD-1: a race refusal names the codes it compared; its decision and listing are unchanged.
+    public static TheoryData<string, AppearanceSkeletonGroupReason, string> RaceCodeTexts() => new()
+    {
+        { "not-read", AppearanceSkeletonGroupReason.RaceUnknown, "character not read; Penumbra base skeleton c1801." },
+        { "not-playable", AppearanceSkeletonGroupReason.RaceUnknown,
+            "character race 8, clan 11, gender 1 (no playable race code); Penumbra base skeleton c1801." },
+        { "no-base", AppearanceSkeletonGroupReason.RaceUnconfirmed,
+            "character c1801 (from the game object's customize data); Penumbra base skeleton none reported." },
+        { "two-bases", AppearanceSkeletonGroupReason.RaceUnconfirmed,
+            "character c1801 (from the game object's customize data); Penumbra base skeleton c0101, c1801." },
+        { "other-base", AppearanceSkeletonGroupReason.RaceMismatch,
+            "character c1801 (from the game object's customize data); Penumbra base skeleton c0101." },
+    };
+
+    [Theory]
+    [MemberData(nameof(RaceCodeTexts))]
+    public async Task ARaceRefusalNamesTheComparedCodesWithoutChangingItsDecision(string problem, AppearanceSkeletonGroupReason reason, string codes)
+    {
+        var hair = Local(Write("hair.sklb", Sklb()), HairSklb);
+        var read = problem switch
+        {
+            "not-read" => Read(Vanilla(BaseSklb), hair) with { CharacterRace = null },
+            "not-playable" => Read(Vanilla(BaseSklb), hair) with { CharacterRace = new AppearanceCharacterRace(8, 11, 1) },
+            "no-base" => Read(hair),
+            "two-bases" => Read(Vanilla(BaseSklb), Vanilla("chara/human/c0101/skeleton/base/b0001/skl_c0101b0001.sklb"), hair),
+            _ => Read(Vanilla("chara/human/c0101/skeleton/base/b0001/skl_c0101b0001.sklb"), hair),
+        };
+
+        using var plan = await Plan(read);
+
+        AssertRefusedGroup(plan, reason, null, [HairSklb]);
+        Assert.NotNull(plan.SkeletonGroup.Race);
+        var text = AppearanceCaptureText.SkeletonGroupReason(plan.SkeletonGroup);
+        Assert.Contains("[codes compared: " + codes + " The codes show which sources disagree, not why.]", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void OnlyARaceRefusalNamesCodes()
+    {
+        var evidence = new AppearanceRaceEvidence(VieraRava, Viera, [101]);
+        var other = new AppearanceSkeletonGroupOutcome(AppearanceSkeletonGroupState.Refused, AppearanceSkeletonGroupReason.DeformerNotAllowed, Race: evidence);
+        Assert.DoesNotContain("codes compared", AppearanceCaptureText.SkeletonGroupReason(other), StringComparison.Ordinal);
+        // A race refusal without kept codes reads exactly as before.
+        var bare = new AppearanceSkeletonGroupOutcome(AppearanceSkeletonGroupState.Refused, AppearanceSkeletonGroupReason.RaceMismatch);
+        Assert.Equal("Penumbra's base skeleton is for a different race than your character's; redraw and capture again",
+            AppearanceCaptureText.SkeletonGroupReason(bare));
+        Assert.EndsWith("not why.]", AppearanceCaptureText.SkeletonGroupReason(bare with { Race = evidence }), StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task TooManyMembersAreRefusedBeforeAnyFileIsRead()
     {
