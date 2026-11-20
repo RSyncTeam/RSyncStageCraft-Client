@@ -11,10 +11,13 @@ public readonly record struct AppearanceCharacterRace(byte Race, byte Tribe, byt
 /// <c>Character</c> is the raw customize read (null when not
 /// read); <c>CharacterCode</c> its playable race code (null when
 /// it has none); <c>PenumbraBaseCodes</c> the distinct race codes
-/// of the base skeletons Penumbra reported, in order. It never changes the
-/// check's result, and a disagreement it shows is not by itself a cause.
+/// of the base skeletons Penumbra reported, in order; <c>Source</c> where
+/// the character's bytes came from (null: the game object's customize data).
+/// It never changes the check's result, and a disagreement it shows is not
+/// by itself a cause.
 /// </summary>
-public sealed record AppearanceRaceEvidence(AppearanceCharacterRace? Character, ushort? CharacterCode, IReadOnlyList<ushort> PenumbraBaseCodes);
+public sealed record AppearanceRaceEvidence(AppearanceCharacterRace? Character, ushort? CharacterCode, IReadOnlyList<ushort> PenumbraBaseCodes,
+    string? Source = null);
 
 /// <summary>Whether a skeleton group's target race could be established.</summary>
 public enum AppearanceRaceCheck

@@ -18,8 +18,14 @@ namespace RSyncStageCraft.Core.Actors.Humans;
 /// <param name="GlamourerState">C4, Glamourer's state text with key 0 (opaque).</param>
 /// <param name="GlamourerReference">C7, Glamourer's state as a JSON object with key 0 (the D8 (b) readback reference; not decoded).</param>
 /// <param name="Manipulations">C3, Penumbra's manipulations for the player (opaque).</param>
-/// <param name="Race">C5, the race, clan and gender bytes.</param>
-/// <param name="BodyType">C5, the body-type byte.</param>
+/// <param name="Race">
+/// C5, the race, clan and gender bytes of the game object's customize data.
+/// The capture's identity is not taken from here but from
+/// <c>GlamourerReference</c> (<see cref="HumanCustomizeInitialization.ReadIdentity"/>):
+/// a Glamourer race change can leave these at the character's own race. They
+/// stay in the re-check's fingerprint.
+/// </param>
+/// <param name="BodyType">C5, the game object's body-type byte (the same applies).</param>
 /// <param name="SkeletonSummary">The player's own skeleton summary (hashes only), as the T3 observation reads it.</param>
 /// <param name="Versions">C9.</param>
 /// <param name="PlayerObject">The exact player object (index, address, id), for the re-check only.</param>
@@ -68,12 +74,26 @@ public sealed record HumanCataloguePlan(
 /// </summary>
 public static class HumanCataloguePlanner
 {
+    /// <summary>The identity's source in a race refusal's text.</summary>
+    public const string GlamourerSource = "Glamourer's structured state";
+
     /// <summary>D3-a: skeleton groups and the deformer, for this local planner only.</summary>
     private static readonly AppearanceCaptureOptions GroupOptions = new(AllowSkeletonGroups: true, AllowDeformer: true);
 
     private const int BufferBytes = 81920;
 
-    public static async Task<(HumanCataloguePlan? Plan, string? Refusal)> PlanAsync(HumanCatalogueRead read, CancellationToken cancellationToken)
+    /// <summary>Plans with the read's own race bytes as the skeleton group's character race (the planner's original contract).</summary>
+    public static Task<(HumanCataloguePlan? Plan, string? Refusal)> PlanAsync(HumanCatalogueRead read, CancellationToken cancellationToken) =>
+        PlanAsync(read, null, cancellationToken);
+
+    /// <summary>
+    /// Plans with <paramref name="identity"/>, the look's identity from
+    /// Glamourer's structured state, as the skeleton group's character race
+    /// (the capture's path). The group check itself is unchanged: Penumbra's
+    /// one base skeleton must be for exactly that race.
+    /// </summary>
+    public static async Task<(HumanCataloguePlan? Plan, string? Refusal)> PlanAsync(HumanCatalogueRead read, HumanGlamourerIdentity? identity,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(read);
         if (read.Resources is null)
@@ -186,7 +206,8 @@ public static class HumanCataloguePlanner
         if (groupLocal.Count > 0 || groupSwapped.Count > 0)
         {
             var groupRead = new AppearanceCaptureRead(AppearanceCaptureSource.CurrentCharacter, read.GlamourerState, resources,
-                PenumbraModDirectory: read.ModDirectory, CharacterRace: read.Race);
+                PenumbraModDirectory: read.ModDirectory, CharacterRace: identity?.Race ?? read.Race,
+                CharacterRaceSource: identity is null ? null : GlamourerSource);
             var planned = await AppearanceCapturePlanner.PlanSkeletonGroupAsync(groupRead, GroupOptions, origins.Keys, groupLocal, groupSwapped,
                 unsupported, canonicalOf, hashed, cancellationToken).ConfigureAwait(false);
             if (planned.Conflict is { } conflict)
@@ -447,8 +468,15 @@ public static class HumanCatalogueCapture
             return Refuse("Penumbra's manipulations are missing");
         if (ProfileRefusal(snapshot, withProfile) is { } profileRefusal)
             return Refuse(profileRefusal);
+        // The look's identity is Glamourer's own state for the displayed appearance: the reference this
+        // entry stores, which its spawn decodes and requires to match. The game object's customize data
+        // is not used for it (a Glamourer race change can leave that at the character's own race). The
+        // re-check's fingerprint covers the reference, so the identity cannot change before the entry is written.
+        var (identity, identityRefusal) = HumanCustomizeInitialization.ReadIdentity(snapshot.GlamourerReference);
+        if (identity is null)
+            return Refuse($"Glamourer's structured state gives no complete identity ({identityRefusal})");
 
-        var (plan, planRefusal) = await HumanCataloguePlanner.PlanAsync(snapshot, cancellationToken).ConfigureAwait(false);
+        var (plan, planRefusal) = await HumanCataloguePlanner.PlanAsync(snapshot, identity, cancellationToken).ConfigureAwait(false);
         if (plan is null)
             return Refuse(planRefusal!);
 
@@ -502,10 +530,10 @@ public static class HumanCatalogueCapture
             label,
             now().ToUniversalTime(),
             snapshot.Versions.Bounded(),
-            snapshot.Race.Race,
-            snapshot.Race.Tribe,
-            snapshot.Race.Sex,
-            snapshot.BodyType,
+            identity.Race.Race,
+            identity.Race.Tribe,
+            identity.Race.Sex,
+            identity.BodyType,
             snapshot.GlamourerState,
             HumanCatalogueEntry.HashOf(snapshot.GlamourerState),
             snapshot.GlamourerReference,
@@ -540,7 +568,7 @@ public static class HumanCatalogueCapture
         lines.Add(entry.Skeleton is { } group
             ? $"skeleton group for race c{group.RaceCode:D4}: {group.Members.Count} member(s), deformer {(group.Deformer ? "included" : "not redirected")}"
             : "no skeleton group (no skeleton file is redirected)");
-        lines.Add($"customize {entry.Race}/{entry.Tribe}/{entry.Sex}, body {entry.BodyType}; skeleton summary {entry.SkeletonSummary.Count} line(s); " +
+        lines.Add($"customize {entry.Race}/{entry.Tribe}/{entry.Sex}, body {entry.BodyType} (from {HumanCataloguePlanner.GlamourerSource}); skeleton summary {entry.SkeletonSummary.Count} line(s); " +
             $"manipulations {entry.Manipulations.Length} character(s); Glamourer state {entry.GlamourerState.Length} character(s), " +
             $"reference keys {ReferenceKeys(entry.GlamourerReference)}");
         lines.Add($"versions: game {entry.Versions.Game ?? "unknown"}, Penumbra {entry.Versions.Penumbra ?? "unknown"}, " +

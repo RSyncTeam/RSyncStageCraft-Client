@@ -120,6 +120,9 @@ public static class AppearanceCaptureText
         return Reason(group) + codes;
     }
 
+    /// <summary>RD-1: the character race's default source in a race refusal's text.</summary>
+    public const string GameObjectSource = "the game object's customize data";
+
     /// <summary>
     /// RD-1: the race codes a race refusal compared, as a suffix (empty when
     /// none were kept). Race codes and raw customize bytes only: no path,
@@ -129,8 +132,9 @@ public static class AppearanceCaptureText
     {
         if (race is null)
             return string.Empty;
+        var source = race.Source ?? GameObjectSource;
         var character = race.CharacterCode is { } code
-            ? FormattableString.Invariant($"c{code:D4} (from the game object's customize data)")
+            ? FormattableString.Invariant($"c{code:D4} (from {source})")
             : race.Character is { } raw
                 ? FormattableString.Invariant($"race {raw.Race}, clan {raw.Tribe}, gender {raw.Sex} (no playable race code)")
                 : "not read";

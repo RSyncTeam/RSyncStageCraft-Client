@@ -1,7 +1,15 @@
 #if RSC_DEVELOPMENT
 using System.Text.Json;
+using RSyncStageCraft.Core.Appearance;
 
 namespace RSyncStageCraft.Core.Actors.Humans;
+
+/// <summary>
+/// The look's identity as Glamourer's structured state gives it: the race,
+/// clan and gender bytes and the body-type byte of its <c>"Customize"</c>,
+/// from the same fail-closed decode the spawn uses.
+/// </summary>
+public sealed record HumanGlamourerIdentity(AppearanceCharacterRace Race, byte BodyType);
 
 /// <summary>
 /// HV-6 G8 r1 (Debug only): the actor's 26-byte customize array (every
@@ -69,12 +77,37 @@ public sealed class HumanCustomizeInitialization
     public static (HumanCustomizeInitialization? Initialization, string? Refusal) Decode(
         string? reference, byte race, byte tribe, byte sex, byte bodyType)
     {
+        var (bytes, refusal) = Parse(reference);
+        if (bytes is null)
+            return (null, refusal);
+        if (bytes[0] != race || bytes[4] != tribe || bytes[1] != sex || bytes[2] != bodyType)
+            return (null, FormattableString.Invariant(
+                $"the entry's Customize (race {bytes[0]} clan {bytes[4]} gender {bytes[1]} body {bytes[2]}) contradicts its identity (race {race} clan {tribe} gender {sex} body {bodyType})"));
+        return (new HumanCustomizeInitialization(bytes), null);
+    }
+
+    /// <summary>
+    /// The identity a reference carries (race 0x00, clan 0x04, gender 0x01,
+    /// body type 0x02), after the same whole, fail-closed decode as
+    /// <see cref="Decode(string?, byte, byte, byte, byte)"/>; null with the
+    /// refusal otherwise. Total: never throws.
+    /// </summary>
+    public static (HumanGlamourerIdentity? Identity, string? Refusal) ReadIdentity(string? reference)
+    {
+        var (bytes, refusal) = Parse(reference);
+        return bytes is null
+            ? (null, refusal)
+            : (new HumanGlamourerIdentity(new AppearanceCharacterRace(bytes[0], bytes[4], bytes[1]), bytes[2]), null);
+    }
+
+    private static (byte[]? Bytes, string? Refusal) Parse(string? reference)
+    {
         if (string.IsNullOrEmpty(reference))
             return (null, "the entry's Glamourer reference is empty");
         try
         {
             using var document = JsonDocument.Parse(reference, new JsonDocumentOptions { MaxDepth = 64 });
-            return Decode(document.RootElement, race, tribe, sex, bodyType);
+            return Parse(document.RootElement);
         }
         catch (JsonException)
         {
@@ -82,7 +115,7 @@ public sealed class HumanCustomizeInitialization
         }
     }
 
-    private static (HumanCustomizeInitialization?, string?) Decode(JsonElement root, byte race, byte tribe, byte sex, byte bodyType)
+    private static (byte[]? Bytes, string? Refusal) Parse(JsonElement root)
     {
         if (Properties(root) is not { } top)
             return (null, "the entry's Glamourer reference is not one JSON object with unique names");
@@ -124,11 +157,7 @@ public sealed class HumanCustomizeInitialization
                 return (null, $"the entry's {name} has bits outside its field");
             bytes[offset] |= (byte)value;
         }
-
-        if (bytes[0] != race || bytes[4] != tribe || bytes[1] != sex || bytes[2] != bodyType)
-            return (null, FormattableString.Invariant(
-                $"the entry's Customize (race {bytes[0]} clan {bytes[4]} gender {bytes[1]} body {bytes[2]}) contradicts its identity (race {race} clan {tribe} gender {sex} body {bodyType})"));
-        return (new HumanCustomizeInitialization(bytes), null);
+        return (bytes, null);
     }
 
     /// <summary>

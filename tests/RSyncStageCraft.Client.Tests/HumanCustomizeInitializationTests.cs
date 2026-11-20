@@ -123,5 +123,39 @@ public sealed class HumanCustomizeInitializationTests
         Assert.Null(initialization);
         Assert.Equal(why, refusal);
     }
+
+    // ---- The capture's identity, read with the same decode ----
+
+    [Fact]
+    public void TheIdentityIsReadWithTheSameDecodeTheSpawnUses()
+    {
+        var reference = CustomizeReferences.For(CustomizeReferences.Identity(8, 15, 0));
+
+        var (identity, refusal) = HumanCustomizeInitialization.ReadIdentity(reference);
+
+        Assert.Null(refusal);
+        Assert.Equal(new HumanGlamourerIdentity(new RSyncStageCraft.Core.Appearance.AppearanceCharacterRace(8, 15, 0), 1), identity);
+        Assert.NotNull(HumanCustomizeInitialization.Decode(reference, 8, 15, 0, 1).Initialization);
+    }
+
+    [Theory]
+    [InlineData("no customize", "the entry's Glamourer reference has no Customize")]
+    [InlineData("empty", "the entry's Glamourer reference is empty")]
+    [InlineData("missing", "the entry's Customize has no Face")]
+    public void AnIncompleteReferenceGivesNoIdentity(string problem, string why)
+    {
+        var reference = problem switch
+        {
+            "no customize" => "{\"FileVersion\":1,\"Equipment\":{}}",
+            "empty" => string.Empty,
+            _ => CustomizeReferences.For(CustomizeReferences.TestPlayer(), replace: name => name == "Face" ? "" : null),
+        };
+
+        var (identity, refusal) = HumanCustomizeInitialization.ReadIdentity(reference);
+
+        Assert.Null(identity);
+        Assert.Equal(why, refusal);
+        Assert.Equal(why, HumanCustomizeInitialization.Decode(reference, 1, 1, 0, 1).Refusal);
+    }
 }
 #endif

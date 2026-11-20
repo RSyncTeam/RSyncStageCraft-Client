@@ -41,6 +41,10 @@ public sealed record AppearanceResourceEntry(string ActualPath, IReadOnlyCollect
 /// The player's race, clan and gender bytes, read only when skeleton groups
 /// may be captured (null otherwise and for a saved design); memory only.
 /// </param>
+/// <param name="CharacterRaceSource">
+/// Where <c>CharacterRace</c> came from, for a race refusal's text
+/// only; null means the game object's customize data.
+/// </param>
 public sealed record AppearanceCaptureRead(
     AppearanceCaptureSource Source,
     string GlamourerState,
@@ -49,7 +53,8 @@ public sealed record AppearanceCaptureRead(
     string? PenumbraModDirectory = null,
     AppearancePlayer? Player = null,
     Guid? DesignId = null,
-    AppearanceCharacterRace? CharacterRace = null)
+    AppearanceCharacterRace? CharacterRace = null,
+    string? CharacterRaceSource = null)
 {
     /// <summary>Never local paths, the mod directory or the Glamourer data.</summary>
     public override string ToString() => $"{Source} read ({Resources.Count} resource entries)";
@@ -643,7 +648,9 @@ public static class AppearanceCapturePlanner
         if (!options.AllowDeformer && required.Contains(SkeletonResourcePaths.DeformerGamePath, StringComparer.Ordinal))
             return Refuse(AppearanceSkeletonGroupReason.DeformerNotAllowed, SkeletonResourcePaths.DeformerGamePath);
         // RD-1: the same decision; the compared codes go only into the refusal's text.
-        switch (AppearanceRaceCodes.Confirm(read.CharacterRace, reportedGamePaths, out var raceCode, out var raceEvidence))
+        var check = AppearanceRaceCodes.Confirm(read.CharacterRace, reportedGamePaths, out var raceCode, out var raceEvidence);
+        raceEvidence = raceEvidence with { Source = read.CharacterRaceSource };
+        switch (check)
         {
             case AppearanceRaceCheck.Unknown:
                 return Refuse(AppearanceSkeletonGroupReason.RaceUnknown, race: raceEvidence);

@@ -389,6 +389,60 @@ public sealed class HumanCatalogueTests : IDisposable
 
     // ---------- the capture ----------
 
+    // ---------- the capture's identity: Glamourer's structured state ----------
+
+    [Fact]
+    public async Task ACaptureTakesItsIdentityFromGlamourersStateNotTheGameObject()
+    {
+        // The game object still reads Hyur, Midlander, male, body 1; Glamourer's state and Penumbra's base skeleton are Viera (c1801).
+        var store = new HumanCatalogueStore(catalogue);
+        var read = FullRead() with { Race = new AppearanceCharacterRace(1, 1, 0), BodyType = 1 };
+
+        var result = await HumanCatalogueCapture.CaptureAsync("Rsc One", store, Reads(read, read), () => Now, CancellationToken.None);
+
+        Assert.Null(result.Refusal);
+        var entry = result.Entry!;
+        Assert.Equal(((byte)8, (byte)15, (byte)1, (byte)2), (entry.Race, entry.Tribe, entry.Sex, entry.BodyType));
+        Assert.Equal(Viera, entry.Skeleton!.RaceCode);
+        // The stored reference decodes against the stored identity, as the spawn requires.
+        var (initialization, contradiction) = HumanCustomizeInitialization.Decode(entry.GlamourerReference, entry.Race, entry.Tribe, entry.Sex, entry.BodyType);
+        Assert.Null(contradiction);
+        Assert.NotNull(initialization);
+        Assert.Contains(result.Lines, line => line.StartsWith("customize 8/15/1, body 2 (from Glamourer's structured state)", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ACaptureWhoseGlamourerStateAndPenumbraDisagreeIsStillRefused()
+    {
+        // Glamourer's state is Viera, Rava, male (c1701); Penumbra's one base skeleton is c1801.
+        var store = new HumanCatalogueStore(catalogue);
+        var read = FullRead() with { GlamourerReference = CustomizeReferences.For(Look(8, 15, 0, 1)) };
+
+        var result = await HumanCatalogueCapture.CaptureAsync("Rsc One", store, Reads(read, read), () => Now, CancellationToken.None);
+
+        Assert.Null(result.Entry);
+        Assert.StartsWith("the skeleton group was refused: RaceMismatch, ", result.Refusal, StringComparison.Ordinal);
+        Assert.Contains("[codes compared: character c1701 (from Glamourer's structured state); Penumbra base skeleton c1801. ", result.Refusal,
+            StringComparison.Ordinal);
+        Assert.Empty(Directory.EnumerateFiles(Path.Combine(catalogue, "entries")));
+    }
+
+    [Theory]
+    [InlineData("{\"FileVersion\":1,\"Equipment\":{}}", "the entry's Glamourer reference has no Customize")]
+    [InlineData("not json", "the entry's Glamourer reference is not valid JSON")]
+    public async Task ACaptureWithoutACompleteGlamourerIdentityIsRefusedBeforeAnyFileIsStored(string reference, string why)
+    {
+        var store = new HumanCatalogueStore(catalogue);
+        var read = FullRead() with { GlamourerReference = reference };
+
+        var result = await HumanCatalogueCapture.CaptureAsync("Rsc One", store, Reads(read, read), () => Now, CancellationToken.None);
+
+        Assert.Null(result.Entry);
+        Assert.Equal($"Glamourer's structured state gives no complete identity ({why})", result.Refusal);
+        Assert.Empty(Directory.EnumerateFiles(Path.Combine(catalogue, "entries")));
+        Assert.Empty(Directory.EnumerateFiles(Path.Combine(catalogue, "blobs")));
+    }
+
     [Fact]
     public async Task ACaptureWritesOneImmutableEntryWithNoLocalPath()
     {
@@ -773,8 +827,18 @@ public sealed class HumanCatalogueTests : IDisposable
         Swap(Hair, OtherHair),
         Vanilla("chara/common/texture/sample_a.tex"));
 
+    /// <summary>Viera, Rava, female, body 2, as Glamourer's structured state writes it (the read's identity).</summary>
+    private static readonly string VieraReference = CustomizeReferences.For(Look(8, 15, 1, 2));
+
+    private static byte[] Look(byte race, byte tribe, byte sex, byte body)
+    {
+        var bytes = CustomizeReferences.Identity(race, tribe, sex);
+        bytes[2] = body;
+        return bytes;
+    }
+
     private HumanCatalogueRead Read(params AppearanceResourceEntry[] entries) =>
-        new(mods, entries, Convert.ToBase64String(Encoding.UTF8.GetBytes("synthetic glamourer state")), "{\"FileVersion\":1,\"Equipment\":{}}",
+        new(mods, entries, Convert.ToBase64String(Encoding.UTF8.GetBytes("synthetic glamourer state")), VieraReference,
             "synthetic-manipulations", VieraRava, 2, ["skeleton partials: 1", "skeleton 0: file 0000000000000000, bones 100"], Versions, "0:1:2");
 
     /// <summary>Each call returns the next read; the last one repeats.</summary>
