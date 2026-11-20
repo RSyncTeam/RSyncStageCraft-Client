@@ -156,7 +156,7 @@ public enum HumanActorPhase
 /// applied before the show (owner decision D14, a regression check only).</item>
 /// <item><paramref name="Profile"/>: HV-5 M3, the entry's own Customize+
 /// profile (owner-approved at capture), applied at the same place: after the
-/// whole-skeleton match and before the show, at alpha 0. It and
+/// whole-skeleton check (or its SK-2 warning) and before the show, at alpha 0. It and
 /// <paramref name="TestScale"/> are mutually exclusive (D-M3-7); a plan with
 /// both is refused before anything is created.</item>
 /// <item><paramref name="ShowCheck"/>: begun when the entry's state is
@@ -170,6 +170,13 @@ public enum HumanActorPhase
 /// while ownership holds; its text is logged after the STOP line. It never
 /// changes the halt, its reason or the cleanup, and a failure in it is logged
 /// as unavailable.</item>
+/// <item><paramref name="NonBaseSkeletonDifference"/> (SK-2): true when the
+/// actor's summary and the entry's are both complete, their base partials are
+/// equal and only other partials differ. Then phase 2's skeleton difference
+/// is logged as a warning, with the SK-1 line, once per draw object, and the
+/// later checks run as before; the base partial is still compared on every
+/// update. Without it, or when it is false or fails, the difference halts as
+/// before.</item>
 /// </list>
 /// The label is not part of the plan: it never reaches the actor or a provider.
 /// </summary>
@@ -188,7 +195,8 @@ public sealed record HumanActorSpawnPlan(
     Func<nint, nint>? DrawObject = null,
     HumanCustomizePlusPayload? Profile = null,
     HumanActorPlacement? Placement = null,
-    Func<HumanSkeletonDiagnosticTarget, string>? SkeletonDiagnostic = null)
+    Func<HumanSkeletonDiagnosticTarget, string>? SkeletonDiagnostic = null,
+    Func<nint, bool>? NonBaseSkeletonDifference = null)
 {
     /// <summary>True when a Customize+ profile is applied before the show: the test scale or the entry's profile.</summary>
     public bool AppliesProfile => TestScale || Profile is not null;
@@ -1152,6 +1160,7 @@ public sealed class HumanActorBaseline
             // A rebuild: phase 2 is read again on the new draw object.
             current.SettledFrom = -1;
             current.PhaseTwoConfirmed = false;
+            current.SkeletonWarnedOn = 0;
             current.DrawObject = 0;
             if (current.Updates - current.DressUpdate > RedrawLimit)
                 Halt(again ? "reconfirm" : "phase 2",
@@ -1163,6 +1172,7 @@ public sealed class HumanActorBaseline
             // Replaced while settling (r2): everything is read again on the new one, within the loss's bound.
             current.SettledFrom = -1;
             current.PhaseTwoConfirmed = false;
+            current.SkeletonWarnedOn = 0;
             current.DrawObject = draw;
             if (current.Updates - current.DressUpdate > RedrawLimit)
                 Halt(again ? "reconfirm" : "phase 2",
@@ -1187,15 +1197,28 @@ public sealed class HumanActorBaseline
         }
         if (SkeletonMismatch(current) is { } skeleton)
         {
-            if (!inWindow)
+            // SK-2: a difference only in the non-base partials, with the base partial still equal to the entry's, is a warning.
+            var warning = NonBaseSkeletonDifference(current) && SkeletonMismatch(current, baseOnly: true) is null;
+            if (!warning || current.SkeletonWarnedOn != draw)
             {
-                // SK-1: the facts are read while the actor exists and is provably RSC's; the halt is unchanged.
+                if (inWindow)
+                    return;
+                // SK-1: the facts are read while the actor exists and is provably RSC's.
                 var diagnostic = SkeletonDiagnostic(current);
-                Halt(again ? "reconfirm skeleton" : "skeleton", skeleton, current);
+                if (!warning)
+                {
+                    Halt(again ? "reconfirm skeleton" : "skeleton", skeleton, current);
+                    if (diagnostic is not null)
+                        log(prefix + diagnostic);
+                    return;
+                }
+                // SK-2: logged once per draw object; every later check, and the base comparison on every update, is unchanged.
+                log(prefix + $"{(again ? "reconfirm " : "")}skeleton warning, not a stop: {skeleton}; the base partial equals the entry's " +
+                    "and both summaries are complete, so only the other partials differ; the remaining checks continue.");
                 if (diagnostic is not null)
                     log(prefix + diagnostic);
+                current.SkeletonWarnedOn = draw;
             }
-            return;
         }
         if (!current.CustomizePlusTried)
         {
@@ -1283,6 +1306,7 @@ public sealed class HumanActorBaseline
         {
             current.SettledFrom = -1;
             current.PhaseTwoConfirmed = false;
+            current.SkeletonWarnedOn = 0;
             current.Reread = false;
             return;
         }
@@ -1292,17 +1316,18 @@ public sealed class HumanActorBaseline
         if (again)
         {
             log(prefix + $"visible again: reconfirmation {current.Reconfirmations} held on the current draw object " +
-                $"{current.Updates - current.RedrawnUpdate} update(s) after the redraw was seen (phase 2, the whole skeleton, " +
+                $"{current.Updates - current.RedrawnUpdate} update(s) after the redraw was seen (phase 2, " +
+                (current.SkeletonWarnedOn != 0 ? "the base skeleton with the other partials logged as a warning, " : "the whole skeleton, ") +
                 (plan.ShowCheck is not null ? "the deformer re-check, " : "") +
                 "identity, parents, home world, plugin generations and the Glamourer readback); nothing applied again; alpha 1.");
             return;
         }
         log(prefix + $"visible: shown last, {current.Updates - current.UndrawUpdate} update(s) after the undraw, alpha 1. " +
             (plan.Deformer
-                ? "Skeleton matched on the actor; deformer resolved for its collection and equal to the player's" +
+                ? $"{Matched(current)}; deformer resolved for its collection and equal to the player's" +
                     (plan.ShowCheck is not null ? ", checked again before the show; " : "; not checked again before the show; ") +
                     "use of the deformer unproven (GAP-K4 open)."
-                : "Skeleton matched on the actor; no deformer is redirected, on the entry or the player."));
+                : $"{Matched(current)}; no deformer is redirected, on the entry or the player."));
     }
 
     /// <summary>
@@ -1327,6 +1352,7 @@ public sealed class HumanActorBaseline
         current.DressUpdate = current.Updates;
         current.SettledFrom = -1;
         current.PhaseTwoConfirmed = false;
+        current.SkeletonWarnedOn = 0;
         current.DrawObject = 0;
         current.ShowWaitFrom = -1;
         current.Reread = false;
@@ -1362,6 +1388,24 @@ public sealed class HumanActorBaseline
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
             return 0;
+        }
+    }
+
+    /// <summary>SK-2: how the visible line names the skeleton check.</summary>
+    private static string Matched(Actor current) => current.SkeletonWarnedOn != 0
+        ? "Base skeleton matched on the actor; other partials differed (the skeleton warning above)"
+        : "Skeleton matched on the actor";
+
+    /// <summary>SK-2: the plan's non-base classification; false without one or when it fails, so the halt stands.</summary>
+    private static bool NonBaseSkeletonDifference(Actor owned)
+    {
+        try
+        {
+            return owned.Plan!.NonBaseSkeletonDifference?.Invoke(owned.Address) == true;
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            return false;
         }
     }
 
@@ -1731,6 +1775,9 @@ public sealed class HumanActorBaseline
         public HumanActorSpawnPlan? Plan { get; set; }
         public bool PhaseOneConfirmed { get; set; }
         public bool PhaseTwoConfirmed { get; set; }
+
+        /// <summary>SK-2: the draw object on which a non-base skeleton difference was logged as a warning; 0 for none.</summary>
+        public nint SkeletonWarnedOn { get; set; }
         public int DressUpdate { get; set; }
         public int SettledFrom { get; set; } = -1;
         public int ShowWaitFrom { get; set; } = -1;

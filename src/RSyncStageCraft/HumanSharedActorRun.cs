@@ -650,7 +650,8 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             ready.Deformer, TestScale: false, new HumanCatalogueDeformerRecheck(entry, ReadNow, followed.Cancel.Token), HumanPuppetNativeBackend.HumanDrawObject,
             profile, PlacementOf(target),
             SkeletonDiagnostic: halted => HumanSkeletonDiagnostic.Collect(halted, entry.SkeletonSummary,
-                new HumanSkeletonDiagnosticRead(backend, penumbraIpc)));
+                new HumanSkeletonDiagnosticRead(backend, penumbraIpc)),
+            NonBaseSkeletonDifference: address => HumanCatalogueSkeletonSummary.NonBaseOnly(entry.SkeletonSummary, ActorSkeleton(address)));
         var counts = entry.Counts;
         log(LogPrefix + $"spawning shared human {followed.Short}: versions as recorded; {ready.Holds.Count} file(s) held and verified in the cache; " +
             $"package {ready.Package.Redirects} redirect(s); skeleton group " +

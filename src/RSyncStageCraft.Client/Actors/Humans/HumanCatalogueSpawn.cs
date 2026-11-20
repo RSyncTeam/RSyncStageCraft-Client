@@ -832,7 +832,8 @@ public static class HumanCatalogueSkeletonSummary
     /// U-1, phase 1: null when the actor's base partial skeleton (partial 0,
     /// the game's base skeleton) equals the entry's; otherwise why not. The
     /// partial count and the other partials (face, hair, gear) are the saved
-    /// look's and are compared whole after Glamourer by <see cref="Mismatch"/>.
+    /// look's and are compared whole after Glamourer by <see cref="Mismatch"/>
+    /// (SK-2: a difference there with this partial equal is a warning, see <see cref="NonBaseOnly"/>).
     /// </summary>
     public static string? BaseMismatch(IReadOnlyList<string> stored, IReadOnlyList<string> actor)
     {
@@ -849,6 +850,20 @@ public static class HumanCatalogueSkeletonSummary
             return null;
         return "the actor's base skeleton differs from the entry's (" +
             HumanPuppetT3Observations.CompareSkeletons(Facts(["skeleton partials: 1", theirs], "puppet"), Facts(["skeleton partials: 1", mine], "player")).TrimEnd('.') + ")";
+    }
+
+    /// <summary>
+    /// SK-2: true only when both summaries are complete (<see cref="Comparable"/>),
+    /// their base partial lines are equal and the summaries still differ: the
+    /// partial count or a later partial. Anything unread, incomplete or in the
+    /// base partial is false, so the difference halts as before.
+    /// </summary>
+    public static bool NonBaseOnly(IReadOnlyList<string> stored, IReadOnlyList<string> actor)
+    {
+        ArgumentNullException.ThrowIfNull(stored);
+        ArgumentNullException.ThrowIfNull(actor);
+        return Comparable(stored) && Comparable(actor) && BaseMismatch(stored, actor) is null &&
+            !stored.SequenceEqual(actor, StringComparer.Ordinal);
     }
 
     private static List<KeyValuePair<string, string>> Facts(IReadOnlyList<string> lines, string who) =>

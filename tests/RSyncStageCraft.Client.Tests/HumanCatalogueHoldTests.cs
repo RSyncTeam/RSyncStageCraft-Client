@@ -360,6 +360,36 @@ public sealed class HumanCatalogueHoldTests : IDisposable
     }
 
     [Fact]
+    public void OnlyACompleteSummaryWithAnEqualBaseAndADifferentLaterPartialIsANonBaseDifference()
+    {
+        // SK-2: true only when both summaries are complete, the base lines are equal and the summaries differ.
+        const string filled = "skeleton 4: bones 9, names 00000000000000a4, parents 00000000000000b4, reference pose 00000000000000c4";
+        const string otherHead = "skeleton 3: bones 7, names 00000000000000d3, parents 00000000000000e3, reference pose 00000000000000f3";
+        const string otherBase = "skeleton 0: bones 170, names 00000000000000d0, parents 00000000000000e0, reference pose 00000000000000f0";
+        string[] withFour = [.. FiveSlots[..5], filled];
+        string[] headDiffers = [.. FiveSlots[..4], otherHead, FiveSlots[5]];
+        string[] baseDiffers = [FiveSlots[0], otherBase, .. FiveSlots[2..]];
+        string[] fewer = ["skeleton partials: 4", .. FiveSlots[1..5]];
+        string[] unread = [.. FiveSlots[..4], "skeleton 3: unreadable", FiveSlots[5]];
+        string[] missing = [.. FiveSlots[..5]];
+        string[] noDraw = ["skeleton: no human draw object"];
+
+        Assert.False(HumanCatalogueSkeletonSummary.NonBaseOnly(FiveSlots, FiveSlots));
+        Assert.True(HumanCatalogueSkeletonSummary.NonBaseOnly(FiveSlots, withFour));
+        Assert.True(HumanCatalogueSkeletonSummary.NonBaseOnly(withFour, FiveSlots));
+        Assert.True(HumanCatalogueSkeletonSummary.NonBaseOnly(FiveSlots, headDiffers));
+        Assert.True(HumanCatalogueSkeletonSummary.NonBaseOnly(FiveSlots, fewer));
+        Assert.False(HumanCatalogueSkeletonSummary.NonBaseOnly(FiveSlots, baseDiffers));
+        foreach (var incomplete in new[] { unread, missing, noDraw, Array.Empty<string>() })
+        {
+            Assert.False(HumanCatalogueSkeletonSummary.NonBaseOnly(FiveSlots, incomplete));
+            Assert.False(HumanCatalogueSkeletonSummary.NonBaseOnly(incomplete, FiveSlots));
+        }
+        Assert.Throws<ArgumentNullException>(() => HumanCatalogueSkeletonSummary.NonBaseOnly(null!, FiveSlots));
+        Assert.Throws<ArgumentNullException>(() => HumanCatalogueSkeletonSummary.NonBaseOnly(FiveSlots, null!));
+    }
+
+    [Fact]
     public void ADeformerWhoseContentDiffersIsRefusedBeforeAnyHold()
     {
         var fixture = Fixture();

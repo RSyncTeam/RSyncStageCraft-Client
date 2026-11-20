@@ -36,6 +36,8 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
     private HumanActorCustomizePlusStage? customizePlusStage;
     private Func<nint, string?> skeleton = _ => null;
     private Func<nint, string?> baseSkeleton = _ => null;
+    /// <summary>SK-2: the plan's non-base classification; false unless a test says otherwise, so a difference halts.</summary>
+    private Func<nint, bool> nonBase = _ => false;
     private IHumanActorShowCheck? showCheck;
     /// <summary>The actor's synthetic human draw object (U-4): a new value is a replacement.</summary>
     private nint drawObject = 0x7000;
@@ -83,7 +85,8 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
     private HumanActorSpawnPlan Plan(bool testScale = false, byte race = 1, byte tribe = 1, byte sex = 0, byte body = 1,
         HumanCustomizePlusPayload? profile = null, string? reference = null) =>
         new(race, tribe, sex, body, Group, address => baseSkeleton(address), address => skeleton(address),
-            new HumanGlamourerPayload(EntryState, 0x06, reference ?? Reference), true, testScale, showCheck, _ => drawObject, profile);
+            new HumanGlamourerPayload(EntryState, 0x06, reference ?? Reference), true, testScale, showCheck, _ => drawObject, profile,
+            NonBaseSkeletonDifference: address => nonBase(address));
 
     /// <summary>HV-5 M3: the synthetic entry profile, canonical, as a spawn's payload.</summary>
     private static HumanCustomizePlusPayload EntryProfile()
@@ -1260,6 +1263,138 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
     }
 
     [Fact]
+    public void ANonBaseSkeletonDifferenceIsLoggedOnceWithItsDiagnosticAndTheActorIsShown()
+    {
+        const string why = "the actor's skeleton summary differs from the entry's (partial 3 differs in bones, names, parents, reference pose)";
+        skeleton = _ => why;
+        nonBase = _ => true;
+        var diagnostics = 0;
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(Plan() with
+        {
+            SkeletonDiagnostic = target =>
+            {
+                diagnostics++;
+                Assert.Null(target.OwnershipLost());
+                return "skeleton diagnostic (SK-1; synthetic).";
+            },
+        }));
+        RunUntil(baseline, HumanActorPhase.Visible);
+        for (var update = 0; update < 20; update++)
+            baseline.OnFrameworkUpdate();
+
+        Assert.Null(baseline.Stop);
+        Assert.Equal(HumanActorPhase.Visible, baseline.Phase);
+        Assert.Equal(1, Shows());
+        Assert.Equal(1, diagnostics);
+        var warning = lines.IndexOf(Prefix + "skeleton warning, not a stop: " + why + "; the base partial equals the entry's and both summaries " +
+            "are complete, so only the other partials differ; the remaining checks continue.");
+        Assert.True(warning >= 0, string.Join(" | ", lines));
+        Assert.Equal(Prefix + "skeleton diagnostic (SK-1; synthetic).", lines[warning + 1]);
+        Assert.Single(lines, line => line.StartsWith(Prefix + "skeleton warning", StringComparison.Ordinal));
+        // The warning comes after phase 2 and the settle window, before the show.
+        Assert.True(lines.FindIndex(line => line.StartsWith(Prefix + "Penumbra phase 2 confirmed: ", StringComparison.Ordinal)) < warning);
+        Assert.True(warning < lines.FindIndex(line => line.StartsWith(Prefix + "visible: shown last", StringComparison.Ordinal)));
+        Assert.DoesNotContain(lines, line => line.StartsWith(Prefix + "visible: ", StringComparison.Ordinal) &&
+            line.Contains("Skeleton matched on the actor", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ABaseSkeletonThatDiffersAfterGlamourerStillHaltsEvenWhenClassifiedNonBase()
+    {
+        // SK-2 keeps the exact base: the classification never outranks the plan's own base comparison.
+        var applied = false;
+        glamourer.DuringApply = () => applied = true;
+        baseSkeleton = _ => applied ? "the actor's base skeleton differs from the entry's (partial 0 differs in names)" : null;
+        skeleton = _ => applied ? "the actor's skeleton summary differs from the entry's (partial 0 differs in names)" : null;
+        nonBase = _ => true;
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(Plan()));
+        RunUntil(baseline, HumanActorPhase.Visible);
+        Assert.Equal("skeleton: the actor's skeleton summary differs from the entry's (partial 0 differs in names)", baseline.Stop);
+        Assert.DoesNotContain(lines, line => line.Contains("skeleton warning", StringComparison.Ordinal));
+        Assert.Contains("glamourer revert 200", scene.Calls);
+        Assert.DoesNotContain("alpha 200 1", scene.Calls);
+        Assert.False(scene.Exists(200));
+    }
+
+    [Fact]
+    public void AFailingNonBaseClassificationHaltsAsBefore()
+    {
+        skeleton = _ => "the actor's skeleton summary differs from the entry's (partial 3 differs in names)";
+        nonBase = _ => throw new InvalidOperationException("synthetic");
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(Plan()));
+        RunUntil(baseline, HumanActorPhase.Visible);
+        Assert.Equal("skeleton: the actor's skeleton summary differs from the entry's (partial 3 differs in names)", baseline.Stop);
+        Assert.DoesNotContain(lines, line => line.Contains("skeleton warning", StringComparison.Ordinal));
+        Assert.False(scene.Exists(200));
+    }
+
+    [Fact]
+    public void ABaseDifferenceAfterAWarningHaltsTheActorBeforeTheShow()
+    {
+        // SK-2: once warned, the base partial is still compared on every update until the show.
+        var check = new FakeShowCheck { Pending = true };
+        showCheck = check;
+        var warned = false;
+        skeleton = _ => "the actor's skeleton summary differs from the entry's (partial 3 differs in names)";
+        nonBase = _ => true;
+        baseSkeleton = _ => warned ? "the actor's base skeleton differs from the entry's (partial 0 differs in names)" : null;
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(Plan()));
+        for (var update = 0; update < 1000 && !warned; update++)
+        {
+            baseline.OnFrameworkUpdate();
+            warned = lines.Exists(line => line.Contains("skeleton warning", StringComparison.Ordinal));
+        }
+        Assert.True(warned, string.Join(" | ", lines));
+        Assert.Null(baseline.Stop);
+        baseline.OnFrameworkUpdate();
+        Assert.Equal("skeleton: the actor's skeleton summary differs from the entry's (partial 3 differs in names)", baseline.Stop);
+        Assert.Equal(0, Shows());
+        Assert.False(scene.Exists(200));
+    }
+
+    [Fact]
+    public void ANonBaseWarningWithAnEntryProfileAppliesReadsBackAndRemovesItByItsReceipt()
+    {
+        // SK-2 with Customize+: the profile is applied after the warning, checked before the show and deleted by its receipt.
+        skeleton = _ => "the actor's skeleton summary differs from the entry's (partial 3 differs in names)";
+        nonBase = _ => true;
+        var baseline = Visible(profile: EntryProfile());
+        var warning = lines.FindIndex(line => line.StartsWith(Prefix + "skeleton warning, not a stop: ", StringComparison.Ordinal));
+        Assert.True(warning >= 0);
+        Assert.Equal(1, customizePlus.Applies);
+        Assert.Single(customizePlus.Profiles);
+        Assert.True(IndexOf("customize+ apply 200") < IndexOf("alpha 200 1"));
+        Assert.True(baseline.Remove());
+        Assert.Contains("customize+ delete", scene.Calls);
+        Assert.Empty(customizePlus.Profiles);
+        Assert.False(scene.Exists(200));
+    }
+
+    [Fact]
+    public void ANonBaseWarningIsLoggedAgainOnAReconfirmationAndTheActorIsShownAgain()
+    {
+        var check = new FakeShowCheck();
+        showCheck = check;
+        skeleton = _ => "the actor's skeleton summary differs from the entry's (partial 3 differs in names)";
+        nonBase = _ => true;
+        var baseline = Visible();
+        drawObject = 0x7100;
+        baseline.OnFrameworkUpdate();
+        Assert.Equal(HumanActorPhase.Reconfirming, baseline.Phase);
+        RunUntil(baseline, HumanActorPhase.Visible);
+        Assert.Null(baseline.Stop);
+        Assert.Equal(2, Shows());
+        Assert.Single(lines, line => line.StartsWith(Prefix + "skeleton warning, not a stop: ", StringComparison.Ordinal));
+        Assert.Single(lines, line => line.StartsWith(Prefix + "reconfirm skeleton warning, not a stop: ", StringComparison.Ordinal));
+        Assert.Contains(lines, line => line.StartsWith(Prefix + "visible again: ", StringComparison.Ordinal) &&
+            line.Contains("the base skeleton with the other partials logged as a warning", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void ASavedHairAndGearThatDifferFromThePlayersCurrentOnesPassPhaseOneAndAreConfirmedAfterGlamourer()
     {
         // U-1: before Glamourer the copy wears the player's current hair and gear: its whole skeleton
@@ -1739,6 +1874,7 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
     {
         baseSkeleton = _ => HumanCatalogueSkeletonSummary.BaseMismatch(ready.Entry.SkeletonSummary, actor());
         skeleton = _ => HumanCatalogueSkeletonSummary.Mismatch(ready.Entry.SkeletonSummary, actor());
+        nonBase = _ => HumanCatalogueSkeletonSummary.NonBaseOnly(ready.Entry.SkeletonSummary, actor());
     }
 
     [Fact]
@@ -1776,8 +1912,9 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
     [Theory]
     [InlineData("the actor has a resource in the entry's empty slot")]
     [InlineData("the actor's slot is empty where the entry has one")]
-    public void AnEmptySlotOnOneSideOnlyHaltsTheActorHiddenAndRevertedAndReleasesTheHolds(string how)
+    public void AnEmptySlotOnOneSideOnlyIsAWarningThenTheActorIsShownRemovedAndItsHoldsReleased(string how)
     {
+        // SK-2: a difference only in a non-base partial, with both summaries complete, is logged, not a stop.
         const string filled = "skeleton 4: bones 9, names 00000000000000a4, parents 00000000000000b4, reference pose 00000000000000c4";
         IReadOnlyList<string> withFour = [.. HumanCatalogueFixture.FiveSlotSummary.Take(5), filled];
         var actorHasFour = how.StartsWith("the actor has", StringComparison.Ordinal);
@@ -1786,15 +1923,51 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         var baseline = BaselineOf(spawn);
         Assert.True(spawn.Start(ready, Plan()));
         Tick(baseline, spawn, 600);
-        Assert.NotNull(baseline.Stop);
-        Assert.StartsWith("skeleton: the actor's skeleton summary differs from the entry's (", baseline.Stop, StringComparison.Ordinal);
-        Assert.Contains("partial 3 same; partial 4 differs", baseline.Stop, StringComparison.Ordinal);
+        Assert.Null(baseline.Stop);
+        Assert.Equal(HumanActorPhase.Visible, baseline.Phase);
+        Assert.Equal(1, Shows());
+        var warning = Assert.Single(lines, line => line.StartsWith(Prefix + "skeleton warning, not a stop: the actor's skeleton summary differs from the entry's (",
+            StringComparison.Ordinal));
+        Assert.Contains("partial 3 same; partial 4 differs", warning, StringComparison.Ordinal);
+        Assert.Contains(lines, line => line.StartsWith(Prefix + "visible: shown last", StringComparison.Ordinal) &&
+            line.Contains("Base skeleton matched on the actor; other partials differed (the skeleton warning above)", StringComparison.Ordinal));
+        Assert.True(lines.IndexOf(warning) < lines.FindIndex(line => line.StartsWith(Prefix + "visible: shown last", StringComparison.Ordinal)));
         Assert.Single(glamourer.Log, entry => entry.Call == "apply");
+
+        Assert.True(baseline.Remove());
+        spawn.Settle();
+        Assert.False(scene.Exists(200));
+        Assert.Contains("glamourer revert 200", scene.Calls);
+        Assert.Equal(0, holds.Active);
+        Assert.Equal(0, holds.Retained);
+        Assert.Empty(journal);
+        var removed = lines.FindIndex(line => line.StartsWith(Prefix + "removed: deleted", StringComparison.Ordinal));
+        var released = lines.IndexOf(Prefix + $"holds released last: {ready.Holds.Count} file(s), after the actor's deletion and the collection's removal were confirmed.");
+        Assert.True(removed >= 0 && released > removed);
+    }
+
+    [Theory]
+    [InlineData("a later partial unread")]
+    [InlineData("a partial line missing")]
+    public void AnIncompleteActorSummaryWithAnEqualBaseStillHaltsTheActorHiddenAndReverted(string how)
+    {
+        // SK-2 is fail-closed: an incomplete summary is never classified as a non-base difference.
+        IReadOnlyList<string> unread = [.. HumanCatalogueFixture.FiveSlotSummary.Take(4), "skeleton 3: unreadable", .. HumanCatalogueFixture.FiveSlotSummary.Skip(5)];
+        IReadOnlyList<string> missing = [.. HumanCatalogueFixture.FiveSlotSummary.Take(5)];
+        var actor = how == "a later partial unread" ? unread : missing;
+        var (spawn, holds, ready, journal) = Session(summary: HumanCatalogueFixture.FiveSlotSummary);
+        CompareWith(ready, () => actor);
+        Assert.Null(HumanCatalogueSkeletonSummary.BaseMismatch(ready.Entry.SkeletonSummary, actor));
+        Assert.False(HumanCatalogueSkeletonSummary.NonBaseOnly(ready.Entry.SkeletonSummary, actor));
+        var baseline = BaselineOf(spawn);
+        Assert.True(spawn.Start(ready, Plan()));
+        Tick(baseline, spawn, 600);
+        Assert.StartsWith("skeleton: the actor's skeleton summary differs from the entry's (", baseline.Stop, StringComparison.Ordinal);
+        Assert.DoesNotContain(lines, line => line.Contains("skeleton warning", StringComparison.Ordinal));
         Assert.Contains("glamourer revert 200", scene.Calls);
         Assert.Equal(0, Shows());
         Assert.False(scene.Exists(200));
         Assert.Equal(0, holds.Active);
-        Assert.Equal(0, holds.Retained);
         Assert.Empty(journal);
     }
 
