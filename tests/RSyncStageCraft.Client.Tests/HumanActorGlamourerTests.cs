@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Text;
 using System.Text.Json;
 using RSyncStageCraft.Core.Actors.Humans;
@@ -933,4 +932,3 @@ public sealed class FakeHumanActorGlamourer : IHumanActorGlamourer
         scene.Calls.Add($"glamourer {call} {index}");
     }
 }
-#endif

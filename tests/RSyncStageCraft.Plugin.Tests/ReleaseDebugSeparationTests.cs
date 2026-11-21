@@ -10,17 +10,15 @@ namespace RSyncStageCraft.Tests;
 
 /// <summary>
 /// Release holds no user-reachable development tooling. No build holds a
-/// Debug Tools window, self-test controller, registration or spike UI. The
-/// owner's Debug appearance controls exist only with a dev-plugin runner. A
-/// Debug build (RSC_DEVELOPMENT) loaded as a dev plugin differs from a Release
-/// build also exposes the guarded human appearance buttons, actor diagnostics, and capturing
-/// skeleton groups for preview (never uploaded), and in T3-1's one invocation
-/// path (R-1): a command used only from the Dalamud log window's console, which
-/// composes the human puppet host through its runner and nothing else (R-1b).
-/// A Release build has none of that runner, its command, its adapters or its
-/// IPC labels (checked as positive absence below).
+/// Debug Tools window, self-test controller, registration or spike UI.
+/// Candidate P: the human product path (saved looks, the shared human run and
+/// its checks) is the same in both builds and runs without the dev-plugin
+/// condition. No build holds a developer runner, console command or the T3-1
+/// puppet host (checked as positive absence below). A Debug build loaded as a
+/// dev plugin differs from a Release build only in the creature actors'
+/// development diagnostics.
 ///
-/// Every test runs in both CI jobs, so absence is checked in both builds.
+/// Every test runs in both CI jobs, so presence and absence are checked in both builds.
 /// </summary>
 public sealed class ReleaseDebugSeparationTests
 {
@@ -112,27 +110,42 @@ public sealed class ReleaseDebugSeparationTests
     [Fact]
     public void ThePluginComposesActorsThroughTheDevelopmentSwitch()
     {
-        var callers = Plugin.Callers(target => target.Type == "RSyncStageCraft.DevelopmentBuild" && target.Name == "ToolsEnabled");
-        Assert.Contains(callers, caller => caller.Type == "RSyncStageCraft.PluginConnection" && caller.Name == ".ctor");
+        // Candidate P: the creature actors' diagnostics are the only development switch left, at one composition site.
+        var callers = Plugin.Callers(target => target.Type == "RSyncStageCraft.DevelopmentBuild" && target.Name == "ToolsEnabled").ToArray();
+        Assert.Equal(new[] { new MethodName("RSyncStageCraft.PluginConnection", ".ctor") }, callers);
     }
 
     [Fact]
-    public void OnlyTheProductionCompositionSetsTheCaptureOptions()
+    public void TheRetiredCaptureIsGoneAndOnlyTheCataloguePlannerBuildsCaptureOptions()
     {
-        // The capture options turn skeleton groups on. The plugin builds them
-        // once, from DevelopmentBuild.ToolsEnabled, and nothing else in the
-        // plugin constructs, copies or sets them. Calls into the Client
-        // assembly are member references to type references, which Callers
-        // does not resolve, so they are read through ReferenceCallers.
+        // Candidate P: the older "Capture my current character" path (format 1, state only) is retired in both builds.
+        // The plugin constructs no capture options and no capture reader; the authoring object keeps the transfer client
+        // and the name rule only. Calls into the Client assembly are member references to type references, which
+        // Callers does not resolve, so they are read through ReferenceCallers.
         const string options = "RSyncStageCraft.Core.Appearance.AppearanceCaptureOptions";
-        var callers = Plugin.ReferenceCallers(target => target.Type == options &&
-            target.Name is ".ctor" or "set_AllowSkeletonGroups" or "set_AllowDeformer" or "<Clone>$").ToArray();
-        Assert.Equal(new[] { new MethodName("RSyncStageCraft.PluginConnection", ".ctor") }, callers);
-        Assert.Contains(new MethodName("RSyncStageCraft.PluginConnection", ".ctor"),
-            Plugin.ReferenceCallers(target => target.Type == options && target.Name == ".ctor"));
-        // The reader's race switch is passed from the same options, in the same place.
-        Assert.Equal(new[] { new MethodName("RSyncStageCraft.PluginConnection", ".ctor") },
-            Plugin.ReferenceCallers(target => target.Type == "RSyncStageCraft.Core.Appearance.GameAppearanceCaptureReader" && target.Name == ".ctor"));
+        Assert.Empty(Plugin.ReferenceCallers(target => target.Type == options &&
+            target.Name is ".ctor" or "set_AllowSkeletonGroups" or "set_AllowDeformer" or "<Clone>$"));
+        Assert.Empty(Plugin.ReferenceCallers(target => target.Type == "RSyncStageCraft.Core.Appearance.GameAppearanceCaptureReader" && target.Name == ".ctor"));
+        var client = typeof(RSyncStageCraft.Core.RSyncStageCraftRuntime).Assembly;
+        var authoring = client.GetType("RSyncStageCraft.Core.Appearance.AppearanceAuthoring")!;
+        Assert.Null(authoring.GetMethod("CaptureCurrentCharacterAsync"));
+        Assert.Null(authoring.GetMethod("UploadAsync"));
+        Assert.NotNull(authoring.GetMethod("IsValidName"));
+        Assert.Null(client.GetType("RSyncStageCraft.Core.Appearance.AppearanceUploadTarget"));
+        Assert.Null(client.GetType("RSyncStageCraft.Core.Appearance.AppearanceCaptureOutcome"));
+        // The saved-design source and its inert fields are gone.
+        Assert.False(Enum.IsDefined(typeof(RSyncStageCraft.Core.Appearance.AppearanceCaptureSource), "SavedDesign"));
+        Assert.Null(typeof(RSyncStageCraft.Core.Appearance.AppearanceCaptureRead).GetProperty("DesignName"));
+        Assert.Null(typeof(RSyncStageCraft.Core.Appearance.AppearanceCaptureRead).GetProperty("DesignId"));
+        Assert.Null(typeof(RSyncStageCraft.Core.Appearance.AppearanceCapturePlan).GetProperty("DesignName"));
+        foreach (var label in new[] { "Capture my current character", "Confirm and upload", "Revision of one of my entries" })
+            Assert.DoesNotContain(label, Plugin.UserStrings);
+        Assert.False(Plugin.HasMethod("RSyncStageCraft.Ui.AppearanceWindow", "DrawCapture"));
+        Assert.False(Plugin.HasType("RSyncStageCraft.Ui.AppearanceGate"));
+        // In the Client, outside the options record itself, only the catalogue planner's static constructor builds
+        // capture options (skeleton group and deformer on, for its own plan).
+        Assert.Equal(new[] { new MethodName(HumanPuppetNamespace + "HumanCataloguePlanner", ".cctor") },
+            Client.Callers(target => target.Type == options && target.Name == ".ctor").Where(caller => caller.Type != options).ToArray());
     }
 
     [Fact]
@@ -140,9 +153,9 @@ public sealed class ReleaseDebugSeparationTests
     {
         // Receiving a skeleton group through the W1 receiver is not wired: no
         // plugin method constructs, copies, reads or sets the receive options,
-        // calls HoldBundleAsync, touches a bundle hold or uses the Debug
-        // skeleton-group receiver. (HV-6, Debug only, receives a format-3
-        // human package through the appearance cache instead; the next tests.)
+        // calls HoldBundleAsync, touches a bundle hold or uses the
+        // skeleton-group receiver. (HV-6 receives a format-3 human package
+        // through the appearance cache instead.)
         const string options = "RSyncStageCraft.Core.Appearance.AppearanceReceiveOptions";
         const string hold = "RSyncStageCraft.Core.Appearance.AppearanceBundleHold";
         const string client = "RSyncStageCraft.Core.Appearance.AppearanceTransferClient";
@@ -154,7 +167,7 @@ public sealed class ReleaseDebugSeparationTests
         Assert.Empty(Plugin.ReferencedTypeNames.Intersect(SkeletonGroupReceiverTypes, StringComparer.Ordinal));
     }
 
-    /// <summary>The Debug skeleton-group receiver (W1) and everything only it uses; not wired to any plugin code.</summary>
+    /// <summary>The skeleton-group receiver (W1) and everything only it uses; not wired to any plugin code.</summary>
     private static readonly string[] SkeletonGroupReceiverTypes =
     [
         "RSyncStageCraft.Core.Appearance.SkeletonGroupReceiver",
@@ -165,25 +178,18 @@ public sealed class ReleaseDebugSeparationTests
         "RSyncStageCraft.Core.Appearance.SkeletonGroupReceiveStep",
     ];
 
-    /// <summary>The stage-3 Debug human puppet host (H-0): Client code under RSC_DEVELOPMENT only.</summary>
+    /// <summary>The human Client namespace.</summary>
     private const string HumanPuppetNamespace = "RSyncStageCraft.Core.Actors.Humans.";
 
-    [Fact]
-    public void TheHumanPuppetHostIsCompiledOutOfRelease()
-    {
-        var client = typeof(RSyncStageCraft.Core.RSyncStageCraftRuntime).Assembly;
-        Assert.Equal(Debug, client.GetType(HumanPuppetNamespace + "HumanPuppetHost") is not null);
-        Assert.Equal(Debug, client.GetTypes().Any(type => type.FullName!.StartsWith(HumanPuppetNamespace, StringComparison.Ordinal)));
-    }
-
-    private const string HumanPuppetHostType = HumanPuppetNamespace + "HumanPuppetHost";
-    private const string T3SequenceType = HumanPuppetNamespace + "HumanPuppetT3Sequence";
-    private const string T3RunType = "RSyncStageCraft.HumanPuppetT3Run";
-
-    /// <summary>T3-1's plugin types (A1–A5): Debug only.</summary>
-    private static readonly string[] T3PluginTypes =
+    /// <summary>The removed developer code (T3-1 and HV-1 to HV-5 M2): in no build.</summary>
+    private static readonly string[] RemovedPluginTypes =
     [
-        T3RunType,
+        "RSyncStageCraft.HumanPuppetT3Run",
+        "RSyncStageCraft.HumanActorBaselineRun",
+        "RSyncStageCraft.HumanActorPenumbraRun",
+        "RSyncStageCraft.HumanActorGlamourerRun",
+        "RSyncStageCraft.HumanActorCustomizePlusRun",
+        "RSyncStageCraft.HumanCatalogueSpawnRun",
         "RSyncStageCraft.Adapters.HumanPuppetNativeBackend",
         "RSyncStageCraft.Adapters.HumanParentMapIpc",
         "RSyncStageCraft.Adapters.HumanPenumbraReadIpc",
@@ -191,65 +197,39 @@ public sealed class ReleaseDebugSeparationTests
         "RSyncStageCraft.Adapters.HumanPuppetT3Probe",
     ];
 
-    [Fact]
-    public void OnlyTheT3RunnerComposesTheHumanPuppetHost()
-    {
-        if (!DebugBuild())
-        {
-            // Release: no plugin method names, constructs, calls or implements any human puppet type.
-            Assert.Empty(Plugin.ReferenceCallers(target => target.Type.StartsWith(HumanPuppetNamespace, StringComparison.Ordinal)));
-            Assert.DoesNotContain(Plugin.ReferencedTypeNames, name => name.StartsWith(HumanPuppetNamespace, StringComparison.Ordinal));
-            return;
-        }
-        // R-1b, Debug: the plugin never constructs the host itself. In the
-        // Client only the T3-1 sequence constructs it; in the plugin only the
-        // runner constructs the sequence and the adapters; and only the
-        // connection's constructor constructs the runner. That the site is
-        // inside DevelopmentBuild.ToolsEnabled is not proved here (IL cannot
-        // prove a runtime branch, and the constructor calls ToolsEnabled for
-        // other tools too): the #if around the site and the branch are the guards.
-        Assert.Empty(Plugin.ReferenceCallers(target => target.Type == HumanPuppetHostType && target.Name == ".ctor"));
-        Assert.Equal(new[] { new MethodName(T3SequenceType, ".ctor") },
-            Client.Callers(target => target.Type == HumanPuppetHostType && target.Name == ".ctor").ToArray());
-        Assert.Equal(new[] { new MethodName(T3RunType, ".ctor") },
-            Plugin.ReferenceCallers(target => target.Type == T3SequenceType && target.Name == ".ctor").ToArray());
-        foreach (var adapter in T3PluginTypes.Skip(1))
-            Assert.Equal(new[] { new MethodName(T3RunType, ".ctor") },
-                Plugin.Callers(target => target.Type == adapter && target.Name == ".ctor").ToArray());
-        Assert.Equal(new[] { new MethodName("RSyncStageCraft.PluginConnection", ".ctor") },
-            Plugin.Callers(target => target.Type == T3RunType && target.Name == ".ctor").ToArray());
-    }
+    private static readonly string[] RemovedClientTypes =
+    [
+        "HumanPuppetHost", "HumanPuppetT3Sequence", "IHumanT3Probe", "IHumanPuppetBackend", "IHumanParentMapPort", "IHumanPenumbraPort",
+        "IHumanGlamourerReadPort", "HumanPuppetKindPair", "HumanPuppetKindRestore", "HumanPuppetW2", "HumanPuppetWorld", "HumanCatalogueSpawnCommand",
+    ];
 
     [Fact]
-    public void NothingCallsTheHumanPuppetAssignment()
+    public void NoBuildHasADeveloperRunnerItsCommandOrThePuppetHost()
     {
-        // F1's assignment path stays unreachable in both builds: no Client or
-        // plugin method calls it, so A3's throwing write members are never reached.
-        Assert.Empty(Client.Callers(target => target.Type == HumanPuppetHostType && target.Name == "AssignTemporaryCollection"));
-        Assert.Empty(Plugin.ReferenceCallers(target => target.Type == HumanPuppetHostType && target.Name == "AssignTemporaryCollection"));
-    }
-
-    [Fact]
-    public void TheKindRestoreExistsOnlyInDebugAndOnlyTheSpawnCallsIt()
-    {
-        // R-8a: the only kind restore is the human puppet backend's. Release
-        // has no restore member, implementation or caller; in Debug only the
-        // host's spawn calls it, only the T3-1 native backend implements it,
-        // and no plugin method calls it.
-        const string backend = HumanPuppetNamespace + "IHumanPuppetBackend";
-        const string native = "RSyncStageCraft.Adapters.HumanPuppetNativeBackend";
+        // Candidate P: positive absence in both builds, with the product path present, so the check is not vacuous.
+        foreach (var type in RemovedPluginTypes)
+            Assert.False(Plugin.HasType(type), type);
         var client = typeof(RSyncStageCraft.Core.RSyncStageCraftRuntime).Assembly;
-        Assert.Equal(Debug, client.GetType(backend)?.GetMethod("RestoreKind") is not null);
-        Assert.Equal(Debug, client.GetType(HumanPuppetNamespace + "HumanPuppetKindPair") is not null);
-        Assert.Equal(Debug, Plugin.HasMethod(native, "RestoreKind"));
+        foreach (var type in RemovedClientTypes)
+            Assert.Null(client.GetType(HumanPuppetNamespace + type));
+        Assert.NotNull(client.GetType(Hv1BaselineType));
+        Assert.True(Plugin.HasType(Hv6RunType));
+        Assert.DoesNotContain(Plugin.TypeNames, name => name.Contains("HumanPuppet", StringComparison.Ordinal));
+        foreach (var command in new[] { "/rsct31", "/rschv1", "/rschv2", "/rschv3", "/rschv4", "/rschv5" })
+            Assert.DoesNotContain(Plugin.UserStrings, value => value.Contains(command, StringComparison.Ordinal));
+        Assert.DoesNotContain("Dalamud.Plugin.Services.ICommandManager", Plugin.ReferencedTypeNames);
+        Assert.DoesNotContain("Dalamud.Game.Command.CommandInfo", Plugin.ReferencedTypeNames);
+        // T3-1's collection reads are gone; the parent maps are read and written only by the product adapters.
+        foreach (var subscriber in new[] { "GetCollection", "GetCollections" })
+            Assert.DoesNotContain("Penumbra.Api.IpcSubscribers." + subscriber, Plugin.ReferencedTypeNames);
+        // The kind restore was the puppet host's alone.
         Assert.Empty(Plugin.ReferenceCallers(target => target.Name == "RestoreKind"));
-        if (!DebugBuild())
-        {
-            Assert.Empty(Client.Callers(target => target.Name == "RestoreKind"));
-            return;
-        }
-        Assert.Equal(new[] { new MethodName(HumanPuppetHostType, "SpawnCore") },
-            Client.Callers(target => target.Name == "RestoreKind").ToArray());
+        Assert.Empty(Client.Callers(target => target.Name == "RestoreKind"));
+        // The local test spawn and its test-scale step are gone from the catalogue run.
+        foreach (var method in new[] { "OnCommand", "SpawnSceneExit", "SceneExit", "get_LiveCount" })
+            Assert.False(Plugin.HasMethod(Hv5RunType, method), method);
+        foreach (var text in new[] { "spawn-test-scale", "Spawn saved look locally", "Spawn at test scale" })
+            Assert.DoesNotContain(Plugin.UserStrings, value => value.Contains(text, StringComparison.Ordinal));
     }
 
     [Theory]
@@ -264,30 +244,26 @@ public sealed class ReleaseDebugSeparationTests
     [InlineData("RedrawAll")]
     public void NoBuildReferencesAPenumbraWrite(string subscriber)
     {
-        if (DebugBuild() && Hv2PenumbraWrites.Contains(subscriber))
+        if (Hv2PenumbraWrites.Contains(subscriber))
         {
-            // Debug, HV-2 only: exactly this subscriber (not one whose name
-            // merely starts with it, such as a mod for every collection),
-            // called only by HV-2's adapter.
+            // Both builds, the human Penumbra stage only: exactly this subscriber (not one whose name
+            // merely starts with it, such as a mod for every collection), called only by its adapter.
             Assert.Equal(new[] { "Penumbra.Api.IpcSubscribers." + subscriber }, Plugin.ReferencedTypeNames
                 .Where(name => name.StartsWith("Penumbra.Api.IpcSubscribers." + subscriber, StringComparison.Ordinal)).ToArray());
             var callers = Plugin.ReferenceCallers(target => target.Type.StartsWith("Penumbra.Api.IpcSubscribers." + subscriber, StringComparison.Ordinal))
                 .ToArray();
             Assert.NotEmpty(callers);
             Assert.All(callers, caller => Assert.True(InHv2Adapter(caller), caller.ToString()));
-            // The same name-based check as Release: any Penumbra member named
-            // like the write, on any type, is called from the adapter only.
+            // Any Penumbra member named like the write, on any type, is called from the adapter only.
             var named = Plugin.ReferenceCallers(target => target.Type.StartsWith("Penumbra.", StringComparison.Ordinal) &&
                 target.Name.StartsWith(subscriber, StringComparison.Ordinal)).ToArray();
             Assert.DoesNotContain(named, caller => !InHv2Adapter(caller));
             Assert.DoesNotContain(Plugin.UserStrings, value => value.StartsWith("Penumbra." + subscriber, StringComparison.Ordinal));
             return;
         }
-        // Both builds (Release for HV-2's own calls too; the redraws in Debug
-        // as well, since HV-2 redraws through the game, not Penumbra): no
-        // temporary collection or mod, no collection write and no redraw: no such
-        // Penumbra.Api subscriber (or one whose name starts with it), no call
-        // to one, and no such IPC label.
+        // Both builds: no other collection write and no redraw (the human stage redraws through the game, not
+        // Penumbra): no such Penumbra.Api subscriber (or one whose name starts with it), no call to one, and no
+        // such IPC label.
         Assert.DoesNotContain(Plugin.ReferencedTypeNames, name =>
             name.StartsWith("Penumbra.Api.IpcSubscribers." + subscriber, StringComparison.Ordinal));
         Assert.Empty(Plugin.ReferenceCallers(target => target.Type.StartsWith("Penumbra.", StringComparison.Ordinal) &&
@@ -297,138 +273,94 @@ public sealed class ReleaseDebugSeparationTests
     }
 
     [Fact]
-    public void EveryPenumbraSubscriberReferencedIsOnTheReadAllowlist()
+    public void EveryPenumbraSubscriberReferencedIsOnTheAllowlist()
     {
         // An allowlist, not only a denylist: any Penumbra.Api subscriber not
-        // named here (a write, a redraw, a mod or settings change) fails.
+        // named here (another write, a redraw, a mod or settings change) fails.
+        // Candidate P: the same list in both builds, exactly the calls the product path uses.
         const string prefix = "Penumbra.Api.IpcSubscribers.";
-        var allowed = new HashSet<string>(StringComparer.Ordinal) { "ApiVersion", "GetGameObjectResourcePaths", "GetModDirectory" };
-        if (DebugBuild())
+        var allowed = new HashSet<string>(StringComparer.Ordinal)
         {
-            allowed.UnionWith(new[] { "GetCollection", "GetCollectionForObject", "GetCollections", "GetCutsceneParentIndex", "SetCutsceneParentIndex",
-                "Initialized", "Disposed" });
-            // HV-2's read, and its writes (kept to its adapter by NoBuildReferencesAPenumbraWrite).
-            allowed.Add("GetMetaManipulations");
-            allowed.UnionWith(Hv2PenumbraWrites);
-        }
+            "ApiVersion", "GetGameObjectResourcePaths", "GetModDirectory",
+            // The human stage's reads: its manipulations, the object's collection and both parent-map ends.
+            "GetMetaManipulations", "GetCollectionForObject", "GetCutsceneParentIndex", "SetCutsceneParentIndex",
+        };
+        // The human stage's writes (kept to its adapter by NoBuildReferencesAPenumbraWrite).
+        allowed.UnionWith(Hv2PenumbraWrites);
         var referenced = Plugin.ReferencedTypeNames.Where(name => name.StartsWith(prefix, StringComparison.Ordinal))
             .Select(name => name[prefix.Length..]).ToArray();
         Assert.NotEmpty(referenced);
         Assert.DoesNotContain(referenced, name => !allowed.Contains(name));
+        foreach (var write in Hv2PenumbraWrites)
+            Assert.Contains(write, referenced);
     }
 
-    // A branch on the constant itself is unreachable code (CS0162) in one build.
-    private static bool DebugBuild() => Debug;
-
-    [Fact]
-    public void TheT3RunnerItsCommandAndItsIpcExistOnlyInDebug()
-    {
-        // Positive absence in Release (and presence in Debug, so the check is not vacuous).
-        foreach (var type in T3PluginTypes)
-            Assert.Equal(Debug, Plugin.HasType(type));
-        Assert.Equal(Debug, Plugin.TypeNames.Any(name => name.Contains("HumanPuppet", StringComparison.Ordinal)));
-        Assert.Equal(Debug, Plugin.ReferencedTypeNames.Any(name => name.StartsWith(HumanPuppetNamespace, StringComparison.Ordinal)));
-        foreach (var subscriber in new[] { "SetCutsceneParentIndex", "GetCutsceneParentIndex", "GetCollection", "GetCollectionForObject", "GetCollections" })
-            Assert.Equal(Debug, Plugin.ReferencedTypeNames.Contains("Penumbra.Api.IpcSubscribers." + subscriber));
-        Assert.Equal(Debug, Plugin.ReferencedTypeNames.Contains("Glamourer.Api.IpcSubscribers.CanUnlock"));
-        Assert.Equal(Debug, Plugin.UserStrings.Any(value => value.StartsWith("CustomizePlus.", StringComparison.Ordinal)));
-        Assert.Equal(Debug, Plugin.UserStrings.Contains("/rsct31"));
-        Assert.Equal(Debug, Plugin.ReferencedTypeNames.Contains("Dalamud.Plugin.Services.ICommandManager"));
-        Assert.Equal(Debug, Plugin.ReferencedTypeNames.Contains("Dalamud.Game.Command.CommandInfo"));
-    }
-
-    private const string Hv1RunType = "RSyncStageCraft.HumanActorBaselineRun";
     private const string Hv1NativeType = "RSyncStageCraft.Adapters.HumanActorNativeBackend";
     private const string Hv1BaselineType = HumanPuppetNamespace + "HumanActorBaseline";
+    private const string SkeletonNativeType = "RSyncStageCraft.Adapters.HumanSkeletonNative";
 
     [Fact]
-    public void TheHv1RunnerItsCommandAndItsAdapterExistOnlyInDebug()
+    public void OnlyTheSharedRunComposesTheNativeAdapterAndTheBaseline()
     {
-        // HV-1: positive absence in Release, and in Debug one composition
-        // site: the connection constructs the runner, and only the runner
-        // constructs the native adapter and the baseline.
+        // Candidate P, both builds: one composition site. The shared human run (HV-6) alone constructs the
+        // native adapter and the baseline; the skeleton readers are static and read only.
         var client = typeof(RSyncStageCraft.Core.RSyncStageCraftRuntime).Assembly;
-        Assert.Equal(Debug, client.GetType(Hv1BaselineType) is not null);
-        Assert.Equal(Debug, client.GetType(HumanPuppetNamespace + "IHumanActorBackend") is not null);
-        Assert.Equal(Debug, Plugin.HasType(Hv1RunType));
-        Assert.Equal(Debug, Plugin.HasType(Hv1NativeType));
-        Assert.Equal(Debug, Plugin.UserStrings.Contains("/rschv1"));
-        if (!DebugBuild())
-            return;
-        Assert.Equal(new[] { new MethodName("RSyncStageCraft.PluginConnection", ".ctor") },
-            Plugin.Callers(target => target.Type == Hv1RunType && target.Name == ".ctor").ToArray());
-        // HV-2, HV-3, HV-4, HV-5 M2's spawn and HV-6's shared host compose the same native adapter and baseline in their own runners.
-        // Ordinal order: HumanActorBaselineRun, HumanActorCustomizePlusRun, HumanActorGlamourerRun, HumanActorPenumbraRun, HumanCatalogueSpawnRun,
-        // HumanSharedActorRun.
-        Assert.Equal(new[] { Hv1RunType, Hv4RunType, Hv3RunType, Hv2RunType, Hv5SpawnRunType, Hv6RunType },
-            Plugin.Callers(target => target.Type == Hv1NativeType && target.Name == ".ctor").Select(caller => caller.Type).Order(StringComparer.Ordinal));
-        Assert.All(Plugin.Callers(target => target.Type == Hv1NativeType && target.Name == ".ctor"), caller => Assert.Equal(".ctor", caller.Name));
-        // Ordinal order: HumanActorBaselineRun, HumanActorCustomizePlusRun, HumanActorGlamourerRun, HumanActorPenumbraRun, HumanCatalogueSpawnRun,
-        // HumanSharedActorRun.
-        Assert.Equal(new[] { Hv1RunType, Hv4RunType, Hv3RunType, Hv2RunType, Hv5SpawnRunType, Hv6RunType },
-            Plugin.ReferenceCallers(target => target.Type == Hv1BaselineType && target.Name == ".ctor").Select(caller => caller.Type)
-                .Order(StringComparer.Ordinal));
-        Assert.All(Plugin.ReferenceCallers(target => target.Type == Hv1BaselineType && target.Name == ".ctor"),
-            caller => Assert.Equal(".ctor", caller.Name));
+        Assert.NotNull(client.GetType(Hv1BaselineType));
+        Assert.NotNull(client.GetType(HumanPuppetNamespace + "IHumanActorBackend"));
+        Assert.True(Plugin.HasType(Hv1NativeType));
+        Assert.True(Plugin.HasType(SkeletonNativeType));
+        Assert.Equal(new[] { new MethodName(Hv6RunType, ".ctor") },
+            Plugin.Callers(target => target.Type == Hv1NativeType && target.Name == ".ctor").Distinct().ToArray());
+        Assert.Equal(new[] { new MethodName(Hv6RunType, ".ctor") },
+            Plugin.ReferenceCallers(target => target.Type == Hv1BaselineType && target.Name == ".ctor").Distinct().ToArray());
+        foreach (var reader in new[] { "HumanDrawObject", "SkeletonSummary", "SkeletonFiles", "SkeletonBoneNames", "Hash" })
+            Assert.True(Plugin.HasMethod(SkeletonNativeType, reader), reader);
     }
 
-    private const string Hv2RunType = "RSyncStageCraft.HumanActorPenumbraRun";
     private const string Hv2PenumbraType = "RSyncStageCraft.Adapters.HumanActorPenumbraIpc";
     private const string Hv2StageType = HumanPuppetNamespace + "HumanActorPenumbraStage";
 
-    /// <summary>HV-2's Penumbra writes: Debug only, and only in its adapter. No redraw: HV-2 undraws and draws through the game.</summary>
+    /// <summary>The human stage's Penumbra writes: only in its adapter. No redraw: the stage undraws and draws through the game.</summary>
     private static readonly string[] Hv2PenumbraWrites =
     [
         "CreateTemporaryCollection", "AssignTemporaryCollection", "DeleteTemporaryCollection", "AddTemporaryMod", "RemoveTemporaryMod",
     ];
 
-    /// <summary>The caller is HV-2's adapter, or a type the compiler nests in it.</summary>
+    /// <summary>The caller is the Penumbra adapter, or a type the compiler nests in it.</summary>
     private static bool InHv2Adapter(MethodName caller) =>
         caller.Type == Hv2PenumbraType || caller.Type.StartsWith(Hv2PenumbraType + "+", StringComparison.Ordinal);
 
     [Fact]
-    public void TheHv2RunnerItsCommandAndItsPenumbraAdapterExistOnlyInDebug()
+    public void OnlyTheHumanRunsComposeThePenumbraAdapterAndOnlyTheSharedRunItsStage()
     {
-        // HV-2: positive absence in Release, and in Debug one composition
-        // site: the connection constructs the runner, and only the runner
-        // constructs the Penumbra adapter and the stage. Every HV-2 Penumbra
-        // call, read or write, is in that adapter.
+        // Both builds: the catalogue run constructs the adapter for its manipulations read only (no stage, so no
+        // Penumbra write); the shared run constructs the adapter and the stage. Every Penumbra call, read or
+        // write, is in that adapter.
         var client = typeof(RSyncStageCraft.Core.RSyncStageCraftRuntime).Assembly;
-        Assert.Equal(Debug, client.GetType(Hv2StageType) is not null);
-        Assert.Equal(Debug, client.GetType(HumanPuppetNamespace + "IHumanActorPenumbra") is not null);
-        Assert.Equal(Debug, Plugin.HasType(Hv2RunType));
-        Assert.Equal(Debug, Plugin.HasType(Hv2PenumbraType));
-        Assert.Equal(Debug, Plugin.UserStrings.Contains("/rschv2"));
+        Assert.NotNull(client.GetType(Hv2StageType));
+        Assert.NotNull(client.GetType(HumanPuppetNamespace + "IHumanActorPenumbra"));
+        Assert.True(Plugin.HasType(Hv2PenumbraType));
         foreach (var subscriber in Hv2PenumbraWrites.Append("GetMetaManipulations"))
-            Assert.Equal(Debug, Plugin.ReferencedTypeNames.Contains("Penumbra.Api.IpcSubscribers." + subscriber));
+            Assert.Contains("Penumbra.Api.IpcSubscribers." + subscriber, Plugin.ReferencedTypeNames);
         // Neither build subscribes to Penumbra's redraw event: nothing waits on a redraw queued in Penumbra.
         Assert.DoesNotContain(Plugin.ReferencedTypeNames, name => name.StartsWith("Penumbra.Api.IpcSubscribers.GameObjectRedrawn", StringComparison.Ordinal));
-        if (!DebugBuild())
-            return;
-        Assert.Equal(new[] { new MethodName("RSyncStageCraft.PluginConnection", ".ctor") },
-            Plugin.Callers(target => target.Type == Hv2RunType && target.Name == ".ctor").ToArray());
-        // HV-3, HV-4, HV-5 M2's spawn and HV-6's shared host compose the same Penumbra adapter and stage in their own runners;
-        // HV-5 M1's runner composes the adapter only, for its manipulations read (no stage, so no Penumbra write).
-        Assert.Equal(new[] { new MethodName(Hv4RunType, ".ctor"), new MethodName(Hv3RunType, ".ctor"), new MethodName(Hv2RunType, ".ctor"),
-                new MethodName(Hv5RunType, ".ctor"), new MethodName(Hv5SpawnRunType, ".ctor"), new MethodName(Hv6RunType, ".ctor") },
-            Plugin.Callers(target => target.Type == Hv2PenumbraType && target.Name == ".ctor").OrderBy(caller => caller.Type, StringComparer.Ordinal).ToArray());
-        Assert.Equal(new[] { new MethodName(Hv4RunType, ".ctor"), new MethodName(Hv3RunType, ".ctor"), new MethodName(Hv2RunType, ".ctor"),
-                new MethodName(Hv5SpawnRunType, ".ctor"), new MethodName(Hv6RunType, ".ctor") },
-            Plugin.ReferenceCallers(target => target.Type == Hv2StageType && target.Name == ".ctor").OrderBy(caller => caller.Type, StringComparer.Ordinal)
-                .ToArray());
+        Assert.Equal(new[] { new MethodName(Hv5RunType, ".ctor"), new MethodName(Hv6RunType, ".ctor") },
+            Plugin.Callers(target => target.Type == Hv2PenumbraType && target.Name == ".ctor").Distinct()
+                .OrderBy(caller => caller.Type, StringComparer.Ordinal).ToArray());
+        Assert.Equal(new[] { new MethodName(Hv6RunType, ".ctor") },
+            Plugin.ReferenceCallers(target => target.Type == Hv2StageType && target.Name == ".ctor").Distinct().ToArray());
         var metaCallers = Plugin.ReferenceCallers(target => target.Type == "Penumbra.Api.IpcSubscribers.GetMetaManipulations").ToArray();
         Assert.NotEmpty(metaCallers);
         Assert.All(metaCallers, caller => Assert.True(InHv2Adapter(caller), caller.ToString()));
     }
 
-    private const string Hv3RunType = "RSyncStageCraft.HumanActorGlamourerRun";
     private const string Hv3GlamourerType = "RSyncStageCraft.Adapters.HumanActorGlamourerIpc";
     private const string Hv3StageType = HumanPuppetNamespace + "HumanActorGlamourerStage";
 
-    /// <summary>HV-3's Glamourer state calls, by object index: Debug only, and only in its adapter.</summary>
+    /// <summary>The human stage's Glamourer state calls, by object index: only in its adapter.</summary>
     private static readonly string[] Hv3GlamourerCalls = ["UnlockState", "ApplyState", "GetState", "RevertState"];
 
-    /// <summary>The caller is HV-3's adapter, or a type the compiler nests in it.</summary>
+    /// <summary>The caller is the Glamourer adapter, or a type the compiler nests in it.</summary>
     private static bool InHv3Adapter(MethodName caller) =>
         caller.Type == Hv3GlamourerType || caller.Type.StartsWith(Hv3GlamourerType + "+", StringComparison.Ordinal);
 
@@ -456,11 +388,10 @@ public sealed class ReleaseDebugSeparationTests
     [InlineData("DeletePlayerState")]
     public void NoBuildReferencesAGlamourerStateWrite(string subscriber)
     {
-        if (DebugBuild() && Hv3GlamourerCalls.Contains(subscriber))
+        if (Hv3GlamourerCalls.Contains(subscriber))
         {
-            // Debug, HV-3 only: exactly this by-index subscriber (never its
-            // by-name variant, which the other cases forbid in both builds),
-            // called only by HV-3's adapter.
+            // Both builds, the human stage only: exactly this by-index subscriber (never its by-name variant,
+            // which the other cases forbid), called only by the Glamourer adapter.
             Assert.Equal(new[] { "Glamourer.Api.IpcSubscribers." + subscriber }, Plugin.ReferencedTypeNames
                 .Where(name => name.EndsWith("." + subscriber, StringComparison.Ordinal)).ToArray());
             var callers = Plugin.ReferenceCallers(target => target.Type == "Glamourer.Api.IpcSubscribers." + subscriber).ToArray();
@@ -474,7 +405,7 @@ public sealed class ReleaseDebugSeparationTests
         // H-12, both builds: no other state-writing Glamourer path, no
         // by-name call, no design application and no DeletePlayerState (P14):
         // the plugin names no such Glamourer.Api subscriber, calls no member
-        // of one, and holds no such IPC label. Release has none of HV-3's.
+        // of one, and holds no such IPC label.
         Assert.DoesNotContain(Plugin.ReferencedTypeNames, name => name.EndsWith("." + subscriber, StringComparison.Ordinal));
         Assert.Empty(Plugin.ReferenceCallers(target => target.Type.StartsWith("Glamourer.", StringComparison.Ordinal) &&
             (target.Type.EndsWith("." + subscriber, StringComparison.Ordinal) || target.Name == subscriber)));
@@ -506,18 +437,15 @@ public sealed class ReleaseDebugSeparationTests
     {
         // An allowlist, not only a denylist: any other Glamourer.Api
         // subscriber (a write, a by-name call, an event) fails.
+        // Candidate P: the same list in both builds.
         const string prefix = "Glamourer.Api.IpcSubscribers.";
         var allowed = new HashSet<string>(StringComparer.Ordinal)
         {
             // Cleanup 1: the saved-design library calls (AddDesign, GetDesignList,
             // GetDesignListExtended, GetDesignBase64) are gone from both builds.
-            "ApiVersion", "GetStateBase64",
+            "ApiVersion", "GetStateBase64", "CanUnlock",
         };
-        if (DebugBuild())
-        {
-            allowed.Add("CanUnlock");
-            allowed.UnionWith(Hv3GlamourerCalls);
-        }
+        allowed.UnionWith(Hv3GlamourerCalls);
         var referenced = Plugin.ReferencedTypeNames.Where(name => name.StartsWith(prefix, StringComparison.Ordinal))
             .Select(name => name[prefix.Length..]).ToArray();
         Assert.NotEmpty(referenced);
@@ -530,80 +458,56 @@ public sealed class ReleaseDebugSeparationTests
     }
 
     [Fact]
-    public void TheHv3RunnerItsCommandAndItsGlamourerAdapterExistOnlyInDebug()
+    public void OnlyTheHumanRunsComposeTheGlamourerAdapterAndOnlyTheSharedRunItsStage()
     {
-        // HV-3: positive absence in Release, and in Debug one composition
-        // site: the connection constructs the runner, and only the runner
-        // constructs the Glamourer adapter and stage. The adapter reads no
+        // Both builds: the catalogue run constructs the adapter for its structured state read with key 0 only (no
+        // stage, so no Glamourer write); the shared run constructs the adapter and the stage. The adapter reads no
         // state as base64 and makes no design call.
         var client = typeof(RSyncStageCraft.Core.RSyncStageCraftRuntime).Assembly;
-        Assert.Equal(Debug, client.GetType(Hv3StageType) is not null);
-        Assert.Equal(Debug, client.GetType(HumanPuppetNamespace + "IHumanActorGlamourer") is not null);
-        Assert.Equal(Debug, Plugin.HasType(Hv3RunType));
-        Assert.Equal(Debug, Plugin.HasType(Hv3GlamourerType));
-        Assert.Equal(Debug, Plugin.UserStrings.Contains("/rschv3"));
+        Assert.NotNull(client.GetType(Hv3StageType));
+        Assert.NotNull(client.GetType(HumanPuppetNamespace + "IHumanActorGlamourer"));
+        Assert.True(Plugin.HasType(Hv3GlamourerType));
         foreach (var subscriber in Hv3GlamourerCalls)
-            Assert.Equal(Debug, Plugin.ReferencedTypeNames.Contains("Glamourer.Api.IpcSubscribers." + subscriber));
-        if (!DebugBuild())
-            return;
-        Assert.Equal(new[] { new MethodName("RSyncStageCraft.PluginConnection", ".ctor") },
-            Plugin.Callers(target => target.Type == Hv3RunType && target.Name == ".ctor").ToArray());
-        // HV-4, HV-5 M2's spawn and HV-6's shared host compose the same Glamourer adapter and stage in their own runners; HV-5 M1's
-        // runner composes the adapter only, for its structured state read with key 0 (no stage, so no Glamourer write).
-        Assert.Equal(new[] { new MethodName(Hv4RunType, ".ctor"), new MethodName(Hv3RunType, ".ctor"), new MethodName(Hv5RunType, ".ctor"),
-                new MethodName(Hv5SpawnRunType, ".ctor"), new MethodName(Hv6RunType, ".ctor") },
-            Plugin.Callers(target => target.Type == Hv3GlamourerType && target.Name == ".ctor").OrderBy(caller => caller.Type, StringComparer.Ordinal)
-                .ToArray());
-        Assert.Equal(new[] { new MethodName(Hv4RunType, ".ctor"), new MethodName(Hv3RunType, ".ctor"), new MethodName(Hv5SpawnRunType, ".ctor"),
-                new MethodName(Hv6RunType, ".ctor") },
-            Plugin.ReferenceCallers(target => target.Type == Hv3StageType && target.Name == ".ctor").OrderBy(caller => caller.Type, StringComparer.Ordinal)
-                .ToArray());
+            Assert.Contains("Glamourer.Api.IpcSubscribers." + subscriber, Plugin.ReferencedTypeNames);
+        Assert.Equal(new[] { new MethodName(Hv5RunType, ".ctor"), new MethodName(Hv6RunType, ".ctor") },
+            Plugin.Callers(target => target.Type == Hv3GlamourerType && target.Name == ".ctor").Distinct()
+                .OrderBy(caller => caller.Type, StringComparer.Ordinal).ToArray());
+        Assert.Equal(new[] { new MethodName(Hv6RunType, ".ctor") },
+            Plugin.ReferenceCallers(target => target.Type == Hv3StageType && target.Name == ".ctor").Distinct().ToArray());
         Assert.DoesNotContain(Plugin.ReferenceCallers(target => target.Type.StartsWith("Glamourer.", StringComparison.Ordinal) &&
             (target.Type.Contains("Base64", StringComparison.Ordinal) || target.Type.Contains("Design", StringComparison.Ordinal))), InHv3Adapter);
     }
 
-    private const string Hv4RunType = "RSyncStageCraft.HumanActorCustomizePlusRun";
     private const string Hv4CustomizePlusType = "RSyncStageCraft.Adapters.HumanActorCustomizePlusIpc";
     private const string Hv4StageType = HumanPuppetNamespace + "HumanActorCustomizePlusStage";
 
-    /// <summary>HV-4's Customize+ labels beyond T3-1's reads: Debug only.</summary>
+    /// <summary>The human stage's Customize+ profile labels.</summary>
     private static readonly string[] Hv4CustomizePlusLabels =
     [
         "CustomizePlus.Profile.SetTemporaryProfileOnCharacter", "CustomizePlus.Profile.DeleteTemporaryProfileByUniqueId",
     ];
 
     [Fact]
-    public void TheHv4RunnerItsCommandAndItsCustomizePlusAdapterExistOnlyInDebug()
+    public void OnlyTheHumanRunsComposeTheCustomizePlusAdapterAndOnlyTheSharedRunItsStage()
     {
-        // HV-4: positive absence in Release, and in Debug one composition
-        // site: the connection constructs the runner, and only the runner
-        // constructs the Customize+ adapter and stage.
+        // Both builds: the catalogue run constructs the adapter for the capture's profile read only, and no stage;
+        // the shared run constructs the adapter and the stage.
         var client = typeof(RSyncStageCraft.Core.RSyncStageCraftRuntime).Assembly;
-        Assert.Equal(Debug, client.GetType(Hv4StageType) is not null);
-        Assert.Equal(Debug, client.GetType(HumanPuppetNamespace + "IHumanActorCustomizePlus") is not null);
-        Assert.Equal(Debug, Plugin.HasType(Hv4RunType));
-        Assert.Equal(Debug, Plugin.HasType(Hv4CustomizePlusType));
-        Assert.Equal(Debug, Plugin.UserStrings.Contains("/rschv4"));
+        Assert.NotNull(client.GetType(Hv4StageType));
+        Assert.NotNull(client.GetType(HumanPuppetNamespace + "IHumanActorCustomizePlus"));
+        Assert.True(Plugin.HasType(Hv4CustomizePlusType));
         foreach (var label in Hv4CustomizePlusLabels)
-            Assert.Equal(Debug, Plugin.UserStrings.Contains(label));
-        if (!DebugBuild())
-            return;
-        Assert.Equal(new[] { new MethodName("RSyncStageCraft.PluginConnection", ".ctor") },
-            Plugin.Callers(target => target.Type == Hv4RunType && target.Name == ".ctor").ToArray());
-        // HV-5 M2's spawn and HV-6's shared host compose the same Customize+ adapter and stage in their own runners; HV-5 M3's capture constructs the adapter
-        // for its profile read only, and no stage.
-        Assert.Equal(new[] { new MethodName(Hv4RunType, ".ctor"), new MethodName(Hv5RunType, ".ctor"), new MethodName(Hv5SpawnRunType, ".ctor"),
-                new MethodName(Hv6RunType, ".ctor") },
-            Plugin.Callers(target => target.Type == Hv4CustomizePlusType && target.Name == ".ctor").OrderBy(caller => caller.Type, StringComparer.Ordinal)
-                .ToArray());
-        Assert.Equal(new[] { new MethodName(Hv4RunType, ".ctor"), new MethodName(Hv5SpawnRunType, ".ctor"), new MethodName(Hv6RunType, ".ctor") },
-            Plugin.ReferenceCallers(target => target.Type == Hv4StageType && target.Name == ".ctor").OrderBy(caller => caller.Type, StringComparer.Ordinal)
-                .ToArray());
+            Assert.Contains(label, Plugin.UserStrings);
+        Assert.Equal(new[] { new MethodName(Hv5RunType, ".ctor"), new MethodName(Hv6RunType, ".ctor") },
+            Plugin.Callers(target => target.Type == Hv4CustomizePlusType && target.Name == ".ctor").Distinct()
+                .OrderBy(caller => caller.Type, StringComparer.Ordinal).ToArray());
+        Assert.Equal(new[] { new MethodName(Hv6RunType, ".ctor") },
+            Plugin.ReferenceCallers(target => target.Type == Hv4StageType && target.Name == ".ctor").Distinct().ToArray());
     }
 
     private const string Hv5RunType = "RSyncStageCraft.HumanCatalogueRun";
 
-    /// <summary>HV-5 M1's Client types: the catalogue's label, entry, store, planner and capture.</summary>
+    /// <summary>The catalogue's Client types: label, entry, store, planner, capture and the owner-approved profile.</summary>
     private static readonly string[] Hv5ClientTypes =
     [
         HumanPuppetNamespace + "HumanCatalogueLabel", HumanPuppetNamespace + "HumanCatalogueEntry", HumanPuppetNamespace + "HumanCatalogueEntryCodec",
@@ -615,50 +519,36 @@ public sealed class ReleaseDebugSeparationTests
         HumanPuppetNamespace + "HumanCatalogueCaptureCommand", HumanPuppetNamespace + "HumanCustomizePlusPayload",
     ];
 
-    /// <summary>HV-5 M3's one new Customize+ label (owner decision D-M3-2).</summary>
+    /// <summary>HV-5 M3's one profile content label (owner decision D-M3-2).</summary>
     private const string ProfileContentLabel = "CustomizePlus.Profile.GetByUniqueId";
 
     [Fact]
-    public void TheHv5CatalogueRunnerItsCommandAndItsCatalogueExistOnlyInDebug()
+    public void TheCatalogueRunIsComposedOnceAndReadsOnlyThroughItsAllowlist()
     {
-        // HV-5 M1: positive absence in Release, and in Debug one composition
-        // site: the connection constructs the runner. The runner constructs no
-        // stage, baseline or native backend: its capture spawns and applies
-        // nothing. HV-5 M2's spawn is its own runner (the next test).
+        // Both builds: one composition site, the connection's constructor, with no dev-plugin condition. The run
+        // constructs no stage, baseline or native backend: its capture spawns and applies nothing.
         var client = typeof(RSyncStageCraft.Core.RSyncStageCraftRuntime).Assembly;
         foreach (var type in Hv5ClientTypes)
-            Assert.Equal(Debug, client.GetType(type) is not null);
-        Assert.Equal(Debug, Plugin.HasType(Hv5RunType));
-        Assert.Equal(Debug, Plugin.UserStrings.Contains("/rschv5"));
-        Assert.Equal(Debug, Plugin.HasMethod(Hv3GlamourerType, "StateJson"));
-        // HV-5 M3 (D-M3-2): the profile content read's label is present only in Debug (the compiler stores a literal once, so this
+            Assert.NotNull(client.GetType(type));
+        Assert.True(Plugin.HasType(Hv5RunType));
+        Assert.True(Plugin.HasMethod(Hv3GlamourerType, "StateJson"));
+        // HV-5 M3 (D-M3-2): the profile content read's label is present (the compiler stores a literal once, so this
         // is presence, not a count of uses); no other label begins with it, and Customize+'s private method name is not a label.
-        // Its one subscriber is the adapter's field; the field is used only by ActiveProfile (reviewed; no IL field check here).
-        Assert.Equal(Debug, Plugin.UserStrings.Contains(ProfileContentLabel));
-        Assert.Equal(Debug, Plugin.HasField(Hv4CustomizePlusType, "profileContent"));
+        Assert.Contains(ProfileContentLabel, Plugin.UserStrings);
+        Assert.True(Plugin.HasField(Hv4CustomizePlusType, "profileContent"));
         Assert.DoesNotContain(Plugin.UserStrings, value => value.StartsWith(ProfileContentLabel, StringComparison.Ordinal) && value != ProfileContentLabel);
         Assert.DoesNotContain(Plugin.UserStrings, value => value.StartsWith("CustomizePlus.Profile.GetProfileByUniqueId", StringComparison.Ordinal));
-        Assert.Equal(Debug, Plugin.HasMethod(Hv4CustomizePlusType, "ActiveProfile"));
-        Assert.Equal(Debug, Plugin.HasMethod("RSyncStageCraft.Adapters.HumanPuppetNativeBackend", "SkeletonBoneNames"));
-        // In the Client, outside the options record itself, only the catalogue
-        // planner's static constructor builds capture options (skeleton group
-        // and deformer on, for its own plan), and only in Debug.
-        const string options = "RSyncStageCraft.Core.Appearance.AppearanceCaptureOptions";
-        Assert.Equal(Debug ? new[] { new MethodName(HumanPuppetNamespace + "HumanCataloguePlanner", ".cctor") } : Array.Empty<MethodName>(),
-            Client.Callers(target => target.Type == options && target.Name == ".ctor").Where(caller => caller.Type != options).ToArray());
-        // The skeleton group planner is Client-internal: the plugin never calls it, in either build.
+        Assert.True(Plugin.HasMethod(Hv4CustomizePlusType, "ActiveProfile"));
+        // The skeleton group planner is Client-internal: the plugin never calls it.
         Assert.Empty(Plugin.ReferenceCallers(target => target.Name == "PlanSkeletonGroupAsync"));
-        if (!DebugBuild())
-            return;
         Assert.Equal(new[] { new MethodName("RSyncStageCraft.PluginConnection", ".ctor") },
-            Plugin.Callers(target => target.Type == Hv5RunType && target.Name == ".ctor").ToArray());
+            Plugin.Callers(target => target.Type == Hv5RunType && target.Name == ".ctor").Distinct().ToArray());
         Assert.DoesNotContain(Plugin.ReferenceCallers(target => target.Type == Hv1BaselineType || target.Type == Hv2StageType ||
             target.Type == Hv3StageType || target.Type == Hv4StageType), caller => caller.Type.StartsWith(Hv5RunType, StringComparison.Ordinal));
-        // Every plugin adapter member the runner (or what the compiler nests in
-        // it) calls is on this read-only allowlist: no stage, write, spawn,
-        // native write or collection member is reachable from it. HV-5 M3: the
-        // only Customize+ member is the adapter's constructor; its profile reads
-        // are reached only through the Client's profile reader.
+        // Every plugin adapter member the run (or what the compiler nests in it) calls is on this read-only
+        // allowlist: no stage, write, spawn, native write or collection member is reachable from it. The only
+        // Customize+ member is the adapter's constructor; its profile reads are reached only through the Client's
+        // profile reader.
         static bool InHv5Run(MethodName caller) => caller.Type.StartsWith(Hv5RunType, StringComparison.Ordinal);
         var allowed = new HashSet<MethodName>
         {
@@ -676,8 +566,8 @@ public sealed class ReleaseDebugSeparationTests
             new(Hv2PenumbraType, "MetaManipulations"),
             new(Hv3GlamourerType, ".ctor"),
             new(Hv3GlamourerType, "StateJson"),
-            new("RSyncStageCraft.Adapters.HumanPuppetNativeBackend", "SkeletonSummary"),
-            new("RSyncStageCraft.Adapters.HumanPuppetNativeBackend", "SkeletonBoneNames"),
+            new(SkeletonNativeType, "SkeletonSummary"),
+            new(SkeletonNativeType, "SkeletonBoneNames"),
             new(Hv4CustomizePlusType, ".ctor"),
             new("RSyncStageCraft.Adapters.DalamudGameVersion", "Read"),
         };
@@ -686,15 +576,15 @@ public sealed class ReleaseDebugSeparationTests
         Assert.DoesNotContain(adapterCalls, target => !allowed.Contains(target));
         Assert.Contains(new MethodName(Hv2PenumbraType, "MetaManipulations"), adapterCalls);
         Assert.Contains(new MethodName(Hv3GlamourerType, "StateJson"), adapterCalls);
-        // The runner reaches Penumbra, Glamourer and Customize+ only through those adapters.
+        // The run reaches Penumbra, Glamourer and Customize+ only through those adapters.
         Assert.DoesNotContain(Plugin.CalledBy(InHv5Run), target => target.Type.StartsWith("Penumbra.", StringComparison.Ordinal) ||
             target.Type.StartsWith("Glamourer.", StringComparison.Ordinal) || target.Type.StartsWith("CustomizePlus", StringComparison.Ordinal));
-        // Only the runner (and what the compiler nests in it) calls the structured state read.
+        // Only the run (and what the compiler nests in it) calls the structured state read.
         var structured = Plugin.Callers(target => target.Type == Hv3GlamourerType && target.Name == "StateJson").ToArray();
         Assert.NotEmpty(structured);
         Assert.All(structured, caller => Assert.StartsWith(Hv5RunType, caller.Type, StringComparison.Ordinal));
         // HV-5 M3: the plugin never calls the profile read itself; in the Client only the profile reader does, and only the
-        // capture's runner (and what the compiler nests in it) calls the reader and the bone-name read.
+        // capture's run (and what the compiler nests in it) calls the reader and the bone-name read.
         Assert.Empty(Plugin.Callers(target => target.Name == "ActiveProfile"));
         Assert.Equal(new[] { new MethodName(HumanPuppetNamespace + "HumanCatalogueProfileReader", "Read") },
             Client.Callers(target => target.Name == "ActiveProfile").Distinct().ToArray());
@@ -704,111 +594,77 @@ public sealed class ReleaseDebugSeparationTests
         Assert.All(readers, caller => Assert.StartsWith(Hv5RunType, caller.Type, StringComparison.Ordinal));
     }
 
-    private const string Hv5SpawnRunType = "RSyncStageCraft.HumanCatalogueSpawnRun";
-
-    /// <summary>HV-5 M2's Client types: the plan, the entry's Glamourer state, the holds, the journal, the session and the preparation.</summary>
+    /// <summary>The spawn's Client types the shared run uses: the plan, the entry's Glamourer state, the holds, the journal, the session and the preparation.</summary>
     private static readonly string[] Hv5SpawnClientTypes =
     [
         HumanPuppetNamespace + "HumanActorSpawnPlan", HumanPuppetNamespace + "HumanGlamourerPayload", HumanPuppetNamespace + "HumanGlamourerComparison",
         HumanPuppetNamespace + "HumanCatalogueHold", HumanPuppetNamespace + "HumanCatalogueJournal", HumanPuppetNamespace + "HumanCatalogueHoldSet",
         HumanPuppetNamespace + "HumanCatalogueSpawnSession", HumanPuppetNamespace + "HumanCatalogueSpawnPreparation",
         HumanPuppetNamespace + "HumanCatalogueSkeletonSummary", HumanPuppetNamespace + "IHumanActorShowCheck",
-        HumanPuppetNamespace + "HumanCatalogueDeformerRecheck", HumanPuppetNamespace + "HumanCatalogueSpawnCommand",
+        HumanPuppetNamespace + "HumanCatalogueDeformerRecheck",
         HumanPuppetNamespace + "HumanCatalogueRetentionMarker", HumanPuppetNamespace + "HumanGlamourerComparisonResult",
         HumanPuppetNamespace + "HumanCustomizeInitialization",
     ];
 
     [Fact]
-    public void TheHv5SpawnRunnerAndItsHoldsExistOnlyInDebug()
+    public void TheSpawnsHoldsAndDrawObjectReadAreTheSharedRunsAlone()
     {
-        // HV-5 M2: positive absence in Release. In Debug one composition site:
-        // HV-5's runner constructs the spawn runner, which alone composes the
-        // HV-4 stages for an entry; only the hold set detaches a handle (D13 a).
+        // Both builds: the local test spawn is gone; the shared run alone composes the stages for an entry, hands
+        // the draw-object read to a plan, and only the hold set detaches a handle (D13 a).
         var client = typeof(RSyncStageCraft.Core.RSyncStageCraftRuntime).Assembly;
         foreach (var type in Hv5SpawnClientTypes)
-            Assert.Equal(Debug, client.GetType(type) is not null);
-        Assert.Equal(Debug, Plugin.HasType(Hv5SpawnRunType));
-        Assert.Equal(Debug, Plugin.HasMethod(Hv3GlamourerType, "GetStateJson"));
-        // The spawn reads no Customize+ profile content (HV-5 M3's read is the capture's alone; the previous test).
-        Assert.DoesNotContain(Plugin.CalledBy(caller => caller.Type.StartsWith(Hv5SpawnRunType, StringComparison.Ordinal)),
-            target => target.Name is "ActiveProfile" or "SkeletonBoneNames" || target.Type == HumanPuppetNamespace + "HumanCatalogueProfileReader");
+            Assert.NotNull(client.GetType(type));
+        Assert.True(Plugin.HasMethod(Hv3GlamourerType, "GetStateJson"));
         var detachers = Client.ReferenceCallers(target => target.Name == "SetHandleAsInvalid").ToArray();
-        Assert.Equal(Debug ? new[] { new MethodName(HumanPuppetNamespace + "HumanCatalogueHoldSet", "DetachHandle") } : Array.Empty<MethodName>(),
-            detachers);
+        Assert.Equal(new[] { new MethodName(HumanPuppetNamespace + "HumanCatalogueHoldSet", "DetachHandle") }, detachers);
         Assert.Empty(Plugin.ReferenceCallers(target => target.Name == "SetHandleAsInvalid"));
-        // U-4 (r2): the read-only draw-object read exists only in Debug.
-        Assert.Equal(Debug, Plugin.HasMethod("RSyncStageCraft.Adapters.HumanPuppetNativeBackend", "HumanDrawObject"));
-        if (!DebugBuild())
-            return;
-        Assert.Equal(new[] { new MethodName(Hv5RunType, ".ctor") },
-            Plugin.Callers(target => target.Type == Hv5SpawnRunType && target.Name == ".ctor").ToArray());
-        // Only the spawn runner and HV-6's shared host (and what the compiler nests in them) hand the draw-object read to a plan.
-        var drawReaders = Plugin.Callers(target => target.Type == "RSyncStageCraft.Adapters.HumanPuppetNativeBackend" &&
-            target.Name == "HumanDrawObject").ToArray();
+        // U-4 (r2): the read-only draw-object read, handed to a plan only by the shared run (and what the compiler nests in it).
+        Assert.True(Plugin.HasMethod(SkeletonNativeType, "HumanDrawObject"));
+        var drawReaders = Plugin.Callers(target => target.Type == SkeletonNativeType && target.Name == "HumanDrawObject").ToArray();
         Assert.NotEmpty(drawReaders);
-        Assert.All(drawReaders, caller => Assert.True(caller.Type.StartsWith(Hv5SpawnRunType, StringComparison.Ordinal) ||
-            caller.Type.StartsWith(Hv6RunType, StringComparison.Ordinal), caller.ToString()));
+        Assert.All(drawReaders, caller => Assert.True(caller.Type.StartsWith(Hv6RunType, StringComparison.Ordinal), caller.ToString()));
         // The entry's structured state is read back only through the Glamourer stage, and the adapter's key-0 read.
         Assert.Equal(new[] { new MethodName(Hv3GlamourerType, "StateJson") },
-            Plugin.Callers(target => target.Type == Hv3GlamourerType && target.Name == "GetStateJson").ToArray());
-        // The spawn runner reaches Penumbra, Glamourer and Customize+ only through the adapters.
-        static bool InSpawnRun(MethodName caller) => caller.Type.StartsWith(Hv5SpawnRunType, StringComparison.Ordinal);
-        Assert.DoesNotContain(Plugin.CalledBy(InSpawnRun), target => target.Type.StartsWith("Penumbra.", StringComparison.Ordinal) ||
-            target.Type.StartsWith("Glamourer.", StringComparison.Ordinal) || target.Type.StartsWith("CustomizePlus", StringComparison.Ordinal));
+            Plugin.Callers(target => target.Type == Hv3GlamourerType && target.Name == "GetStateJson").Distinct().ToArray());
     }
 
     private const string Hv4WorldDataType = "RSyncStageCraft.Adapters.HumanActorWorldData";
 
     [Fact]
-    public void TheHomeWorldWriteAndW3sReadsExistOnlyInDebugAndOnlyTheSpawnWrites()
+    public void TheHomeWorldWriteAndW3sReadsAreInBothBuildsAndOnlyTheSpawnWrites()
     {
-        // HV-4 r1c: positive absence in Release. In Debug, only the baseline's
-        // spawn calls the home world write, no plugin method calls it, only the
-        // native adapter implements it, and only the HV-4 runner, HV-5 M2's
-        // spawn runner and HV-6's shared host construct the World reads. That the spawn writes only in the HV-4 composition is a
-        // runtime branch, proved by the synthetic tests, not here.
+        // HV-4 r1c, both builds: only the baseline's spawn calls the home world write, no plugin method calls it,
+        // only the native adapter implements it, and only the shared run constructs the World reads. That the spawn
+        // writes only with W-3 composed is a runtime branch, proved by the synthetic tests, not here.
         const string backend = HumanPuppetNamespace + "IHumanActorBackend";
         var client = typeof(RSyncStageCraft.Core.RSyncStageCraftRuntime).Assembly;
-        Assert.Equal(Debug, client.GetType(backend)?.GetMethod("WriteHomeWorld") is not null);
-        Assert.Equal(Debug, client.GetType(HumanPuppetNamespace + "HumanActorW3") is not null);
-        Assert.Equal(Debug, client.GetType(HumanPuppetNamespace + "IHumanActorWorldSource") is not null);
-        Assert.Equal(Debug, Plugin.HasMethod(Hv1NativeType, "WriteHomeWorld"));
-        Assert.Equal(Debug, Plugin.HasType(Hv4WorldDataType));
+        Assert.NotNull(client.GetType(backend)?.GetMethod("WriteHomeWorld"));
+        Assert.NotNull(client.GetType(HumanPuppetNamespace + "HumanActorW3"));
+        Assert.NotNull(client.GetType(HumanPuppetNamespace + "IHumanActorWorldSource"));
+        Assert.True(Plugin.HasMethod(Hv1NativeType, "WriteHomeWorld"));
+        Assert.True(Plugin.HasType(Hv4WorldDataType));
         Assert.Empty(Plugin.ReferenceCallers(target => target.Name == "WriteHomeWorld"));
-        if (!DebugBuild())
-        {
-            Assert.Empty(Client.Callers(target => target.Name == "WriteHomeWorld"));
-            return;
-        }
         // The write sits in a lambda inside the spawn: the caller is the spawn's compiler-generated method.
         var writer = Assert.Single(Client.Callers(target => target.Name == "WriteHomeWorld"));
         Assert.StartsWith(Hv1BaselineType, writer.Type, StringComparison.Ordinal);
         Assert.StartsWith("<Spawn>", writer.Name, StringComparison.Ordinal);
-        Assert.Equal(new[] { new MethodName(Hv4RunType, ".ctor"), new MethodName(Hv5SpawnRunType, ".ctor"), new MethodName(Hv6RunType, ".ctor") },
-            Plugin.Callers(target => target.Type == Hv4WorldDataType && target.Name == ".ctor").OrderBy(caller => caller.Type, StringComparer.Ordinal)
-                .ToArray());
+        Assert.Equal(new[] { new MethodName(Hv6RunType, ".ctor") },
+            Plugin.Callers(target => target.Type == Hv4WorldDataType && target.Name == ".ctor").Distinct().ToArray());
     }
 
     [Fact]
-    public void TheIdentityWriteExistsOnlyInDebugAndOnlyTheSpawnWrites()
+    public void TheIdentityWriteIsInBothBuildsAndOnlyTheSpawnWrites()
     {
-        // HV-6 G8 r1: positive absence in Release. In Debug, only the baseline's spawn calls the whole-customize write,
-        // no plugin method calls it and only the native adapter implements it. The name is matched on the HV-1 backend
-        // and the native adapter only: the stage-3 puppet's own WriteIdentity (another port) is a different method.
-        // That it runs only with a plan, after the copies and before the first draw, is a runtime branch, proved by
-        // the synthetic tests, not here.
+        // HV-6 G8 r1, both builds: only the baseline's spawn calls the whole-customize write, no plugin method calls
+        // it and only the native adapter implements it. That it runs only with a plan, after the copies and before
+        // the first draw, is a runtime branch, proved by the synthetic tests, not here.
         const string backend = HumanPuppetNamespace + "IHumanActorBackend";
         var client = typeof(RSyncStageCraft.Core.RSyncStageCraftRuntime).Assembly;
-        Assert.Equal(Debug, client.GetType(backend)?.GetMethod("WriteAppearance") is not null);
+        Assert.NotNull(client.GetType(backend)?.GetMethod("WriteAppearance"));
         Assert.Null(client.GetType(backend)?.GetMethod("WriteIdentity"));
-        Assert.Equal(Debug, Plugin.HasMethod(Hv1NativeType, "WriteAppearance"));
+        Assert.True(Plugin.HasMethod(Hv1NativeType, "WriteAppearance"));
         Assert.False(Plugin.HasMethod(Hv1NativeType, "WriteIdentity"));
         Assert.Empty(Plugin.ReferenceCallers(target => target.Name == "WriteAppearance"));
-        if (!DebugBuild())
-        {
-            Assert.Empty(Client.Callers(target => target.Name == "WriteAppearance"));
-            return;
-        }
         var writer = Assert.Single(Client.Callers(target => target.Type == backend && target.Name == "WriteAppearance"));
         Assert.StartsWith(Hv1BaselineType, writer.Type, StringComparison.Ordinal);
         Assert.StartsWith("<Spawn>", writer.Name, StringComparison.Ordinal);
@@ -816,24 +672,19 @@ public sealed class ReleaseDebugSeparationTests
     }
 
     [Fact]
-    public void TheDrawnMoveExistsOnlyInDebugAndOnlyTheMoveWritesIt()
+    public void TheDrawnMoveIsInBothBuildsAndOnlyTheMoveWritesIt()
     {
-        // I1 r3 (T-I1's movement STOP): positive absence in Release. In Debug, only the baseline's move calls the
-        // draw object's placement write, no plugin method calls it, and only the native adapter implements it, so
-        // the spawn's placement before the first draw never writes a draw object. That the move writes it only
-        // while a human draw object exists, and reads it back, is a runtime branch, proved by the synthetic tests.
+        // I1 r3 (T-I1's movement STOP), both builds: only the baseline's move calls the draw object's placement
+        // write, no plugin method calls it, and only the native adapter implements it, so the spawn's placement
+        // before the first draw never writes a draw object. That the move writes it only while a human draw object
+        // exists, and reads it back, is a runtime branch, proved by the synthetic tests.
         const string backend = HumanPuppetNamespace + "IHumanActorBackend";
         var client = typeof(RSyncStageCraft.Core.RSyncStageCraftRuntime).Assembly;
-        Assert.Equal(Debug, client.GetType(backend)?.GetMethod("PlaceDrawn") is not null);
-        Assert.Equal(Debug, client.GetType(backend)?.GetMethod("ReadDrawnPlacement") is not null);
-        Assert.Equal(Debug, Plugin.HasMethod(Hv1NativeType, "PlaceDrawn"));
-        Assert.Equal(Debug, Plugin.HasMethod(Hv1NativeType, "ReadDrawnPlacement"));
+        Assert.NotNull(client.GetType(backend)?.GetMethod("PlaceDrawn"));
+        Assert.NotNull(client.GetType(backend)?.GetMethod("ReadDrawnPlacement"));
+        Assert.True(Plugin.HasMethod(Hv1NativeType, "PlaceDrawn"));
+        Assert.True(Plugin.HasMethod(Hv1NativeType, "ReadDrawnPlacement"));
         Assert.Empty(Plugin.ReferenceCallers(target => target.Name == "PlaceDrawn"));
-        if (!DebugBuild())
-        {
-            Assert.Empty(Client.Callers(target => target.Name == "PlaceDrawn"));
-            return;
-        }
         // The write sits in a lambda inside the move: the caller is the move's compiler-generated method.
         var writer = Assert.Single(Client.Callers(target => target.Type == backend && target.Name == "PlaceDrawn"));
         Assert.StartsWith(Hv1BaselineType, writer.Type, StringComparison.Ordinal);
@@ -842,27 +693,18 @@ public sealed class ReleaseDebugSeparationTests
     }
 
     [Fact]
-    public void TheSharedActorLimitIsComposedOnlyInDebug()
+    public void TheSharedActorLimitIsComposedInBothBuilds()
     {
-        // Coexistence: the creature host's other-actor count and its release notice are Release-compiled
-        // (ActorLocalObjectHost is Client code) with a default that counts none. Only a Debug build passes the
-        // shared human's places, from the plugin's composition, and calls the notice, from its frame.
+        // Coexistence, both builds: the plugin's composition passes the shared human's places to the creature host,
+        // the creature host's unresolved places to the shared run, and its frame calls the release notice.
         const string host = "RSyncStageCraft.Core.Actors.ActorLocalObjectHost";
         var client = typeof(RSyncStageCraft.Core.RSyncStageCraftRuntime).Assembly;
         Assert.NotNull(client.GetType(host)?.GetMethod("OtherActorReleased"));
+        Assert.NotNull(client.GetType(host)?.GetProperty("UnresolvedPlaces"));
+        Assert.True(Plugin.HasMethod(Hv6RunType, "get_Occupied"));
         var released = Plugin.ReferenceCallers(target => target.Type == host && target.Name == "OtherActorReleased").ToArray();
         var occupied = Plugin.Callers(target => target.Type == Hv6RunType && target.Name == "get_Occupied").ToArray();
-        // C1 r1: the creature host's unresolved places are read by the plugin only for the Debug human admission.
-        Assert.NotNull(client.GetType(host)?.GetProperty("UnresolvedPlaces"));
         var unresolved = Plugin.ReferenceCallers(target => target.Type == host && target.Name == "get_UnresolvedPlaces").ToArray();
-        Assert.Equal(Debug, Plugin.HasMethod(Hv6RunType, "get_Occupied"));
-        if (!DebugBuild())
-        {
-            Assert.Empty(released);
-            Assert.Empty(occupied);
-            Assert.Empty(unresolved);
-            return;
-        }
         Assert.Equal(new[] { new MethodName("RSyncStageCraft.PluginConnection", "OnFrameworkUpdate") }, released);
         Assert.NotEmpty(occupied);
         Assert.All(occupied, caller => Assert.StartsWith("RSyncStageCraft.PluginConnection", caller.Type, StringComparison.Ordinal));
@@ -884,10 +726,11 @@ public sealed class ReleaseDebugSeparationTests
     private const string UnavailableHostType = "RSyncStageCraft.Core.Actors.UnavailableHumanActorHost";
 
     [Fact]
-    public void TheProtocol7HumanHostPortExistsInBothBuildsAndReleaseDrawsNothing()
+    public void TheProtocol7HumanHostPortIsBoundToTheSharedHostInBothBuilds()
     {
-        // Both builds receive protocol 7's shared humans into the desired set and tick a host; the connection
-        // binds the Release host, which draws nothing, and a Debug dev plugin may replace it with HV-6's.
+        // Both builds receive protocol 7's shared humans into the desired set and tick a host. The connection binds
+        // the unavailable host first (it draws nothing, and stays bound if the shared host cannot be composed) and
+        // then the shared run's host; the editor's human sends exist in both builds.
         var client = typeof(RSyncStageCraft.Core.RSyncStageCraftRuntime).Assembly;
         Assert.NotNull(client.GetType(HostPortType));
         Assert.NotNull(client.GetType(UnavailableHostType));
@@ -896,33 +739,26 @@ public sealed class ReleaseDebugSeparationTests
             Plugin.ReferenceCallers(target => target.Type == UnavailableHostType && target.Name == ".ctor").ToArray());
         Assert.Contains(Plugin.ReferenceCallers(target => target.Type == HostPortType && target.Name == "Tick"),
             caller => caller.Type == "RSyncStageCraft.PluginConnection");
-        // Release: no plugin type implements the port; the human sends are compiled out of the editor.
         var editor = client.GetType("RSyncStageCraft.Core.Furniture.FurnitureEditor")!;
-        Assert.Equal(Debug, editor.GetMethod("PlaceHumanAsync") is not null);
-        Assert.Equal(Debug, editor.GetMethod("SetHumanTransformAsync") is not null);
-        if (!DebugBuild())
-        {
-            Assert.Empty(Plugin.ReferenceCallers(target => target.Name is "PlaceHumanAsync" or "SetHumanTransformAsync"));
-            Assert.False(Plugin.HasType(Hv6RunType));
-        }
+        Assert.NotNull(editor.GetMethod("PlaceHumanAsync"));
+        Assert.NotNull(editor.GetMethod("SetHumanTransformAsync"));
+        Assert.True(Plugin.HasType(Hv6RunType));
+        Assert.True(Plugin.HasMethod(Hv5RunType, "get_SharedHost"));
     }
 
     [Fact]
-    public void TheHv6SharedHumanHostAndItsStepsExistOnlyInDebug()
+    public void TheHv6SharedHumanHostAndItsStepsAreInBothBuilds()
     {
-        // HV-6: positive absence in Release. In Debug one composition site:
-        // HV-5's runner constructs the shared host, which alone composes its
-        // stages and sends the human creates and transforms.
+        // HV-6, both builds: one composition site. The catalogue run constructs the shared host, which alone
+        // composes its stages and sends the human creates and transforms.
         var client = typeof(RSyncStageCraft.Core.RSyncStageCraftRuntime).Assembly;
         foreach (var type in Hv6ClientTypes)
-            Assert.Equal(Debug, client.GetType(type) is not null);
-        Assert.Equal(Debug, Plugin.HasType(Hv6RunType));
-        Assert.Equal(Debug, Plugin.HasType("RSyncStageCraft.HumanSharedServices"));
-        Assert.Equal(Debug, Plugin.UserStrings.Contains("RSC HV-6"));
-        if (!DebugBuild())
-            return;
+            Assert.NotNull(client.GetType(type));
+        Assert.True(Plugin.HasType(Hv6RunType));
+        Assert.True(Plugin.HasType("RSyncStageCraft.HumanSharedServices"));
+        Assert.Contains("RSC HV-6", Plugin.UserStrings);
         Assert.Equal(new[] { new MethodName(Hv5RunType, ".ctor") },
-            Plugin.Callers(target => target.Type == Hv6RunType && target.Name == ".ctor").ToArray());
+            Plugin.Callers(target => target.Type == Hv6RunType && target.Name == ".ctor").Distinct().ToArray());
         static bool InHv6Run(MethodName caller) => caller.Type.StartsWith(Hv6RunType, StringComparison.Ordinal);
         var senders = Plugin.ReferenceCallers(target => target.Name is "PlaceHumanAsync" or "SetHumanTransformAsync").ToArray();
         Assert.NotEmpty(senders);
@@ -957,32 +793,29 @@ public sealed class ReleaseDebugSeparationTests
     ];
 
     [Fact]
-    public void TheHumanActorsWorkflowExistsOnlyInDebug()
+    public void TheHumanActorsWorkflowExistsInBothBuilds()
     {
-        // I1: positive absence in Release, for the client helpers, the UI and the connection's members.
+        // Candidate P: the human product path is in both builds, for the client helpers, the UI and the connection's members.
         var client = typeof(RSyncStageCraft.Core.RSyncStageCraftRuntime).Assembly;
         foreach (var type in I1ClientTypes)
-            Assert.Equal(Debug, client.GetType(type) is not null);
+            Assert.True(client.GetType(type) is not null, type);
         foreach (var type in I1UiTypes)
-            Assert.Equal(Debug, Plugin.HasType(type));
-        Assert.Equal(Debug, Plugin.HasMethod("RSyncStageCraft.PluginConnection", "get_HumanShared"));
-        Assert.Equal(Debug, Plugin.HasMethod("RSyncStageCraft.PluginConnection", "get_HumanGizmo"));
-        Assert.Equal(Debug, Plugin.HasMethod("RSyncStageCraft.PluginConnection", "get_HumanLooks"));
-        Assert.Equal(Debug, Plugin.HasField("RSyncStageCraft.Ui.ActorWindow", "humans"));
-        Assert.Equal(Debug, Plugin.HasField("RSyncStageCraft.Ui.AppearanceWindow", "formats"));
-        Assert.Equal(Debug, Plugin.HasField("RSyncStageCraft.Ui.PluginUi", "humanGizmoOverlay"));
-        Assert.Equal(Debug, Plugin.HasMethod(Hv6RunType, "PlaceLookAsync"));
-        Assert.Equal(Debug, Plugin.HasMethod(Hv6RunType, "get_HostStatus"));
+            Assert.True(Plugin.HasType(type), type);
+        Assert.True(Plugin.HasMethod("RSyncStageCraft.PluginConnection", "get_HumanShared"));
+        Assert.True(Plugin.HasMethod("RSyncStageCraft.PluginConnection", "get_HumanGizmo"));
+        Assert.True(Plugin.HasMethod("RSyncStageCraft.PluginConnection", "get_HumanLooks"));
+        Assert.True(Plugin.HasField("RSyncStageCraft.Ui.ActorWindow", "humans"));
+        Assert.True(Plugin.HasField("RSyncStageCraft.Ui.AppearanceWindow", "formats"));
+        Assert.True(Plugin.HasField("RSyncStageCraft.Ui.PluginUi", "humanGizmoOverlay"));
+        Assert.True(Plugin.HasMethod(Hv6RunType, "PlaceLookAsync"));
+        Assert.True(Plugin.HasMethod(Hv6RunType, "get_HostStatus"));
         foreach (var text in new[] { "Human actors", "Place human here", "Upload & Publish", "Use in Actors", "Load my human looks",
                      "Save as human look", "Load saved looks" })
-            Assert.Equal(Debug, Plugin.UserStrings.Contains(text));
+            Assert.True(Plugin.UserStrings.Contains(text), text);
         // UI 1: the "(Debug)" section titles and the r0 title "Place a human" are gone from both builds.
         // Upload & Publish replaced the "Upload entry" button in both builds.
         foreach (var text in new[] { "Human actors (Debug)", "Human looks (Debug)", "Place a human", "Upload entry" })
             Assert.False(Plugin.UserStrings.Contains(text), text);
-        // Release keeps its upload path's default manifest read (format 1 only) and its unavailable human host.
-        if (!DebugBuild())
-            Assert.Empty(Plugin.ReferenceCallers(target => target.Name is "PlaceHumanAsync" or "SetHumanTransformAsync"));
     }
 
     [Fact]
@@ -1001,9 +834,8 @@ public sealed class ReleaseDebugSeparationTests
         foreach (var caller in new[] { "DrawPlaced", "DrawSelectedHere" })
             Assert.Contains(Plugin.Callers(target => target.Type == actors && target.Name == "DrawSelection"),
                 method => method.Type == actors && method.Name == caller);
-        // The old separate human section is gone; its parts are drawn by the Actors tab (Debug only).
+        // The old separate human section is gone; its parts are drawn by the Actors tab (both builds).
         Assert.False(Plugin.HasMethod("RSyncStageCraft.Ui.HumanActorsSection", "Draw"));
-        if (!DebugBuild()) return;
         const string section = "RSyncStageCraft.Ui.HumanActorsSection";
         foreach (var (part, caller) in new[] { ("Begin", "Draw"), ("DrawStatus", "DrawMessages"), ("DrawPlace", "Draw"),
                      ("SyncSelection", "DrawPlaced"), ("DrawRows", "DrawPlaced"), ("DrawSelected", "DrawSelection"),
@@ -1070,7 +902,6 @@ public sealed class ReleaseDebugSeparationTests
         // Hiding during a drag discards it through the existing cancel (EndDrag would commit it).
         Assert.Contains(Plugin.ReferenceCallers(target => target.Type == "RSyncStageCraft.Core.Furniture.FurnitureGizmoController" && target.Name == "Cancel"),
             caller => caller.Type == "RSyncStageCraft.Ui.FurnitureGizmoOverlay" && caller.Name == "Draw");
-        if (!DebugBuild()) return;
         Assert.Contains(Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.GizmoModes" && target.Name == "Toggle"),
             caller => caller.Type == "RSyncStageCraft.Ui.HumanActorsSection" && caller.Name == "DrawProperties");
         Assert.Contains(Plugin.ReferenceCallers(target => target.Type == HumanPuppetNamespace + "HumanGizmoController" && target.Name == "SetMode"),
@@ -1160,7 +991,6 @@ public sealed class ReleaseDebugSeparationTests
         Assert.DoesNotContain(Plugin.ReferenceCallers(target => target.Type == "RSyncStageCraft.Core.Furniture.FurnitureEditor" &&
                 target.Name is "NudgeAsync" or "SetLightAsync" or "SetActorTransformAsync"),
             caller => caller.Type.StartsWith("RSyncStageCraft.Ui.", StringComparison.Ordinal));
-        if (!DebugBuild()) return;
         const string humans = "RSyncStageCraft.Ui.HumanActorsSection";
         Assert.Contains(new MethodName(humans, "DrawProperties"), drawHistory);
         Assert.Contains(new MethodName(humans, "ObserveSelection"), observe);
@@ -1186,7 +1016,6 @@ public sealed class ReleaseDebugSeparationTests
         // UI 2 r2: the observation checks the target against this scene's desired actors (a removed target disarms).
         Assert.Contains(Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.ActorWindow" && target.Name == "NonHumanHere"),
             caller => caller.Type == "RSyncStageCraft.Ui.ActorWindow" && caller.Name == "ObserveSelection");
-        if (!DebugBuild()) return;
         Assert.Contains(Plugin.Callers(target => target.Type == confirmation && target.Name == "Draw"),
             caller => caller.Type == "RSyncStageCraft.Ui.HumanActorsSection" && caller.Name == "DrawProperties");
         Assert.Contains(Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.HumanActorsSection" && target.Name == "ObserveSelection"),
@@ -1198,23 +1027,20 @@ public sealed class ReleaseDebugSeparationTests
     }
 
     [Fact]
-    public void SaveAndListAreAllowedWhileConnectedButTheLocalTestSpawnIsNot()
+    public void SaveAndListAreAllowedWhileConnectedAndTheLocalTestSpawnIsGone()
     {
-        // UI 2 item 3: capture and list use the game-state checks only; the local test spawn keeps the server-session refusal.
-        if (!DebugBuild()) return;
-        Assert.Equal(new[] { new MethodName(Hv5RunType, "SpawnSceneExit") },
-            Plugin.Callers(target => target.Type == Hv5RunType && target.Name == "SceneExit").Distinct().ToArray());
+        // UI 2 item 3: capture and list use the game-state checks only. Candidate P: the local test spawn and its
+        // server-session refusal are gone with the developer commands.
+        Assert.False(Plugin.HasMethod(Hv5RunType, "SceneExit"));
+        Assert.False(Plugin.HasMethod(Hv5RunType, "SpawnSceneExit"));
         var capture = Plugin.Callers(target => target.Type == Hv5RunType && target.Name == "CaptureSceneExit").ToArray();
         Assert.Contains(capture, caller => caller.Type == Hv5RunType && caller.Name == "Run");
         Assert.Contains(capture, caller => caller.Type == Hv5RunType && caller.Name == "ReadOnFramework");
-        Assert.Contains(Plugin.Callers(target => target.Type == Hv5RunType && target.Name == "SpawnSceneExit"),
-            caller => caller.Type == Hv5RunType && caller.Name == "Run");
     }
 
     [Fact]
     public void TheHumanActorsUiSendsOnlyThroughTheHv6RunAndReadsNoGameOrProvider()
     {
-        if (!DebugBuild()) return;
         static bool InUi(MethodName caller) =>
             I1UiTypes.Any(type => caller.Type.StartsWith(type, StringComparison.Ordinal)) ||
             caller.Type.StartsWith("RSyncStageCraft.Ui.ActorWindow", StringComparison.Ordinal) ||
@@ -1248,7 +1074,6 @@ public sealed class ReleaseDebugSeparationTests
     public void TheActorsPlaceIsGuardedBeforeItsCreateByTheHostsCachedState()
     {
         // I1 r1: the Actors tab's create is sent only through the guard, which refuses with the cached reason first.
-        if (!DebugBuild()) return;
         const string guard = HumanPuppetNamespace + "HumanPlaceGuard";
         static bool InPlaceLook(MethodName caller) =>
             caller.Type.StartsWith(Hv6RunType + "+<PlaceLookAsync>", StringComparison.Ordinal) ||
@@ -1271,7 +1096,6 @@ public sealed class ReleaseDebugSeparationTests
     {
         // I1 r1: Save as human look and Upload entry are the queued capture and upload steps (their own checks run again there).
         // UI 1: they live in the human-look controls, separated from the removed test panel.
-        if (!DebugBuild()) return;
         const string controls = "RSyncStageCraft.Ui.HumanLookControls";
         const string window = "RSyncStageCraft.Ui.AppearanceWindow";
         Assert.Contains(Plugin.Callers(target => target.Type == controls && target.Name == "Draw"),
@@ -1299,7 +1123,6 @@ public sealed class ReleaseDebugSeparationTests
     public void UploadAndPublishRunsOnlyInItsOwnStepAndNeverPlacesUnpublishesOrDeletes()
     {
         // Upload & Publish: the combined action is the run's own step; the standalone upload step stays and never publishes.
-        if (!DebugBuild()) return;
         static bool In(MethodName caller, string method) =>
             caller.Type.StartsWith(Hv6RunType + "+<" + method + ">", StringComparison.Ordinal) ||
             caller.Type.StartsWith(Hv6RunType, StringComparison.Ordinal) && caller.Name.StartsWith("<" + method + ">", StringComparison.Ordinal);
@@ -1317,7 +1140,7 @@ public sealed class ReleaseDebugSeparationTests
     }
 
     [Fact]
-    public void TheDebugTestPanelIsGoneAndTheHumanLookControlsAndTheirStateAreAbsentFromRelease()
+    public void TheDebugTestPanelIsGoneAndTheHumanLookControlsAndTheirStateAreInBothBuilds()
     {
         // UI 1: the test panel (role selector, share and local-simulation buttons, report and event list) is removed from both builds.
         Assert.False(Plugin.HasType("RSyncStageCraft.Ui.AppearanceDebugPanel"));
@@ -1325,23 +1148,25 @@ public sealed class ReleaseDebugSeparationTests
         foreach (var text in new[] { "Human appearance test (Debug)", "Copy test report", "Receiver (B)", "Owner (A)", "Share entry", "Place shared actor",
                      "Unshare entry", "Spawn saved look locally", "Spawn at test scale", "Recent test events", "Local simulation (disconnected)" })
             Assert.False(Plugin.UserStrings.Contains(text), text);
+        // Candidate P: the controls and the runner's status channel are product code in both builds.
         foreach (var type in new[] { "HumanLookControls", "AppearanceDebugState", "AppearanceDebugSnapshot", "AppearanceDebugEntry", "AppearanceDebugLine" })
-            Assert.Equal(Debug, Plugin.HasType("RSyncStageCraft.Ui." + type));
-        Assert.Equal(Debug, Plugin.HasField("RSyncStageCraft.Ui.AppearanceWindow", "humanLooks"));
-        Assert.Equal(Debug, Plugin.HasMethod("RSyncStageCraft.PluginConnection", "get_HumanAppearanceDebug"));
-        // The runner's state keeps its report text (no UI offers it any more).
-        Assert.Equal(Debug, Plugin.UserStrings.Contains("RSC human appearance test (Debug)\n"));
+            Assert.True(Plugin.HasType("RSyncStageCraft.Ui." + type), type);
+        Assert.True(Plugin.HasField("RSyncStageCraft.Ui.AppearanceWindow", "humanLooks"));
+        Assert.True(Plugin.HasMethod("RSyncStageCraft.PluginConnection", "get_HumanAppearanceDebug"));
+        // The runner's state keeps its report text (no UI offers it any more), without the old "(Debug)" header.
+        Assert.Contains("RSC human appearance report\n", Plugin.UserStrings);
+        Assert.DoesNotContain("RSC human appearance test (Debug)\n", Plugin.UserStrings);
     }
 
     [Fact]
-    public void AppearanceButtonsUseTheConsoleQueueAndNeverCallProvidersOrNativeSpawns()
+    public void AppearanceButtonsUseTheStepQueueAndNeverCallProvidersOrNativeSpawns()
     {
-        if (!DebugBuild()) return;
         const string panel = "RSyncStageCraft.Ui.HumanLookControls";
+        // Candidate P: the console command is gone, so the controls are the only callers of the step queue.
+        Assert.False(Plugin.HasMethod(Hv5RunType, "OnCommand"));
         var callers = Plugin.Callers(target => target.Type == Hv5RunType && target.Name == "RequestStep").ToArray();
-        Assert.Contains(callers, caller => caller.Type == Hv5RunType && caller.Name == "OnCommand");
-        Assert.Contains(callers, caller => caller.Type == panel);
-        Assert.All(callers, caller => Assert.True(caller.Type == panel || caller.Type == Hv5RunType && caller.Name == "OnCommand"));
+        Assert.NotEmpty(callers);
+        Assert.All(callers, caller => Assert.Equal(panel, caller.Type));
         Assert.Contains(Plugin.Callers(target => target.Type == panel && target.Name == "Draw"),
             caller => caller.Type == "RSyncStageCraft.Ui.AppearanceWindow" && caller.Name == "Draw");
         var calls = Plugin.CalledBy(caller => caller.Type == panel).ToArray();

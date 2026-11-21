@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using RSyncStageCraft.Core.Actors.Humans;
 using RSyncStageCraft.Core.Appearance;
 
@@ -213,4 +212,3 @@ public sealed class HumanSkeletonDiagnosticTests
         }
     }
 }
-#endif

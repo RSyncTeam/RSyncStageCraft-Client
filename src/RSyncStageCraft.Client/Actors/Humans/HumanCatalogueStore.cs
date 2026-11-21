@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Buffers;
 using System.Security.Cryptography;
 using RSyncStageCraft.Core.Appearance;
@@ -33,7 +32,7 @@ public sealed record HumanCatalogueListing(
 public sealed record HumanCatalogueList(IReadOnlyList<HumanCatalogueListing> Entries, int UnreadableEntries, int OrphanFiles, long UsedBytes, long LimitBytes);
 
 /// <summary>
-/// HV-5 M1 (Debug only): the local catalogue store. It is not the disposable
+/// HV-5 M1: the local catalogue store. It is not the disposable
 /// appearance cache and shares nothing with it.
 /// <list type="bullet">
 /// <item><c>blobs/&lt;sha-256&gt;.blob</c>: raw copies of the owner's mod
@@ -504,4 +503,3 @@ public sealed class HumanCatalogueStore
         }
     }
 }
-#endif

@@ -1,10 +1,9 @@
-#if RSC_DEVELOPMENT
 using RSyncStageCraft.Core.Appearance;
 
 namespace RSyncStageCraft.Core.Actors.Humans;
 
 /// <summary>
-/// SK-1 (Debug only): what a phase-2 skeleton halt hands its diagnostic, on
+/// SK-1: what a phase-2 skeleton halt hands its diagnostic, on
 /// the game thread, while the actor still exists and before the halt's
 /// cleanup. <c>OwnershipLost</c> runs the baseline's ownership checks again
 /// (null while the actor is still provably RSC's); the diagnostic calls it
@@ -21,7 +20,7 @@ public sealed record HumanSkeletonDiagnosticTarget(nint Address, int GlobalIndex
 public readonly record struct HumanSkeletonDiagnosticIdentity(int GlobalIndex, ulong GameObjectId, uint EntityId);
 
 /// <summary>
-/// SK-1 (Debug only): the diagnostic's reads, each read only and memory only.
+/// SK-1: the diagnostic's reads, each read only and memory only.
 /// <c>LocalPlayer</c> reads the object table only (never through an address);
 /// <c>Identity</c> reads the object at an address the caller has just seen in
 /// the table; the skeleton reads dereference the address they are given.
@@ -45,7 +44,7 @@ public interface IHumanSkeletonDiagnosticReads
 }
 
 /// <summary>
-/// SK-1 (Debug only): pure text for the skeleton diagnostic line. For each
+/// SK-1: pure text for the skeleton diagnostic line. For each
 /// partial, by index, it names the resource the actor and the player loaded,
 /// as the existing classifier describes the game path(s) the loaded file
 /// serves in Penumbra's per-object map, with its kind (vanilla, redirected or
@@ -243,4 +242,3 @@ public static class HumanSkeletonDiagnostic
     private static string Count(IReadOnlyList<string?>? files) =>
         files is null ? "not read" : files.Count.ToString(System.Globalization.CultureInfo.InvariantCulture);
 }
-#endif

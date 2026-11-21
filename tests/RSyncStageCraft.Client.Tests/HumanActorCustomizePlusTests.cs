@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Text.Json;
 using RSyncStageCraft.Core.Actors.Humans;
 
@@ -960,4 +959,3 @@ public sealed class FakeHumanActorCustomizePlus : IHumanActorCustomizePlus
         return resolved.Name;
     }
 }
-#endif

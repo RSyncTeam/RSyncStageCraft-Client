@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility.Raii;
@@ -12,7 +11,7 @@ using RSyncStageCraft.Core.Protocol;
 namespace RSyncStageCraft.Ui;
 
 /// <summary>
-/// I1 (Debug only): shared human actors in the Actors tab. UI 1: the Actors
+/// I1: shared human actors in the Actors tab. UI 1: the Actors
 /// tab composes these parts itself (human rows first in its one Actors here
 /// list, the selected human's properties, then Human actors). The steps and
 /// sends are unchanged. Place one of the
@@ -404,4 +403,3 @@ internal sealed class HumanActorsSection
         }, TaskScheduler.Default);
     }
 }
-#endif

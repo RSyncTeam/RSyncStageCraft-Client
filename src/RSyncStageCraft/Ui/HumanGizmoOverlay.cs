@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Bindings.ImGuizmo;
@@ -10,7 +9,7 @@ using RSyncStageCraft.Core.Furniture;
 namespace RSyncStageCraft.Ui;
 
 /// <summary>
-/// I1 (Debug only): the Move and Rotate gizmo on the owner's selected shared
+/// I1: the Move and Rotate gizmo on the owner's selected shared
 /// human, over the game view, with the same camera reads and ImGuizmo binding
 /// as <see cref="FurnitureGizmoOverlay"/>. It never touches a game object:
 /// it reports the drag to <see cref="HumanGizmoController"/>, which sends one
@@ -121,4 +120,3 @@ internal sealed class HumanGizmoOverlay
         gizmo.Cancel(reason);
     }
 }
-#endif

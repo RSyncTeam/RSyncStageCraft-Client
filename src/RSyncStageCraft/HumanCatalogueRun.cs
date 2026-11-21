@@ -1,8 +1,6 @@
-#if RSC_DEVELOPMENT
 using System.Diagnostics;
 using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.ClientState.Objects.Enums;
-using Dalamud.Game.Command;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using RSyncStageCraft.Adapters;
@@ -14,9 +12,10 @@ using RSyncStageCraft.Ui;
 namespace RSyncStageCraft;
 
 /// <summary>
-/// HV-5 M1 only: the local human catalogue's capture and listing. It exists
-/// only in a Debug build (RSC_DEVELOPMENT) loaded as a dev plugin, and its
-/// triggers are the command console and the Debug controls in Appearances.
+/// The human looks' composition root: the local catalogue's capture and
+/// listing, and the shared human run (HV-6), which is also the shared human
+/// host. Its only trigger is the Appearances tab, through
+/// <see cref="RequestStep"/>; there is no console command.
 /// <list type="bullet">
 /// <item><c>capture &lt;label&gt;</c>: reads the owner's own character, read
 /// only (capture reads C1 to C7 and C9), stores its files and one immutable
@@ -28,29 +27,20 @@ namespace RSyncStageCraft;
 /// stored in a new entry of format <c>hv5-local-2</c>.</item>
 /// <item><c>list</c>: the catalogue's entries, by label and short id, with
 /// counts, completeness and versions; no path.</item>
-/// <item>HV-5 M2: <c>spawn &lt;label&gt;</c>, <c>spawn-test-scale &lt;label&gt;</c>, <c>remove</c> and
-/// <c>status</c>, run by <see cref="HumanCatalogueSpawnRun"/>: one actor from
-/// one entry, which is read and never modified.</item>
-/// <item>HV-6: <c>share</c>, <c>unshare</c>, <c>place-shared</c>,
-/// <c>move-shared</c>, <c>remove-shared</c> and <c>shared-status</c>, run by
-/// <see cref="HumanSharedActorRun"/>, which is also the shared human host.
-/// They are routed before HV-5's scene rule: HV-6 needs the server session
-/// that HV-5 refuses, and keeps its own GPose, cutscene, loading-screen and
-/// other-actor checks.</item>
+/// <item>HV-6: the shared steps, run by <see cref="HumanSharedActorRun"/>.
+/// They are routed before the capture's checks: HV-6 keeps its own GPose,
+/// cutscene, loading-screen and actor-limit checks.</item>
 /// </list>
 /// Capture writes nothing to the game; nothing is uploaded, exported or
-/// synchronized. The reads run on the framework thread, one framework call
-/// each; hashing and copying run off it. At load the retention journal is
+/// synchronized by it. The reads run on the framework thread, one framework
+/// call each; hashing and copying run off it. At load the retention journal is
 /// read, with the same-process marker: either, for this game process, refuses
-/// spawn and capture until the game restarts; a journal of an earlier process
-/// is cleared. Unload, the capture's step included, stays within one 5-second
-/// bound.
+/// capture and shared drawing until the game restarts; a journal of an earlier
+/// process is cleared. Unload, the capture's step included, stays within one
+/// 5-second bound.
 /// </summary>
 internal sealed class HumanCatalogueRun
 {
-    /// <summary>Not a game command; registered only here, with no help listing.</summary>
-    internal const string Command = "/rschv5";
-
     internal const string LogPrefix = "RSC HV-5 ";
 
     internal const string CatalogueFolder = "hv5-catalogue";
@@ -60,12 +50,10 @@ internal sealed class HumanCatalogueRun
     private static readonly string[] PluginNames = ["Penumbra", "Glamourer", "CustomizePlus"];
 
     private readonly IDalamudPluginInterface pluginInterface;
-    private readonly ICommandManager commands;
     private readonly IFramework framework;
     private readonly IClientState clientState;
     private readonly ICondition condition;
     private readonly IObjectTable objects;
-    private readonly Func<bool> serverSessionPossible;
     private readonly Action<string> log;
     private readonly string catalogueRoot;
     private readonly DalamudAppearanceIpc appearance;
@@ -73,15 +61,10 @@ internal sealed class HumanCatalogueRun
     private readonly HumanActorPenumbraIpc penumbra;
     private readonly HumanActorGlamourerIpc glamourer;
     private readonly HumanActorCustomizePlusIpc customizePlus;
-    private readonly Func<int> otherRscActors;
-    // Coexistence (HV-6 only): RSC's other Debug puppets (T3-1, HV-1 to HV-4), which a shared human still never shares a scene with.
-    private readonly Func<int> otherPuppets;
     // Coexistence (HV-6 only): the creature host's current places, counted as that host admits against them (owned plus unresolved).
     private readonly Func<int> creaturePlaces;
-    private readonly HumanCatalogueSpawnRun spawn;
     private readonly HumanSharedActorRun? shared;
     private readonly string? journalRefusal;
-    private readonly bool commandAdded;
     private readonly object gate = new();
     private readonly CancellationTokenSource stopping = new();
     private string? pending;
@@ -93,7 +76,6 @@ internal sealed class HumanCatalogueRun
 
     internal HumanCatalogueRun(
         IDalamudPluginInterface pluginInterface,
-        ICommandManager commands,
         IFramework framework,
         IClientState clientState,
         ICondition condition,
@@ -101,22 +83,15 @@ internal sealed class HumanCatalogueRun
         IDataManager data,
         IPlayerState playerState,
         string configDirectory,
-        Func<int> otherRscActors,
-        Func<int> otherPuppets,
         Func<int> creaturePlaces,
-        Func<bool> serverSessionPossible,
         Action<string> log,
         HumanSharedServices? sharedServices = null)
     {
         this.pluginInterface = pluginInterface ?? throw new ArgumentNullException(nameof(pluginInterface));
-        this.commands = commands ?? throw new ArgumentNullException(nameof(commands));
         this.framework = framework ?? throw new ArgumentNullException(nameof(framework));
         this.clientState = clientState ?? throw new ArgumentNullException(nameof(clientState));
         this.condition = condition ?? throw new ArgumentNullException(nameof(condition));
         this.objects = objects ?? throw new ArgumentNullException(nameof(objects));
-        this.serverSessionPossible = serverSessionPossible ?? throw new ArgumentNullException(nameof(serverSessionPossible));
-        this.otherRscActors = otherRscActors ?? throw new ArgumentNullException(nameof(otherRscActors));
-        this.otherPuppets = otherPuppets ?? throw new ArgumentNullException(nameof(otherPuppets));
         this.creaturePlaces = creaturePlaces ?? throw new ArgumentNullException(nameof(creaturePlaces));
         ArgumentNullException.ThrowIfNull(log);
         this.log = line => { Debug.Record(line); log(line); };
@@ -144,8 +119,6 @@ internal sealed class HumanCatalogueRun
         glamourer = new HumanActorGlamourerIpc(pluginInterface, () => 0);
         // HV-5 M3: the capture's Customize+ reads only (the gate, the active profile and its content, the fingerprint); the generation is unused here.
         customizePlus = new HumanActorCustomizePlusIpc(pluginInterface, () => 0);
-        spawn = new HumanCatalogueSpawnRun(pluginInterface, framework, data, playerState, SpawnSceneExit, Store, CurrentVersions, catalogueRoot,
-            process, this.log);
         if (sharedServices is not null)
         {
             // HV-6's holds keep their own journal beside the catalogue; one kept by an earlier load of this process refuses HV-6's drawing too.
@@ -160,28 +133,13 @@ internal sealed class HumanCatalogueRun
             shared = new HumanSharedActorRun(pluginInterface, framework, data, playerState, SharedSceneExit, Store, CurrentVersions, sharedRoot, process,
                 sharedServices, this.log, sharedRefusal ?? journalRefusal, creaturePlaces);
         }
-        commandAdded = commands.AddHandler(Command, new CommandInfo(OnCommand)
-        {
-            HelpMessage = "Human appearance test step; also available in Appearances (Debug).",
-            ShowInHelp = false,
-        });
-        log(commandAdded
-            ? $"RSC HV-5 runner loaded. Human test controls: Appearances (Debug). Console steps: {Command} capture <label>, " +
-                $"{Command} capture <label> with-customize+, {Command} list, " +
-                $"{Command} spawn <label>, {Command} spawn-test-scale <label>, {Command} remove, {Command} status." +
-                (shared is null ? string.Empty
-                    : $" HV-6: {Command} share <label>, {Command} unshare <label>, {Command} place-shared <label> (each with an optional with-customize+), " +
-                      $"{Command} move-shared, {Command} remove-shared, {Command} shared-status.")
-            : "RSC HV-5 runner loaded without its console command; human test controls remain available in Appearances (Debug).");
+        log("RSC HV-5 runner loaded: human looks are available in Appearances." +
+            (shared is null ? " Shared humans are unavailable." : string.Empty));
         if (journalRefusal is not null)
             log("RSC HV-5: " + journalRefusal + ".");
-        // Last: the spawn runners' plugin-list subscriptions, so a constructor that throws leaves none behind.
-        spawn.Subscribe();
+        // Last: the shared run's plugin-list subscription, so a constructor that throws leaves none behind.
         shared?.Subscribe();
     }
-
-    /// <summary>HV-5's and HV-6's actors (each at most 1); read by the T3-1 and HV-1 to HV-4 runners' scene checks.</summary>
-    internal int LiveCount => spawn.LiveCount + (shared?.LiveCount ?? 0);
 
     /// <summary>HV-6's shared human host, ticked by the connection with the desired shared humans; null when HV-6 is not composed.</summary>
     internal IHumanActorHostPort? SharedHost => shared;
@@ -189,7 +147,7 @@ internal sealed class HumanCatalogueRun
     /// <summary>I1: the same HV-6 run, for the Actors tab's senders and its status snapshot; null when HV-6 is not composed.</summary>
     internal HumanSharedActorRun? Shared => shared;
 
-    /// <summary>Game thread, every framework update: the pending step, if any, then the spawn's draw steps.</summary>
+    /// <summary>Game thread, every framework update: the pending step, if any, then the status when the UI asked for it.</summary>
     internal void Tick()
     {
         if (shutDown)
@@ -204,24 +162,18 @@ internal sealed class HumanCatalogueRun
         }
         if (step is not null)
             Run(step, stepRunning);
-        spawn.Tick();
         if (!Debug.TakeStatusRequest())
             return;
         bool pendingAction;
         lock (gate)
             pendingAction = pending is not null || running is { IsCompleted: false };
-        Debug.Publish(spawn.StatusText, shared?.StatusText ?? "Shared host unavailable.", spawn.StopReason, shared?.StopReason,
-            pendingAction || shared?.CommandRunning == true, spawn.Busy, shared?.Busy == true, shared is not null);
+        Debug.Publish(shared?.StatusText ?? "Shared host unavailable.", shared?.StopReason,
+            pendingAction || shared?.CommandRunning == true, shared?.Busy == true, shared is not null);
     }
 
-    /// <summary>Game thread: one step. <c>remove</c> and <c>status</c> always run; the others are refused while anything blocks them.</summary>
+    /// <summary>Game thread: one step, refused while anything blocks it.</summary>
     private void Run(string chosen, bool stepRunning)
     {
-        if (chosen is "remove" or "status")
-        {
-            spawn.Step(chosen);
-            return;
-        }
         // HV-6: before HV-5's scene rule (its own checks are in the run).
         if (shared is not null && HumanSharedCommand.TryParse(chosen, out _, out _) != HumanSharedStep.None)
         {
@@ -238,27 +190,15 @@ internal sealed class HumanCatalogueRun
             log($"RSC HV-5 refused: {journalRefusal}.");
             return;
         }
-        var spawnStep = HumanCatalogueSpawnCommand.TryParse(chosen, out _, out _);
-        if (HumanCatalogueCaptureCommand.TryParse(chosen, out _, out _) && (spawn.Busy || shared?.Busy == true))
+        if (HumanCatalogueCaptureCommand.TryParse(chosen, out _, out _) && shared?.Busy == true)
         {
             log("RSC HV-5 refused: a spawn is being prepared, an actor exists, or stored files are held; capture after the removal.");
             return;
         }
-        if (spawnStep && shared?.Busy == true)
-        {
-            log("RSC HV-5 refused: a shared human is followed or its files are held; spawn after it is gone.");
-            return;
-        }
-        // UI 2: capture and list are local and may run while connected (CaptureSceneExit); the local test spawn keeps
-        // the disconnected-only rule (SpawnSceneExit, through SceneExit).
-        if ((spawnStep ? SpawnSceneExit() : CaptureSceneExit()) is { } exit)
+        // UI 2: capture and list are local and may run while connected.
+        if (CaptureSceneExit() is { } exit)
         {
             log($"RSC HV-5 refused: {exit}.");
-            return;
-        }
-        if (spawnStep)
-        {
-            spawn.Step(chosen);
             return;
         }
         var token = stopping.Token;
@@ -270,26 +210,23 @@ internal sealed class HumanCatalogueRun
     }
 
     /// <summary>
-    /// Plugin unload: the command first, then any running step is cancelled.
+    /// Plugin unload: any running step is cancelled.
     /// Off the framework thread it is waited for within a bounded time; on
     /// the framework thread it is not waited for (its next read would need
     /// that thread), and it ends through the cancellation and the unloading
     /// checks. A cancelled copy leaves no partial file, an entry is written
     /// whole or not at all, and nothing is logged once unloading has begun.
-    /// First HV-5 M2's spawn is unloaded (<see cref="HumanCatalogueSpawnRun.Shutdown"/>), then the step is waited for with what is left of the one 5 s bound.
+    /// First the shared run is unloaded, then the step is waited for with what is left of the one 5 s bound.
     /// </summary>
     internal void Shutdown()
     {
         if (shutDown)
             return;
         shutDown = true;
-        if (commandAdded)
-            commands.RemoveHandler(Command);
         stopping.Cancel();
-        // One bound for the whole unload: the spawn's cleanup first (it changes the game), then the capture's step with what is left.
+        // One bound for the whole unload: the shared run's cleanup first (it changes the game), then the capture's step with what is left.
         var clock = Stopwatch.StartNew();
         TimeSpan Remaining() => UnloadWait - clock.Elapsed;
-        spawn.Shutdown(Remaining);
         shared?.Shutdown(Remaining);
         Task? task;
         lock (gate)
@@ -309,26 +246,22 @@ internal sealed class HumanCatalogueRun
         }
     }
 
-    private void OnCommand(string command, string arguments)
-        => RequestStep(arguments);
-
-    /// <summary>Both UI and console queue one operation for the existing framework-thread dispatcher.</summary>
+    /// <summary>The UI queues one operation for the existing framework-thread dispatcher.</summary>
     internal void RequestStep(string arguments)
     {
         if (shutDown)
             return;
         var text = arguments.Trim();
         string step;
-        if (text is "list" or "remove" or "status")
+        if (text is "list")
             step = text;
-        else if (HumanCatalogueCaptureCommand.TryParse(text, out _, out _) || HumanCatalogueSpawnCommand.TryParse(text, out _, out _))
+        else if (HumanCatalogueCaptureCommand.TryParse(text, out _, out _))
             step = text;
         else if (shared is not null && HumanSharedCommand.TryParse(text, out _, out _) != HumanSharedStep.None)
             step = text;
         else
         {
-            log($"RSC HV-5 unknown step; use {Command} capture <label>, {Command} capture <label> with-customize+, {Command} list, {Command} spawn <label>, " +
-                $"{Command} spawn-test-scale <label>, {Command} remove, or {Command} status.");
+            log("RSC HV-5 unknown step.");
             return;
         }
         lock (gate)
@@ -480,7 +413,7 @@ internal sealed class HumanCatalogueRun
             // The player's own skeleton summary, as T3-1 reads it, without its
             // hash of the resource file name (which can be a local path): bone
             // counts and hashes of the names, parents and reference pose only.
-            var summary = HumanPuppetNativeBackend.SkeletonSummary(player.Address, "player")
+            var summary = HumanSkeletonNative.SkeletonSummary(player.Address, "player")
                 .Select(fact => (fact.Key.StartsWith("player ", StringComparison.Ordinal) ? fact.Key["player ".Length..] : fact.Key) + ": " +
                     HumanCatalogueEntryCodec.WithoutFileHash(fact.Value))
                 .ToList();
@@ -490,7 +423,7 @@ internal sealed class HumanCatalogueRun
             if (withProfile)
             {
                 // D2 and D-M3-2: the active normal profile on this object, and only its content; the bone names classify it and are dropped.
-                var bones = HumanPuppetNativeBackend.SkeletonBoneNames(player.Address);
+                var bones = HumanSkeletonNative.SkeletonBoneNames(player.Address);
                 if (!locator.IsStill(player))
                     return HumanCatalogueReadResult.Refused(changed);
                 var (profileRead, refusal) = HumanCatalogueProfileReader.Read(customizePlus, player.ObjectIndex, bones, summary);
@@ -540,42 +473,14 @@ internal sealed class HumanCatalogueRun
         return new HumanCatalogueProcess(process.Id, process.StartTime.ToUniversalTime().Ticks);
     }
 
-    /// <summary>HV-5 M2: a capture's scene checks, and no other RSC actor or puppet. Total.</summary>
-    private string? SpawnSceneExit()
-    {
-        if (SceneExit() is { } exit)
-            return exit;
-        try
-        {
-            return otherRscActors() + (shared?.LiveCount ?? 0) != 0 ? "another RSC actor or puppet is in the scene" : null;
-        }
-        catch (Exception exception)
-        {
-            return $"the scene could not be read ({exception.GetType().Name})";
-        }
-    }
-
     /// <summary>
     /// HV-6: the game-state checks (logged in, no GPose, cutscene or loading
-    /// screen) and no other RSC Debug puppet, HV-5's included. Unlike
-    /// <see cref="SceneExit"/>, a server session is required rather than refused.
+    /// screen). A server session is required by the run itself.
     /// Coexistence: creatures are not counted here, so a drawn human is never
     /// dropped for one; they share the actor limit through the creature
     /// places given to the HV-6 run, which only a new human is checked against.
     /// </summary>
-    private string? SharedSceneExit()
-    {
-        if (GameStateExit() is { } exit)
-            return exit;
-        try
-        {
-            return otherPuppets() + spawn.LiveCount != 0 ? "another RSC actor or puppet is in the scene" : null;
-        }
-        catch (Exception exception)
-        {
-            return $"the scene could not be read ({exception.GetType().Name})";
-        }
-    }
+    private string? SharedSceneExit() => GameStateExit();
 
     /// <summary>
     /// UI 2: the local capture's and list's scene checks. The game-state checks
@@ -586,21 +491,6 @@ internal sealed class HumanCatalogueRun
     /// stay local: nothing is uploaded or published. Total.
     /// </summary>
     private string? CaptureSceneExit() => GameStateExit();
-
-    /// <summary>Null while the local test spawn may run (with <see cref="SpawnSceneExit"/>); otherwise why not. Total.</summary>
-    private string? SceneExit()
-    {
-        if (GameStateExit() is { } exit)
-            return exit;
-        try
-        {
-            return serverSessionPossible() ? "an RSC server session is active or may start" : null;
-        }
-        catch (Exception exception)
-        {
-            return $"the scene could not be read ({exception.GetType().Name})";
-        }
-    }
 
     /// <summary>Logged in, and no GPose, cutscene or loading screen. Total.</summary>
     private string? GameStateExit()
@@ -624,4 +514,3 @@ internal sealed class HumanCatalogueRun
         }
     }
 }
-#endif

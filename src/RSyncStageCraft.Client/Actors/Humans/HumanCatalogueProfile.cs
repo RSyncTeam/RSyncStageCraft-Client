@@ -1,11 +1,10 @@
-#if RSC_DEVELOPMENT
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
 
 namespace RSyncStageCraft.Core.Actors.Humans;
 
-// HV-5 M3 (Debug only): the owner-approved Customize+ profile of a catalogue
+// HV-5 M3: the owner-approved Customize+ profile of a catalogue
 // entry (owner decision D2: the normal profile active on the owner's own
 // character at capture, read only with the explicit `with-customize+` flag).
 // Nothing here names a profile, a template, a character or a world: the
@@ -14,7 +13,7 @@ namespace RSyncStageCraft.Core.Actors.Humans;
 
 /// <summary>
 /// The capture's Customize+ reads (IPC API 6.4, by label), read only, on the
-/// game thread. The only implementation is the plugin's Debug-only adapter.
+/// game thread. The only implementation is the plugin's adapter.
 /// The profile content is read only for the id the active-profile read just
 /// returned (owner decision D-M3-2); no member takes an id.
 /// </summary>
@@ -401,4 +400,3 @@ public static class HumanCatalogueProfileReader
         return (new HumanCatalogueProfileRead(canonical, HumanCatalogueEntry.HashOf(canonical), counts, answer.IdTag!), null);
     }
 }
-#endif

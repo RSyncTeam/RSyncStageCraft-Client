@@ -23,10 +23,8 @@ internal sealed class PluginUi : IDisposable
     private readonly ActorWindow actorWindow;
     private readonly FurnitureWindow furnitureWindow;
     private readonly FurnitureGizmoOverlay gizmoOverlay;
-#if RSC_DEVELOPMENT
-    // I1: the human actors' gizmo (Debug only).
+    // I1: the human actors' gizmo.
     private readonly HumanGizmoOverlay humanGizmoOverlay;
-#endif
     private readonly FurnitureLoadingIndicator loadingIndicator;
     private readonly DependencyChangeRefreshGate dependencyChanges;
     private readonly PluginConnection connection;
@@ -60,7 +58,6 @@ internal sealed class PluginUi : IDisposable
             observations,
             () => DalamudOptionalHostMetadataProbe.Observe(pluginInterface),
             log);
-#if RSC_DEVELOPMENT
         // I1: clearing the selection (leaving the tab, closing) clears the human's too.
         navigation = new MainWindowNavigation(objectId =>
         {
@@ -68,9 +65,6 @@ internal sealed class PluginUi : IDisposable
             if (objectId is null)
                 connection.HumanGizmo?.Select(null);
         });
-#else
-        navigation = new MainWindowNavigation(connection.Gizmo.Select);
-#endif
         // UI 2: Scene here draws the furniture and actor tabs' own editors.
         furnitureWindow = new FurnitureWindow(connection, new FurnitureIcons(textures), location, pose);
         actorWindow = new ActorWindow(connection, location, pose);
@@ -82,18 +76,9 @@ internal sealed class PluginUi : IDisposable
             new SceneHereTab(connection, location, navigation, furnitureWindow, actorWindow),
             furnitureWindow,
             actorWindow,
-            new AppearanceWindow(connection, () =>
-            {
-                // The buttons follow the last plugin status observation
-                // (refreshed on open, on plugin changes and on request).
-                if (!status.HasObservation)
-                    status.Refresh();
-                return AppearanceGate.From(status.Dependencies);
-            }, log));
+            new AppearanceWindow(connection, log));
         gizmoOverlay = new FurnitureGizmoOverlay(connection, () => navigation.GizmoVisible(mainWindow.IsOpen));
-#if RSC_DEVELOPMENT
         humanGizmoOverlay = new HumanGizmoOverlay(connection, () => navigation.HumanGizmoVisible(mainWindow.IsOpen));
-#endif
         loadingIndicator = new FurnitureLoadingIndicator(connection, location);
         dependencyChanges = new DependencyChangeRefreshGate(observations);
         windows.AddWindow(mainWindow);
@@ -159,7 +144,6 @@ internal sealed class PluginUi : IDisposable
             // The overlay must never take the plugin's windows down with it.
             connection.Gizmo.Cancel("The gizmo hit an error; the move was discarded.");
         }
-#if RSC_DEVELOPMENT
         try
         {
             humanGizmoOverlay.Draw();
@@ -169,7 +153,6 @@ internal sealed class PluginUi : IDisposable
             // Never take the plugin's windows down; a drag in progress is discarded (nothing is sent).
             humanGizmoOverlay.Cancel("The gizmo hit an error; the move was discarded.");
         }
-#endif
         try
         {
             loadingIndicator.Draw();

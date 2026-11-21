@@ -167,7 +167,7 @@ public sealed class GameAppearanceCaptureReader : IAppearanceCaptureReader
                 resources.Add(new AppearanceResourceEntry(actual, gamePaths.ToArray()));
             }
             return new(AppearanceReadStatus.Ok, new AppearanceCaptureRead(
-                AppearanceCaptureSource.CurrentCharacter, state, resources, null, modDirectory, player, CharacterRace: race));
+                AppearanceCaptureSource.CurrentCharacter, state, resources, modDirectory, player, CharacterRace: race));
         }, ValidateGlamourerData, cancellationToken);
 
     /// <summary>Non-empty, within the limit, and exactly the canonical Base64 encoding of its bytes.</summary>

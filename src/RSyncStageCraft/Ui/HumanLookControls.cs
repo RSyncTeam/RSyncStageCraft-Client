@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility.Raii;
@@ -99,10 +98,8 @@ internal sealed class HumanLookControls
     // Useful errors kept from the removed panel: a latched stop, and the last refusal or failure the runner logged.
     private static void DrawProblems(AppearanceDebugSnapshot view)
     {
-        foreach (var stop in new[] { view.SharedStop, view.LocalStop })
+        if (view.SharedStop is { } stop)
         {
-            if (stop is null)
-                continue;
             ImGui.PushTextWrapPos(0f);
             ImGui.TextColored(Bad, "Human actors are stopped on this client: " + stop);
             ImGui.PopTextWrapPos();
@@ -132,7 +129,7 @@ internal sealed class HumanLookControls
         ImGui.TextDisabled(lookProfile ? ProfileDisclosure : SaveWithoutProfileNote);
         ImGui.PopTextWrapPos();
         // The runner keeps its own checks (game state, no human shown or prepared, no held files, the player re-checked).
-        var saveBlock = view.LocalBusy || view.SharedBusy ? SaveNeedsIdle
+        var saveBlock = view.SharedBusy ? SaveNeedsIdle
             : !validLook ? lookRefusal ?? "Choose a valid label."
             : null;
         using (ImRaii.Disabled(view.ActionPending || saveBlock is not null))
@@ -204,4 +201,3 @@ internal sealed class HumanLookControls
         ImGui.PopTextWrapPos();
     }
 }
-#endif

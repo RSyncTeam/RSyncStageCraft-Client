@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using RSyncStageCraft.Ui;
 
 namespace RSyncStageCraft.Tests;
@@ -35,8 +34,7 @@ public sealed class AppearanceDebugStateTests
     public void TheReportIncludesTheActualLatchedReasonEvenWithoutItsEarlierLog()
     {
         var state = new AppearanceDebugState();
-        state.Publish("None", "not drawn: 1", null, "placement: the placement did not read back",
-            false, false, false, true);
+        state.Publish("not drawn: 1", "placement: the placement did not read back", false, false, true);
         var report = AppearanceDebugState.Report(state.Snapshot(), "SyncReady");
         Assert.Contains("Shared STOP: placement: the placement did not read back", report);
         Assert.Contains("Connection: SyncReady", report);
@@ -88,4 +86,3 @@ public sealed class AppearanceDebugStateTests
         Assert.Equal("first event", Assert.Single(next.Lines).Text);
     }
 }
-#endif

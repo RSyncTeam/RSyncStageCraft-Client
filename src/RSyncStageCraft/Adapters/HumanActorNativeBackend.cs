@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Numerics;
 using System.Text;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
@@ -13,7 +12,7 @@ using SceneObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.Object;
 namespace RSyncStageCraft.Adapters;
 
 /// <summary>
-/// HV-1 only (Debug build, dev plugin): the visible human actor's native
+/// HV-1: the visible human actor's native
 /// primitives through ClientStructs members resolved by Dalamud's resolver.
 /// No hooks, no RSC-owned signatures, no IPC and no object-kind write. Reads
 /// catch managed failures and return a value that fails closed. No member can
@@ -308,4 +307,3 @@ internal sealed unsafe class HumanActorNativeBackend : IHumanActorBackend
         return ((CharacterBase*)draw)->GetModelType() == CharacterBase.ModelType.Human;
     }
 }
-#endif

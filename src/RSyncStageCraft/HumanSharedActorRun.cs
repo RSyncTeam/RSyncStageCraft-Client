@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Numerics;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
@@ -31,11 +30,11 @@ internal sealed record HumanSharedServices(
     Func<long>? Session = null);
 
 /// <summary>
-/// HV-6 only: the shared human actor's connected host and its steps, a Debug
-/// build loaded as a dev plugin only (a Release build binds
-/// <see cref="UnavailableHumanActorHost"/>). It is composed by
-/// <see cref="HumanCatalogueRun"/>, whose <c>/rschv5</c> command routes HV-6's
-/// steps here.
+/// HV-6: the shared human actor's connected host and its steps, in both
+/// builds (<see cref="UnavailableHumanActorHost"/> is bound only when it
+/// could not be composed). It is composed by
+/// <see cref="HumanCatalogueRun"/>, whose step queue routes HV-6's steps
+/// here.
 /// <list type="bullet">
 /// <item>The host: given the desired shared humans on every framework update,
 /// it draws at most one, the first in object-id order whose scene is the
@@ -335,7 +334,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             Volatile.Write(ref hostStatus, built);
     }
 
-    /// <summary>Game thread: one HV-6 step, routed here by <c>/rschv5</c>.</summary>
+    /// <summary>Game thread: one HV-6 step, routed here by the catalogue run's step queue.</summary>
     internal void Step(string text)
     {
         if (shutDown)
@@ -647,7 +646,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             address => HumanCatalogueSkeletonSummary.BaseMismatch(entry.SkeletonSummary, ActorSkeleton(address)),
             address => HumanCatalogueSkeletonSummary.Mismatch(entry.SkeletonSummary, ActorSkeleton(address)),
             new HumanGlamourerPayload(entry.GlamourerState, HumanActorGlamourerStage.EquipmentAndCustomization, entry.GlamourerReference),
-            ready.Deformer, TestScale: false, new HumanCatalogueDeformerRecheck(entry, ReadNow, followed.Cancel.Token), HumanPuppetNativeBackend.HumanDrawObject,
+            ready.Deformer, TestScale: false, new HumanCatalogueDeformerRecheck(entry, ReadNow, followed.Cancel.Token), HumanSkeletonNative.HumanDrawObject,
             profile, PlacementOf(target),
             SkeletonDiagnostic: halted => HumanSkeletonDiagnostic.Collect(halted, entry.SkeletonSummary,
                 new HumanSkeletonDiagnosticRead(backend, penumbraIpc)),
@@ -1033,7 +1032,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     private (HumanActorPenumbraPackage? Package, string? Meta, string? Refusal) CurrentPackage() => session.CurrentPackage();
 
     private static IReadOnlyList<string> ActorSkeleton(nint address) =>
-        HumanCatalogueSkeletonSummary.Normalize(HumanPuppetNativeBackend.SkeletonSummary(address, "actor"), "actor");
+        HumanCatalogueSkeletonSummary.Normalize(HumanSkeletonNative.SkeletonSummary(address, "actor"), "actor");
 
     private void OnActivePluginsChanged(IActivePluginsChangedEventArgs args) => Interlocked.Increment(ref generation);
 
@@ -1043,4 +1042,3 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             log(LogPrefix + line);
     }
 }
-#endif

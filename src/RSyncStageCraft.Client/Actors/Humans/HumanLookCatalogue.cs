@@ -1,11 +1,10 @@
-#if RSC_DEVELOPMENT
 using RSyncStageCraft.Core.Appearance;
 using RSyncStageCraft.Core.Connection;
 using RSyncStageCraft.Core.Protocol;
 
 namespace RSyncStageCraft.Core.Actors.Humans;
 
-// I1 (Debug only): a human look is an own format-3 bundle in the normal
+// I1: a human look is an own format-3 bundle in the normal
 // appearance catalogue. Upload, Publish, Unpublish and Delete are four
 // separate operations, each one request kind; none combines another. Nothing
 // here touches the game, a provider or the local catalogue's files beyond
@@ -286,7 +285,7 @@ public enum HumanLookUploadPublishStatus
 public sealed record HumanLookUploadPublishOutcome(HumanLookUploadPublishStatus Status, ContentHash? BundleId, bool PublishSent, string Line);
 
 /// <summary>
-/// Upload &amp; Publish (Debug only): one action that runs the existing steps in
+/// Upload &amp; Publish: one action that runs the existing steps in
 /// order and stops at the first one that is not confirmed. The upload is
 /// <see cref="HumanLookCatalogue.UploadAsync"/> unchanged (it never publishes);
 /// then the catalogue is read to confirm the bundle is the signed-in account's
@@ -487,4 +486,3 @@ public class HumanLookSelection
         }
     }
 }
-#endif

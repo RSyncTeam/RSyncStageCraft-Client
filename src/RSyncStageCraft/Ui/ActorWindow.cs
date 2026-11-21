@@ -7,9 +7,7 @@ using RSyncStageCraft.Core.Connection;
 using RSyncStageCraft.Core.Furniture;
 using RSyncStageCraft.Core.Protocol;
 using RSyncStageCraft.Core.Receiver;
-#if RSC_DEVELOPMENT
 using RSyncStageCraft.Core.Actors.Humans;
-#endif
 
 namespace RSyncStageCraft.Ui;
 
@@ -68,10 +66,8 @@ internal sealed class ActorWindow
     private string? draftMessage;
     private volatile string? message;
     private int pending;
-#if RSC_DEVELOPMENT
-    // I1: shared human actors (Debug only).
+    // I1: shared human actors.
     private readonly HumanActorsSection humans;
-#endif
 
     internal ActorWindow(PluginConnection connection, Func<ClientPlace?> location, Func<PlayerPose?> pose)
     {
@@ -79,9 +75,7 @@ internal sealed class ActorWindow
         this.location = location;
         this.pose = pose;
         rows = connection.ActorCatalog.Entries.ToArray();
-#if RSC_DEVELOPMENT
         humans = new HumanActorsSection(connection, pose);
-#endif
     }
 
     /// <summary>Draws the tab's content. The main window handles scrolling over scrub fields.</summary>
@@ -89,19 +83,15 @@ internal sealed class ActorWindow
     {
         var connected = connection.Service.Status.IsConnected;
         var here = location()?.Scene;
-#if RSC_DEVELOPMENT
         humans.Begin();
-#endif
         DrawMessages();
 
         ImGui.Spacing();
         ImGui.Separator();
         DrawPlaced(connected, here);
-#if RSC_DEVELOPMENT
         ImGui.Spacing();
         ImGui.Separator();
         humans.DrawPlace(connected, here, CreaturesHere(here));
-#endif
         ImGui.Spacing();
         ImGui.Separator();
         // Initially collapsed (ImGui keeps it open or closed for the session once toggled).
@@ -120,15 +110,11 @@ internal sealed class ActorWindow
         var connected = connection.Service.Status.IsConnected;
         if (location()?.Scene is not { } place)
             return false;
-#if RSC_DEVELOPMENT
         // Scene here is drawn instead of this tab, so the human gizmo's pump runs here then (still once per frame).
         humans.Begin();
         IReadOnlyList<HumanActorState> humanRows = humans.Available ? humans.Here(place) : Array.Empty<HumanActorState>();
         humans.SyncSelection(humanRows);
         var anyHuman = humans.Selected(humanRows) is not null;
-#else
-        var anyHuman = false;
-#endif
         var placed = ActorsAt(place);
         if (!anyHuman && placed.All(actor => actor.ObjectId != connection.Gizmo.View.Selected))
         {
@@ -136,11 +122,7 @@ internal sealed class ActorWindow
             return false;
         }
         DrawMessages();
-#if RSC_DEVELOPMENT
         return DrawSelection(connected, place, placed, humanRows, pose());
-#else
-        return DrawSelection(connected, place, placed, pose());
-#endif
     }
 
     /// <summary>
@@ -160,9 +142,7 @@ internal sealed class ActorWindow
         // UI 3 r2: every frame, so an edit whose editor was not drawn (another tab, collapsed Details, closed, locked) is discarded too.
         if (edits.Observe(EditControls.ContextOf(connection, NonHumanStateHere(selected, scene), scene)))
             draft.Reset();
-#if RSC_DEVELOPMENT
         humans.ObserveSelection(scene);
-#endif
     }
 
     /// <summary>UI 3 r1: unload drops an unfinished field edit; nothing is sent.</summary>
@@ -170,9 +150,7 @@ internal sealed class ActorWindow
     {
         edits.Close();
         draft.Reset();
-#if RSC_DEVELOPMENT
         humans.DiscardEdits();
-#endif
     }
 
     private ActorState? NonHumanStateHere(RscObjectId? objectId, SceneLocation? scene) =>
@@ -192,9 +170,7 @@ internal sealed class ActorWindow
             ImGui.TextDisabled("Sending...");
         if (message is { } text)
             ImGui.TextWrapped(text);
-#if RSC_DEVELOPMENT
         humans.DrawStatus();
-#endif
     }
 
     private ActorState[] ActorsAt(SceneLocation place) => connection.Runtime.DesiredLocalObjects()
@@ -209,11 +185,9 @@ internal sealed class ActorWindow
         ActorStatusDots.ReportFor(connection.Objects.Actors?.Unsupported, actor.ObjectId),
         ActorNotices.Hidden(connection.CurrentSuppression));
 
-#if RSC_DEVELOPMENT
     /// <summary>I1: the creatures at this place, for the coexistence checks (the shared limit of actors).</summary>
     private int CreaturesHere(SceneLocation? here) =>
         here is not { } place ? 0 : connection.Runtime.DesiredLocalObjects().OfType<ActorState>().Count(actor => actor.Location == place);
-#endif
 
     // ---- Catalogue -------------------------------------------------------
 
@@ -293,11 +267,9 @@ internal sealed class ActorWindow
 
         var blocked = PlaceBlock.Reason(connected, here is not null && pose() is not null, null,
             connection.Gizmo.View.CanEdit);
-#if RSC_DEVELOPMENT
         // Coexistence: with a human here, humans and creatures share the actor limit; nothing is sent when it is full (the server refuses it anyway).
         var coexistence = blocked is null ? HumanCoexistence.CreaturePlaceRefusal(humans.Here(here).Count, CreaturesHere(here)) : null;
         blocked ??= coexistence;
-#endif
         using (ImRaii.Disabled(blocked is not null))
         {
             if (ImGui.Button("Place actor here"))
@@ -310,10 +282,8 @@ internal sealed class ActorWindow
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(blocked ??
                 $"Where you stand, facing your way, at scale 1. At most {ActorCapacityPolicy.ActiveMaximumActorsPerScene} actors per scene.");
-#if RSC_DEVELOPMENT
         if (coexistence is not null)
             ImGui.TextColored(Waiting, coexistence);
-#endif
     }
 
     // ---- Placed actors and properties ------------------------------------
@@ -328,15 +298,11 @@ internal sealed class ActorWindow
         }
 
         var placed = ActorsAt(place);
-#if RSC_DEVELOPMENT
         var humansHere = humans.Here(here);
         // Rows and the selected human only with the human host composed (as before); the count is the scene's either way.
         IReadOnlyList<HumanActorState> humanRows = humans.Available ? humansHere : Array.Empty<HumanActorState>();
         humans.SyncSelection(humanRows);
         ImGui.TextDisabled(ActorsHereCounts.Text(humansHere.Count, placed.Length));
-#else
-        ImGui.TextDisabled(ActorsHereCounts.Text(placed.Length));
-#endif
         // This client's drawing is reported apart from the scene's counts.
         ImGui.TextDisabled($"{connection.Objects.Actors?.OwnedCount ?? 0} non-human drawn on this client.");
         if (ActorNotices.Hidden(connection.CurrentSuppression) is { } hidden)
@@ -347,11 +313,7 @@ internal sealed class ActorWindow
         if (gizmo.Selected is { } chosen && placed.All(actor => actor.ObjectId != chosen) &&
             connection.Runtime.DesiredLocalObjects().OfType<ActorState>().Any(actor => actor.ObjectId == chosen))
             connection.Gizmo.Select(null);
-#if RSC_DEVELOPMENT
         var lines = humanRows.Count + placed.Length;
-#else
-        var lines = placed.Length;
-#endif
         if (lines == 0)
         {
             deletion.Disarm();
@@ -367,9 +329,7 @@ internal sealed class ActorWindow
         {
             if (list.Success)
             {
-#if RSC_DEVELOPMENT
                 humans.DrawRows(humanRows, player);
-#endif
                 foreach (var actor in placed)
                 {
                     using var id = ImRaii.PushId(actor.ObjectId.Value.ToString("N"));
@@ -383,9 +343,7 @@ internal sealed class ActorWindow
                             new Vector2(0, PlacedRow)))
                     {
                         connection.Gizmo.Select(isSelected ? null : actor.ObjectId);
-#if RSC_DEVELOPMENT
                         connection.HumanGizmo?.Select(null);
-#endif
                     }
                     ImGui.SameLine();
                     ImGui.TextDisabled($"{NonHumanKind} · {detail}, {owner}");
@@ -394,11 +352,7 @@ internal sealed class ActorWindow
         }
 
         ImGui.Spacing();
-#if RSC_DEVELOPMENT
         var shown = DrawSelection(connected, place, placed, humanRows, player);
-#else
-        var shown = DrawSelection(connected, place, placed, player);
-#endif
         if (!shown)
             ImGui.TextDisabled("Select an actor above to edit it.");
     }
@@ -409,18 +363,12 @@ internal sealed class ActorWindow
     /// each part is drawn); another owner's actor is read-only. False when no
     /// actor is selected.
     /// </summary>
-#if RSC_DEVELOPMENT
     private bool DrawSelection(bool connected, SceneLocation place, ActorState[] placed, IReadOnlyList<HumanActorState> humanRows, PlayerPose? player)
-#else
-    private bool DrawSelection(bool connected, SceneLocation place, ActorState[] placed, PlayerPose? player)
-#endif
     {
         var gizmo = connection.Gizmo.View;
         var self = connection.Service.SelfUserId;
         var humanShown = false;
-#if RSC_DEVELOPMENT
         humanShown = humans.DrawSelected(connected, humanRows, player, place);
-#endif
         var selected = placed.FirstOrDefault(actor => actor.ObjectId == gizmo.Selected);
         // UI 2: a pending Confirm delete is only for the selected actor in this scene.
         deletion.Sync(selected?.ObjectId, place);
@@ -692,12 +640,7 @@ internal sealed class ActorWindow
 /// </summary>
 internal static class ActorsHereCounts
 {
-#if RSC_DEVELOPMENT
     internal static string Text(int humans, int nonHumans) =>
         $"{humans + nonHumans} of at most {ActorCapacityPolicy.ActiveMaximumActorsPerScene} actors · " +
         $"Human {humans} of {HumanActorLimits.MaximumHumansPerScene} · {ActorWindow.NonHumanKind} {nonHumans}";
-#else
-    internal static string Text(int nonHumans) =>
-        $"{nonHumans} of at most {ActorCapacityPolicy.ActiveMaximumActorsPerScene} actors · {ActorWindow.NonHumanKind} {nonHumans}";
-#endif
 }

@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Numerics;
 using RSyncStageCraft.Core.Connection;
 using RSyncStageCraft.Core.Furniture;
@@ -28,7 +27,7 @@ public sealed record HumanGizmoView(
 }
 
 /// <summary>
-/// I1 (Debug only): the gizmo, the typed Apply and Move to me for the owner's
+/// I1: the gizmo, the typed Apply and Move to me for the owner's
 /// shared human. Unlike furniture there is no local preview of the human:
 /// the human host draws it, and this controller never touches it. A drag
 /// moves only the gizmo's handle; releasing it sends exactly one human
@@ -333,4 +332,3 @@ public sealed class HumanGizmoController
         message = reason;
     }
 }
-#endif

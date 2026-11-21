@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
@@ -907,4 +906,3 @@ public sealed class HumanCatalogueTests : IDisposable
         public int GetHashCode(HumanCatalogueSkeleton? obj) => 0;
     }
 }
-#endif

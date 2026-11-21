@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Text;
 
 namespace RSyncStageCraft.Ui;
@@ -6,12 +5,17 @@ namespace RSyncStageCraft.Ui;
 internal sealed record AppearanceDebugEntry(string Label, int Files, bool HasProfile);
 internal sealed record AppearanceDebugLine(DateTimeOffset Time, string Text);
 internal sealed record AppearanceDebugSnapshot(
-    string LocalStatus, string SharedStatus, string? LocalStop, string? SharedStop,
-    bool ActionPending, bool LocalBusy, bool SharedBusy, bool SharedAvailable,
+    string SharedStatus, string? SharedStop,
+    bool ActionPending, bool SharedBusy, bool SharedAvailable,
     IReadOnlyList<AppearanceDebugEntry> Entries, IReadOnlyList<AppearanceDebugLine> Lines,
     AppearanceDebugLine? FirstStop, string? LastProblem);
 
-/// <summary>In-memory UI observations only; no file, provider or game reads.</summary>
+/// <summary>
+/// The human looks' status for the Appearances tab: the shared run's status
+/// and latched stop, the last refusal or failure, and the recent log lines.
+/// In-memory UI observations only; no file, provider or game reads. (Its name
+/// is kept from the removed debug panel.)
+/// </summary>
 internal sealed class AppearanceDebugState
 {
     internal const int HistoryLimit = 160;
@@ -21,8 +25,8 @@ internal sealed class AppearanceDebugState
     private AppearanceDebugLine? firstStop;
     private string? lastProblem;
     private int statusRequested;
-    private AppearanceDebugSnapshot state = new("Waiting for a framework update.", "Shared host unavailable.", null, null,
-        false, false, false, false, [], [], null, null);
+    private AppearanceDebugSnapshot state = new("Shared host unavailable.", null,
+        false, false, false, [], [], null, null);
 
     internal AppearanceDebugState(Func<DateTimeOffset>? now = null) => this.now = now ?? (() => DateTimeOffset.UtcNow);
 
@@ -49,12 +53,10 @@ internal sealed class AppearanceDebugState
         }
     }
 
-    internal void Publish(string localStatus, string sharedStatus, string? localStop, string? sharedStop,
-        bool actionPending, bool localBusy, bool sharedBusy, bool sharedAvailable)
+    internal void Publish(string sharedStatus, string? sharedStop, bool actionPending, bool sharedBusy, bool sharedAvailable)
     {
         lock (gate)
-            state = state with { LocalStatus = localStatus, SharedStatus = sharedStatus, LocalStop = localStop,
-                SharedStop = sharedStop, ActionPending = actionPending, LocalBusy = localBusy,
+            state = state with { SharedStatus = sharedStatus, SharedStop = sharedStop, ActionPending = actionPending,
                 SharedBusy = sharedBusy, SharedAvailable = sharedAvailable };
     }
 
@@ -72,12 +74,10 @@ internal sealed class AppearanceDebugState
 
     internal static string Report(AppearanceDebugSnapshot snapshot, string connectionState)
     {
-        var report = new StringBuilder("RSC human appearance test (Debug)\n");
+        var report = new StringBuilder("RSC human appearance report\n");
         report.AppendLine("Connection: " + connectionState);
         report.AppendLine("Times below are UTC; no access key or profile contents are included.");
-        report.AppendLine("Local: " + snapshot.LocalStatus);
         report.AppendLine("Shared: " + snapshot.SharedStatus);
-        report.AppendLine("Local STOP: " + (snapshot.LocalStop ?? "none"));
         report.AppendLine("Shared STOP: " + (snapshot.SharedStop ?? "none"));
         report.AppendLine("Last refusal/failure: " + (snapshot.LastProblem ?? "none"));
         if (snapshot.FirstStop is { } first)
@@ -88,4 +88,3 @@ internal sealed class AppearanceDebugState
         return report.ToString();
     }
 }
-#endif

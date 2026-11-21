@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using RSyncStageCraft.Core.Actors.Humans;
 
 namespace RSyncStageCraft.Tests;
@@ -158,4 +157,3 @@ public sealed class HumanCustomizeInitializationTests
         Assert.Equal(why, HumanCustomizeInitialization.Decode(reference, 1, 1, 0, 1).Refusal);
     }
 }
-#endif

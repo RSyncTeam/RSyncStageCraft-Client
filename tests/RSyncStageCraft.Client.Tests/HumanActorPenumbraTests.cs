@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using RSyncStageCraft.Core.Actors.Humans;
 using RSyncStageCraft.Core.Appearance;
 
@@ -817,4 +816,3 @@ internal sealed class StickyModelBackend(FakeHumanActorScene scene) : IHumanActo
     public void DisableDraw(nint actor) => scene.DisableDraw(actor);
     public void DeleteComObject(int comIndex) => scene.DeleteComObject(comIndex);
 }
-#endif

@@ -14,8 +14,6 @@ public enum AppearanceCaptureSource
 {
     /// <summary>The owner's current character: Glamourer state plus Penumbra's modded files.</summary>
     CurrentCharacter,
-    /// <summary>A saved Glamourer design: its state only, with no captured Penumbra mod files.</summary>
-    SavedDesign,
 }
 
 /// <summary>
@@ -31,15 +29,13 @@ public sealed record AppearanceResourceEntry(string ActualPath, IReadOnlyCollect
 
 /// <summary>What the read-only adapters returned for one capture (an RSC-owned snapshot).</summary>
 /// <param name="Source">The capture source.</param>
-/// <param name="GlamourerState">Glamourer's state (or design) text, exactly as returned (opaque).</param>
-/// <param name="Resources">Penumbra's resource list for the player; empty for a saved design.</param>
-/// <param name="DesignName">The saved design's display name (selection data only; never in the bundle).</param>
+/// <param name="GlamourerState">Glamourer's state text, exactly as returned (opaque).</param>
+/// <param name="Resources">Penumbra's resource list for the player.</param>
 /// <param name="PenumbraModDirectory">Penumbra's mod root: only files beneath it may be captured.</param>
 /// <param name="Player">The exact local-player object the snapshot was read from.</param>
-/// <param name="DesignId">The saved design's local id (selection data only; never in the bundle).</param>
 /// <param name="CharacterRace">
 /// The player's race, clan and gender bytes, read only when skeleton groups
-/// may be captured (null otherwise and for a saved design); memory only.
+/// may be captured (null otherwise); memory only.
 /// </param>
 /// <param name="CharacterRaceSource">
 /// Where <c>CharacterRace</c> came from, for a race refusal's text
@@ -49,10 +45,8 @@ public sealed record AppearanceCaptureRead(
     AppearanceCaptureSource Source,
     string GlamourerState,
     IReadOnlyList<AppearanceResourceEntry> Resources,
-    string? DesignName = null,
     string? PenumbraModDirectory = null,
     AppearancePlayer? Player = null,
-    Guid? DesignId = null,
     AppearanceCharacterRace? CharacterRace = null,
     string? CharacterRaceSource = null)
 {
@@ -186,7 +180,6 @@ public sealed class AppearanceCapturePlan : IDisposable
 
     internal AppearanceCapturePlan(
         AppearanceCaptureSource source,
-        string? designName,
         AppearanceCaptureRefusal refusal,
         AppearanceBundleManifest? manifest,
         Dictionary<ContentHash, string> sources,
@@ -206,7 +199,6 @@ public sealed class AppearanceCapturePlan : IDisposable
         Read = read;
         Fingerprint = AppearanceCapturePlanner.Fingerprint(read);
         Source = source;
-        DesignName = designName;
         Refusal = refusal;
         Manifest = manifest;
         this.sources = sources;
@@ -218,7 +210,6 @@ public sealed class AppearanceCapturePlan : IDisposable
     }
 
     public AppearanceCaptureSource Source { get; }
-    public string? DesignName { get; }
     public AppearanceCaptureRefusal Refusal { get; }
 
     /// <summary>The bundle to upload, or null when the capture is refused.</summary>
@@ -226,8 +217,8 @@ public sealed class AppearanceCapturePlan : IDisposable
 
     public bool CanUpload => Refusal == AppearanceCaptureRefusal.None && Manifest is not null;
 
-    /// <summary>True when the bundle carries no Penumbra mod files (always for a saved design).</summary>
-    public bool StateOnly => Manifest is { Files.Count: 0 } || Source == AppearanceCaptureSource.SavedDesign;
+    /// <summary>True when the bundle carries no Penumbra mod files.</summary>
+    public bool StateOnly => Manifest is { Files.Count: 0 };
 
     public int FileCount => Manifest?.Files.Count ?? 0;
 
@@ -345,7 +336,7 @@ public static class AppearanceCapturePlanner
         var unsupportedLocal = new SortedSet<string>(StringComparer.Ordinal);
 
         AppearanceCapturePlan Refused(AppearanceCaptureRefusal refusal, string? conflict = null, string? working = null) =>
-            new(read.Source, read.DesignName, refusal, null, new Dictionary<ContentHash, string>(), working, excluded, vanilla, swapped, conflict, read,
+            new(read.Source, refusal, null, new Dictionary<ContentHash, string>(), working, excluded, vanilla, swapped, conflict, read,
                 null, skeletonGroup, [.. unsupported]);
 
         // The one reported spelling of the bone deformer is mapped to its
@@ -575,7 +566,7 @@ public static class AppearanceCapturePlanner
             throw;
         }
         sources.TryAdd(glamourer.Hash, working);
-        return new(read.Source, read.DesignName, AppearanceCaptureRefusal.None, manifest, sources, working, excluded, vanilla, swapped, null, read, reservation,
+        return new(read.Source, AppearanceCaptureRefusal.None, manifest, sources, working, excluded, vanilla, swapped, null, read, reservation,
             skeletonGroup, [.. unsupported]);
     }
 
@@ -837,7 +828,8 @@ public static class AppearanceCapturePlanner
         }
         Add(read.Source.ToString());
         Add(read.Player is { } player ? $"{player.ObjectIndex}:{player.Address}:{player.GameObjectId}" : null);
-        Add(read.DesignId?.ToString("N"));
+        // Formerly a saved design's id, which a capture of the current character never had: kept as absent, so the digest is unchanged.
+        Add(null);
         Add(read.PenumbraModDirectory);
         Add(read.GlamourerState);
         foreach (var entry in read.Resources.OrderBy(entry => entry.ActualPath, StringComparer.Ordinal))

@@ -3,9 +3,7 @@ using RSyncStageCraft.Core.Dependencies;
 using RSyncStageCraft.Core.Furniture;
 using RSyncStageCraft.Core.Protocol;
 using RSyncStageCraft.Core.Receiver;
-#if RSC_DEVELOPMENT
 using RSyncStageCraft.Core.Actors.Humans;
-#endif
 
 namespace RSyncStageCraft.Ui;
 
@@ -246,7 +244,6 @@ internal static class SceneOwnership
         return $"{label} (only {label} can change it)";
     }
 
-#if RSC_DEVELOPMENT
     /// <summary>I1: a shared human, by its owner's id (S2: no name annotation for humans).</summary>
     internal static string ForHuman(HumanActorState human, RscUserId? self)
     {
@@ -256,7 +253,6 @@ internal static class SceneOwnership
         var label = HumanActorsHere.OwnerLabel(human);
         return $"{label} (only {label} can change it)";
     }
-#endif
 
     internal static string ForShared(RscUserId creator, RscUserId? self) =>
         self is not { } me || !me.IsValid
@@ -280,7 +276,6 @@ internal static class SceneHere
     internal const string FurnitureKind = "Furniture";
     internal const string LightKind = "Light";
     internal const string ActorKind = "Actor";
-#if RSC_DEVELOPMENT
     internal const string HumanKind = "Human actor";
 
     /// <summary>I1: the scene's shared humans (already the current scene's, in object order), after the other rows.</summary>
@@ -293,7 +288,6 @@ internal static class SceneHere
             .Select(human => new SceneHereRow(human.ObjectId, lookName(human.AppearanceBundleId), HumanKind,
                 SceneOwnership.ForHuman(human, self), MainTab.Actors))
             .ToArray();
-#endif
 
     /// <summary>Furniture, then lights, then actors, each in object order.</summary>
     internal static IReadOnlyList<SceneHereRow> Rows(
@@ -325,12 +319,8 @@ internal static class SceneHere
         $"Lights {rows.Count(row => row.Kind == LightKind)} · " +
         $"Actors {rows.Count(row => IsActor(row.Kind))} of {maximumActors}";
 
-    // Humans count towards the actor maximum (Debug only: a Release build lists none).
-#if RSC_DEVELOPMENT
+    // Humans count towards the actor maximum.
     private static bool IsActor(string kind) => kind is ActorKind or HumanKind;
-#else
-    private static bool IsActor(string kind) => kind == ActorKind;
-#endif
 
     /// <summary>Retry is offered when any furniture, light or actor report has failed.</summary>
     internal static bool OffersRetry(IReadOnlyList<FurnitureUnsupportedReport> reports) =>
@@ -448,38 +438,6 @@ internal static class PluginLines
 }
 
 /// <summary>
-/// Which Appearances actions the plugins allow.
-/// Capturing the current character needs both Penumbra and Glamourer.
-/// A button is disabled while its plugin is unavailable; the capture reader
-/// still refuses on its own if a plugin goes away between the frame that
-/// showed the button and the click (the existing backstop).
-/// </summary>
-internal sealed record AppearanceGate(bool PenumbraReady, bool GlamourerReady, IReadOnlyList<string> MissingLines)
-{
-    /// <summary>"Capture my current character".</summary>
-    internal bool CanCaptureCurrent => PenumbraReady && GlamourerReady;
-
-    /// <summary>From the last plugin status observation. A plugin with no health entry counts as unavailable.</summary>
-    internal static AppearanceGate From(IReadOnlyList<DependencyHealth> dependencies)
-    {
-        ArgumentNullException.ThrowIfNull(dependencies);
-        var penumbra = dependencies.FirstOrDefault(health => health.Name == PluginLines.Penumbra);
-        var glamourer = dependencies.FirstOrDefault(health => health.Name == PluginLines.Glamourer);
-        var missing = new List<string>(2);
-        foreach (var (name, health) in new[] { (PluginLines.Penumbra, penumbra), (PluginLines.Glamourer, glamourer) })
-        {
-            if (health.Name is null)
-                missing.Add(PluginLines.Line(new DependencyHealth(name, false, false)));
-            else if (!PluginLines.Ready(health))
-                missing.Add(PluginLines.Line(health));
-        }
-        return new(penumbra.Name is not null && PluginLines.Ready(penumbra),
-            glamourer.Name is not null && PluginLines.Ready(glamourer),
-            missing);
-    }
-}
-
-/// <summary>
 /// The catch-all text for a failed appearance operation.
 /// It does not promise that nothing changed: an upload or rename may have
 /// taken effect.
@@ -488,14 +446,6 @@ internal static class AppearanceOperationText
 {
     internal const string FailedText =
         "Something went wrong (details in the log). Refresh the list to see the current state, then try again.";
-
-    /// <summary>
-    /// When closing the window discards an
-    /// un-uploaded capture, the message that capture set (its review or
-    /// refusal text) is cleared. Any other message, set after it, stays.
-    /// </summary>
-    internal static string? AfterCloseDiscard(string? message, string? captureMessage) =>
-        captureMessage is not null && ReferenceEquals(message, captureMessage) ? null : message;
 }
 
 /// <summary>Settings → About.</summary>

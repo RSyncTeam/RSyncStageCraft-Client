@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Text;
 using System.Text.Json;
 using RSyncStageCraft.Core.Appearance;
@@ -6,7 +5,7 @@ using RSyncStageCraft.Core.Protocol;
 
 namespace RSyncStageCraft.Core.Actors.Humans;
 
-// HV-6 (Debug only): the shared human package. A sender builds a format-3
+// HV-6: the shared human package. A sender builds a format-3
 // appearance bundle from one of its own local catalogue entries (read only);
 // a receiver rebuilds an in-memory entry of format hv6-shared-1 from the
 // bundle's verified blobs and spawns it through HV-5's unchanged sequence.
@@ -551,7 +550,7 @@ public static class HumanSharedPublisher
     }
 }
 
-/// <summary>HV-6's steps inside <c>/rschv5</c>.</summary>
+/// <summary>HV-6's steps, queued by the human-look controls.</summary>
 public enum HumanSharedStep
 {
     None,
@@ -570,7 +569,7 @@ public enum HumanSharedStep
 }
 
 /// <summary>
-/// HV-6: the steps typed after <c>/rschv5</c>. <c>share</c>, <c>unshare</c>
+/// HV-6: the step texts the human-look controls queue. <c>share</c>, <c>unshare</c>
 /// and <c>place-shared</c> name one of the sender's own local entries by its
 /// label (the bundle id is derived from it, never typed), with the optional
 /// <c> with-customize+</c> suffix; <c>move-shared</c>, <c>remove-shared</c> and
@@ -627,4 +626,3 @@ public static class HumanSharedCommand
         return HumanSharedStep.None;
     }
 }
-#endif

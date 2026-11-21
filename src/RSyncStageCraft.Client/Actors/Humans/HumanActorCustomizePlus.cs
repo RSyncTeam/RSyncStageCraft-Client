@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 namespace RSyncStageCraft.Core.Actors.Humans;
 
 /// <summary>
@@ -8,7 +7,7 @@ namespace RSyncStageCraft.Core.Actors.Humans;
 /// call and no event subscription. Every call is made on the game thread. A
 /// provider that does not answer throws; the stage treats every throw after
 /// an apply was requested as an uncertain profile. The only implementation is
-/// the plugin's Debug-only HV-4 adapter.
+/// the plugin's HV-4 adapter.
 /// </summary>
 public interface IHumanActorCustomizePlus
 {
@@ -78,7 +77,7 @@ public enum HumanCustomizePlusState
 }
 
 /// <summary>
-/// HV-4 (Debug only): one Customize+ temporary profile for HV-3's actor,
+/// HV-4: one Customize+ temporary profile for HV-3's actor,
 /// called by <see cref="HumanActorBaseline"/> only.
 /// <list type="number">
 /// <item>The gate: Customize+ exactly 2.2.1.3 (the installed build whose
@@ -509,4 +508,3 @@ public sealed class HumanActorCustomizePlusStage
         _ => $"code {code}",
     };
 }
-#endif

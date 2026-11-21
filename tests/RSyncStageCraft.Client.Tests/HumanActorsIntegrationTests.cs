@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Net;
 using System.Numerics;
 using System.Text;
@@ -1127,4 +1126,3 @@ public sealed class HumanActorsIntegrationTests : IDisposable
         Assert.Equal(new Vector3(8, 2, 3), draft.Position);
     }
 }
-#endif

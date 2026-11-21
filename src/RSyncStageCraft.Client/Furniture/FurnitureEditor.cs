@@ -279,9 +279,8 @@ public sealed class FurnitureEditor
             : Task.FromResult(new ServerCommandResult(ServerCommandStatus.Invalid));
     }
 
-#if RSC_DEVELOPMENT
     /// <summary>
-    /// HV-6, Debug only (a Release build never sends a human create): places
+    /// HV-6: places
     /// a shared human actor (protocol 7) from one of the caller's own,
     /// group-published, format-3 bundles, in the scene of the player's
     /// current place. The bundle id is the only appearance identity sent; the
@@ -309,7 +308,7 @@ public sealed class FurnitureEditor
     }
 
     /// <summary>
-    /// HV-6, Debug only: one shared human transform update (position and yaw
+    /// HV-6: one shared human transform update (position and yaw
     /// only), based on exactly the shown revision. Nothing changed sends nothing.
     /// </summary>
     public Task<ServerCommandResult> SetHumanTransformAsync(
@@ -333,7 +332,6 @@ public sealed class FurnitureEditor
             ? submit(request, cancellationToken)
             : Task.FromResult(new ServerCommandResult(ServerCommandStatus.Invalid));
     }
-#endif
 
     /// <summary>
     /// Sets the stain (0 = Default), based on exactly the shown revision.

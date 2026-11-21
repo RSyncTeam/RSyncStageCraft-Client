@@ -12,9 +12,7 @@ using RSyncStageCraft.Core.Lights;
 using RSyncStageCraft.Core.Location;
 using RSyncStageCraft.Core.Protocol;
 using RSyncStageCraft.Core.Receiver.Ports;
-#if RSC_DEVELOPMENT
 using RSyncStageCraft.Core.Actors.Humans;
-#endif
 
 namespace RSyncStageCraft;
 
@@ -40,20 +38,9 @@ internal sealed class PluginConnection
     private volatile bool actorsWereSuppressed;
     private readonly object gate = new();
     private string accessKey;
-    // Protocol 7: the shared human host. Release: UnavailableHumanActorHost (draws nothing); a Debug dev plugin: HV-6's host.
+    // Protocol 7: the shared human host: HV-6's host, or UnavailableHumanActorHost (draws nothing) when it could not be composed.
     private readonly IHumanActorHostPort humanHost;
-#if RSC_DEVELOPMENT
-    // T3-1 only: null unless a Debug build is loaded as a dev plugin.
-    private readonly HumanPuppetT3Run? t31;
-    // HV-1 only: null unless a Debug build is loaded as a dev plugin.
-    private readonly HumanActorBaselineRun? hv1;
-    // HV-2 only: null unless a Debug build is loaded as a dev plugin.
-    private readonly HumanActorPenumbraRun? hv2;
-
-    private readonly HumanActorGlamourerRun? hv3;
-    // HV-4 only: null unless a Debug build is loaded as a dev plugin.
-    private readonly HumanActorCustomizePlusRun? hv4;
-    // HV-5 M1 only (capture and list; no actor): null unless a Debug build is loaded as a dev plugin.
+    // The human looks (capture, list and the shared human run): null only when they could not be composed.
     private readonly HumanCatalogueRun? hv5;
     // Coexistence (game thread): the shared human's places at the last frame, so a creature refused for the limit is tried again once it frees.
     private int humanPlaces;
@@ -68,7 +55,6 @@ internal sealed class PluginConnection
 
     /// <summary>I1: the classified catalogue rows the Appearances and Actors tabs share (UI state only).</summary>
     internal Ui.HumanLookChoice HumanLooks { get; } = new();
-#endif
 
     internal PluginConnection(
         IDalamudPluginInterface pluginInterface,
@@ -81,10 +67,7 @@ internal sealed class PluginConnection
         ICondition condition,
         ITargetManager targets,
         IObjectTable objects,
-#if RSC_DEVELOPMENT
-        ICommandManager commands,
         IPlayerState playerState,
-#endif
         Action<string> log)
     {
         ArgumentNullException.ThrowIfNull(objects);
@@ -98,10 +81,7 @@ internal sealed class PluginConnection
         ArgumentNullException.ThrowIfNull(condition);
         ArgumentNullException.ThrowIfNull(targets);
         ArgumentNullException.ThrowIfNull(log);
-#if RSC_DEVELOPMENT
-        ArgumentNullException.ThrowIfNull(commands);
         ArgumentNullException.ThrowIfNull(playerState);
-#endif
         this.targets = targets;
         // Entering GPose or a cutscene is treated like leaving the place for
         // actors only: they are freed and drawn again on return.
@@ -144,13 +124,9 @@ internal sealed class PluginConnection
         // plugin: a Release build never enables them.
         var actors = ActorHostComposition.Create(actorBackend, ActorResolver.Resolve,
             new TimelineActorControlBackend(), actorData, GameVersion,
-#if RSC_DEVELOPMENT
             developmentTools: DevelopmentBuild.ToolsEnabled(pluginInterface.IsDev),
             // Coexistence: a shared human (drawn, pending or unresolved) holds actor places a new creature is admitted against.
             otherActors: () => hv5?.Shared?.Occupied ?? 0);
-#else
-            developmentTools: DevelopmentBuild.ToolsEnabled(pluginInterface.IsDev));
-#endif
         // Lights and actors have their own hosts and native backends; the
         // composite host only dispatches by object kind.
         Objects = new LocalObjectHost(Furniture, new LightLocalObjectHost(new SceneLightBackend()), actors);
@@ -201,9 +177,9 @@ internal sealed class PluginConnection
         // An actor slot freed up while another was refused for the actor
         // limit: draw the actors again so the refused one gets its turn.
         actors.CapacityFreed += () => Runtime.ResetLocalObjects(RscObjectKind.Actor);
-        // Appearances: the owner's capture and catalogue over HTTPS to the
-        // RSC server. Capture only reads, through the approved read-only
-        // Penumbra and Glamourer calls on the framework thread.
+        // Appearances: the owner's entries over HTTPS to the RSC server. The
+        // human looks' capture (below) only reads, through the approved
+        // read-only Penumbra, Glamourer and Customize+ calls on the framework thread.
         // If the disposable cache folder cannot be prepared, only appearances
         // are unavailable; the rest of the plugin loads.
         humanHost = new UnavailableHumanActorHost(log);
@@ -213,18 +189,8 @@ internal sealed class PluginConnection
         {
             appearanceCache = new AppearanceBlobCache(paths.AppearanceCacheDirectory);
             appearanceTransfer = new AppearanceTransferClient(CurrentSettings, appearanceCache);
-            // Skeleton groups: a Debug build loaded as a dev plugin only, and
-            // preview only. DevelopmentBuild.Enabled is a constant false in
-            // Release, so a Release build never captures one.
-            var skeletonGroups = DevelopmentBuild.ToolsEnabled(pluginInterface.IsDev);
-            var captureOptions = new AppearanceCaptureOptions(AllowSkeletonGroups: skeletonGroups, AllowDeformer: skeletonGroups);
-            Appearance = new AppearanceAuthoring(
-                new GameAppearanceCaptureReader(dispatcher, new DalamudAppearancePlayerLocator(objects), new DalamudAppearanceIpc(pluginInterface),
-                    () => dispatcher.IsUnloading, captureOptions.AllowSkeletonGroups),
-                appearanceTransfer,
-                () => Service.SelfUserId,
-                appearanceCache.TemporaryDirectory,
-                captureOptions);
+            // Candidate P: the older format-1 capture is retired; the entries are listed and managed through the transfer client.
+            Appearance = new AppearanceAuthoring(appearanceTransfer);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -233,129 +199,42 @@ internal sealed class PluginConnection
             Appearance = null;
             log("RSC appearances are unavailable: the appearance cache folder could not be prepared.");
         }
-#if RSC_DEVELOPMENT
-        // T3-1 only (R-1, R-1b): a Debug build loaded as a dev plugin composes
-        // the human puppet runner here and nowhere else; Release has none of it.
-        if (DevelopmentBuild.ToolsEnabled(pluginInterface.IsDev))
+        // The human looks: the local catalogue's capture and list, and the shared human host and its steps (HV-6),
+        // composed inside the catalogue's run (it needs the appearance transfer and cache). Both builds; no dev-plugin condition.
+        try
         {
-            try
+            var sharedServices = appearanceCache is not null && appearanceTransfer is not null
+                ? new HumanSharedServices(appearanceTransfer, appearanceCache, Editor, () => Service.SelfUserId, () => location.Current?.Scene,
+                    () => Service.Status.State, HumanLooks, () => Service.SessionSerial)
+                : null;
+            hv5 = new HumanCatalogueRun(pluginInterface, framework, clientState, condition, objects, data, playerState,
+                paths.ConfigDirectory,
+                // Coexistence: the shared human shares the actor limit with creatures, counted exactly as the creature host admits
+                // against it: its owned actors plus its unresolved objects (current and dropped abandoned records; never the
+                // lifetime AbandonedCount).
+                () => actors.OwnedCount + actors.UnresolvedPlaces,
+                log,
+                sharedServices);
+            if (hv5.SharedHost is { } sharedHost)
+                humanHost = sharedHost;
+            else
+                log("RSC HV-6 not composed: appearances are unavailable.");
+            // I1: the human gizmo sends only through HV-6's run.
+            if (hv5.Shared is { } sharedRun)
             {
-                t31 = new HumanPuppetT3Run(pluginInterface, commands, framework, clientState, condition, data,
-                    () => actors.OwnedCount + (int)Math.Min(actors.AbandonedCount, int.MaxValue - ActorCapacityPolicy.ActiveMaximumActorsPerScene) +
-                        (hv1?.LiveCount ?? 0) + (hv2?.LiveCount ?? 0) + (hv3?.LiveCount ?? 0) + (hv4?.LiveCount ?? 0) + (hv5?.LiveCount ?? 0),
-                    () => Service.Status.State is not (ServerConnectionState.Disabled or ServerConnectionState.NotConfigured
-                        or ServerConnectionState.SignInRefused or ServerConnectionState.Stopped),
-                    () => scenes.Current,
-                    log);
-            }
-            catch (Exception exception)
-            {
-                t31 = null;
-                log($"RSC T3-1 runner not loaded ({exception.GetType().Name}).");
-            }
-            // HV-1: one visible client-only human, refused while any other RSC actor or T3-1 puppet exists.
-            try
-            {
-                hv1 = new HumanActorBaselineRun(commands, framework, clientState, condition,
-                    () => actors.OwnedCount + (int)Math.Min(actors.AbandonedCount, int.MaxValue - ActorCapacityPolicy.ActiveMaximumActorsPerScene) +
-                        (t31?.OccupiedSlots ?? 0) + (hv2?.LiveCount ?? 0) + (hv3?.LiveCount ?? 0) + (hv4?.LiveCount ?? 0) + (hv5?.LiveCount ?? 0),
-                    () => Service.Status.State is not (ServerConnectionState.Disabled or ServerConnectionState.NotConfigured
-                        or ServerConnectionState.SignInRefused or ServerConnectionState.Stopped),
-                    log);
-            }
-            catch (Exception exception)
-            {
-                hv1 = null;
-                log($"RSC HV-1 runner not loaded ({exception.GetType().Name}).");
-            }
-            // HV-2: HV-1's human with an actor-specific Penumbra temporary collection, under the same refusals.
-            try
-            {
-                hv2 = new HumanActorPenumbraRun(pluginInterface, commands, framework, clientState, condition,
-                    () => actors.OwnedCount + (int)Math.Min(actors.AbandonedCount, int.MaxValue - ActorCapacityPolicy.ActiveMaximumActorsPerScene) +
-                        (t31?.OccupiedSlots ?? 0) + (hv1?.LiveCount ?? 0) + (hv3?.LiveCount ?? 0) + (hv4?.LiveCount ?? 0) + (hv5?.LiveCount ?? 0),
-                    () => Service.Status.State is not (ServerConnectionState.Disabled or ServerConnectionState.NotConfigured
-                        or ServerConnectionState.SignInRefused or ServerConnectionState.Stopped),
-                    log);
-            }
-            catch (Exception exception)
-            {
-                hv2 = null;
-                log($"RSC HV-2 runner not loaded ({exception.GetType().Name}).");
-            }
-            // HV-3: HV-2's human with one equipment-only Glamourer state, under the same refusals.
-            try
-            {
-                hv3 = new HumanActorGlamourerRun(pluginInterface, commands, framework, clientState, condition,
-                    () => actors.OwnedCount + (int)Math.Min(actors.AbandonedCount, int.MaxValue - ActorCapacityPolicy.ActiveMaximumActorsPerScene) +
-                        (t31?.OccupiedSlots ?? 0) + (hv1?.LiveCount ?? 0) + (hv2?.LiveCount ?? 0) + (hv4?.LiveCount ?? 0) + (hv5?.LiveCount ?? 0),
-                    () => Service.Status.State is not (ServerConnectionState.Disabled or ServerConnectionState.NotConfigured
-                        or ServerConnectionState.SignInRefused or ServerConnectionState.Stopped),
-                    log);
-            }
-            catch (Exception exception)
-            {
-                hv3 = null;
-                log($"RSC HV-3 runner not loaded ({exception.GetType().Name}).");
-            }
-            // HV-4: HV-3's human with one Customize+ temporary profile, under the same refusals.
-            try
-            {
-                hv4 = new HumanActorCustomizePlusRun(pluginInterface, commands, framework, clientState, condition, data, playerState,
-                    () => actors.OwnedCount + (int)Math.Min(actors.AbandonedCount, int.MaxValue - ActorCapacityPolicy.ActiveMaximumActorsPerScene) +
-                        (t31?.OccupiedSlots ?? 0) + (hv1?.LiveCount ?? 0) + (hv2?.LiveCount ?? 0) + (hv3?.LiveCount ?? 0) + (hv5?.LiveCount ?? 0),
-                    () => Service.Status.State is not (ServerConnectionState.Disabled or ServerConnectionState.NotConfigured
-                        or ServerConnectionState.SignInRefused or ServerConnectionState.Stopped),
-                    log);
-            }
-            catch (Exception exception)
-            {
-                hv4 = null;
-                log($"RSC HV-4 runner not loaded ({exception.GetType().Name}).");
-            }
-            // HV-5: the local catalogue's capture and list (M1), and one spawn from an entry (M2), under the same refusals.
-            // HV-6: the shared human host and its steps, composed inside HV-5's runner (it needs the appearance transfer and cache).
-            try
-            {
-                var sharedServices = appearanceCache is not null && appearanceTransfer is not null
-                    ? new HumanSharedServices(appearanceTransfer, appearanceCache, Editor, () => Service.SelfUserId, () => location.Current?.Scene,
-                        () => Service.Status.State, HumanLooks, () => Service.SessionSerial)
-                    : null;
-                hv5 = new HumanCatalogueRun(pluginInterface, commands, framework, clientState, condition, objects, data, playerState,
-                    paths.ConfigDirectory,
-                    () => actors.OwnedCount + (int)Math.Min(actors.AbandonedCount, int.MaxValue - ActorCapacityPolicy.ActiveMaximumActorsPerScene) +
-                        (t31?.OccupiedSlots ?? 0) + (hv1?.LiveCount ?? 0) + (hv2?.LiveCount ?? 0) + (hv3?.LiveCount ?? 0) + (hv4?.LiveCount ?? 0),
-                    // Coexistence: the shared human still never shares a scene with these Debug puppets...
-                    () => (t31?.OccupiedSlots ?? 0) + (hv1?.LiveCount ?? 0) + (hv2?.LiveCount ?? 0) + (hv3?.LiveCount ?? 0) + (hv4?.LiveCount ?? 0),
-                    // ...but shares the actor limit with creatures, counted exactly as the creature host admits against it: its owned
-                    // actors plus its unresolved objects (current and dropped abandoned records; never the lifetime AbandonedCount).
-                    () => actors.OwnedCount + actors.UnresolvedPlaces,
-                    () => Service.Status.State is not (ServerConnectionState.Disabled or ServerConnectionState.NotConfigured
-                        or ServerConnectionState.SignInRefused or ServerConnectionState.Stopped),
-                    log,
-                    sharedServices);
-                if (hv5.SharedHost is { } sharedHost)
-                    humanHost = sharedHost;
-                else
-                    log("RSC HV-6 not composed: appearances are unavailable.");
-                // I1: the human gizmo sends only through HV-6's run.
-                if (hv5.Shared is { } sharedRun)
-                {
-                    HumanGizmo = new HumanGizmoController(sharedRun.SendTransformAsync,
-                        objectId => Runtime.HumanActors.Read().Humans.FirstOrDefault(human => human.ObjectId == objectId),
-                        () => Service.SessionSerial,
-                        () => History.Generation);
-                    HumanGizmo.SetMode(Ui.GizmoModes.ComposedMode);
-                    HumanGizmo.Confirmed = receipt => History.Record(receipt);
-                }
-            }
-            catch (Exception exception)
-            {
-                hv5 = null;
-                log($"RSC HV-5 runner not loaded ({exception.GetType().Name}).");
+                HumanGizmo = new HumanGizmoController(sharedRun.SendTransformAsync,
+                    objectId => Runtime.HumanActors.Read().Humans.FirstOrDefault(human => human.ObjectId == objectId),
+                    () => Service.SessionSerial,
+                    () => History.Generation);
+                HumanGizmo.SetMode(Ui.GizmoModes.ComposedMode);
+                HumanGizmo.Confirmed = receipt => History.Record(receipt);
             }
         }
-#endif
+        catch (Exception exception)
+        {
+            hv5 = null;
+            log($"RSC HV-5 runner not loaded ({exception.GetType().Name}).");
+        }
         framework.Update += OnFrameworkUpdate;
         location.Changed += OnLocationChanged;
         scenes.Observe(location.Current?.Location);
@@ -389,18 +268,14 @@ internal sealed class PluginConnection
     /// <summary>UI 3 r1: an object's current authoritative state on this client, of any kind, or null when it is gone.</summary>
     internal AuthoritativeObjectState? Current(RscObjectId objectId) =>
         Runtime.DesiredLocalObjects().FirstOrDefault(state => state.ObjectId == objectId)
-#if RSC_DEVELOPMENT
-        // Humans are edited (and so have history) in Debug only.
+        // Shared humans are edited (and so have history) too.
         ?? (AuthoritativeObjectState?)Runtime.HumanActors.Read().Humans.FirstOrDefault(human => human.ObjectId == objectId)
-#endif
         ;
 
     /// <summary>UI 3 r1: whether either gizmo controller has an operation queued or in flight.</summary>
     internal bool EditInFlight =>
         !Gizmo.View.CanEdit
-#if RSC_DEVELOPMENT
         || HumanGizmo is { View.CanEdit: false }
-#endif
         ;
     internal RSyncStageCraftRuntime Runtime { get; }
     internal ServerConnectionService Service { get; }
@@ -492,15 +367,8 @@ internal sealed class PluginConnection
     {
         // UI 3 r1: unload drops the history first; a late completion carries an older generation and is ignored.
         History.Clear();
-#if RSC_DEVELOPMENT
-        // T3-1 (S2): its command first, then its puppet, before the framework update and the actor host stop.
-        t31?.Shutdown();
-        hv1?.Shutdown();
-        hv2?.Shutdown();
-        hv3?.Shutdown();
-        hv4?.Shutdown();
+        // The human looks' run first (its shared humans), before the framework update and the actor host stop.
         hv5?.Shutdown();
-#endif
         // Protocol 7: idempotent (HV-6's host was already unloaded by HV-5's runner above); bounded like every other unload step.
         var humanClock = System.Diagnostics.Stopwatch.StartNew();
         humanHost.Shutdown(() => ShutdownWait - humanClock.Elapsed);
@@ -588,7 +456,6 @@ internal sealed class PluginConnection
         {
             log($"RSC shared human host error ({exception.GetType().Name}).");
         }
-#if RSC_DEVELOPMENT
         try
         {
             // Coexistence: the shared human gave up a place (never on an unconfirmed deletion, which keeps it); a creature
@@ -605,53 +472,12 @@ internal sealed class PluginConnection
         }
         try
         {
-            t31?.Tick();
-        }
-        catch (Exception exception)
-        {
-            log($"RSC T3-1 tick error ({exception.GetType().Name}).");
-        }
-        try
-        {
-            hv1?.Tick();
-        }
-        catch (Exception exception)
-        {
-            log($"RSC HV-1 tick error ({exception.GetType().Name}).");
-        }
-        try
-        {
-            hv2?.Tick();
-        }
-        catch (Exception exception)
-        {
-            log($"RSC HV-2 tick error ({exception.GetType().Name}).");
-        }
-        try
-        {
-            hv3?.Tick();
-        }
-        catch (Exception exception)
-        {
-            log($"RSC HV-3 tick error ({exception.GetType().Name}).");
-        }
-        try
-        {
-            hv4?.Tick();
-        }
-        catch (Exception exception)
-        {
-            log($"RSC HV-4 tick error ({exception.GetType().Name}).");
-        }
-        try
-        {
             hv5?.Tick();
         }
         catch (Exception exception)
         {
             log($"RSC HV-5 tick error ({exception.GetType().Name}).");
         }
-#endif
     }
 
     /// <summary>The last GPose/cutscene observation (game thread), shown in the Actors window.</summary>

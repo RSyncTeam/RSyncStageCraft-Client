@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using RSyncStageCraft.Core.Appearance;
 using RSyncStageCraft.Core.Connection;
 using RSyncStageCraft.Core.Location;
@@ -7,7 +6,7 @@ using RSyncStageCraft.Core.Receiver;
 
 namespace RSyncStageCraft.Core.Actors.Humans;
 
-// I1 (Debug only): what the Actors tab needs to list, place and describe
+// I1: what the Actors tab needs to list, place and describe
 // shared human actors. Plain values only: nothing here reads the game, a
 // provider or the network, and nothing changes the human host's sequence.
 
@@ -302,4 +301,3 @@ public static class HumanHostStatus
 
     private static string? Trim(string? text) => text is { Length: > 0 } ? text.TrimEnd('.') : null;
 }
-#endif

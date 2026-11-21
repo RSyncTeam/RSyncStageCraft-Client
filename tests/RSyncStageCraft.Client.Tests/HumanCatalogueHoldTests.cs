@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
@@ -877,4 +876,3 @@ file sealed class WindowsFactAttribute : FactAttribute
             Skip = "Windows file sharing modes only; not run on this operating system.";
     }
 }
-#endif

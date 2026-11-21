@@ -59,13 +59,11 @@ internal sealed class SceneHereTab
                 FurnitureName,
                 ActorName,
                 connection.Service.OwnerDisplayName);
-#if RSC_DEVELOPMENT
             // I1: shared human actors, by the host's scene rule.
             rows = rows.Concat(SceneHere.HumanRows(
                 Core.Actors.Humans.HumanActorsHere.In(connection.Runtime.HumanActors.Read(), place),
                 connection.Service.SelfUserId,
                 connection.HumanLooks.NameOf)).ToArray();
-#endif
             ImGui.TextDisabled(SceneHere.Counts(rows, ActorCapacityPolicy.ActiveMaximumActorsPerScene));
             // A selection that is no longer here is dropped (the human's own rule runs in its editor).
             if (connection.Gizmo.View.Selected is { } chosen && rows.All(row => row.ObjectId != chosen))
@@ -79,10 +77,8 @@ internal sealed class SceneHereTab
     /// <summary>The selected object, here or in Debug the selected human.</summary>
     private RscObjectId? Selected()
     {
-#if RSC_DEVELOPMENT
         if (connection.HumanGizmo?.View.Selected is { } human)
             return human;
-#endif
         return connection.Gizmo.View.Selected;
     }
 
@@ -94,9 +90,7 @@ internal sealed class SceneHereTab
     private void Select(RscObjectId? objectId)
     {
         connection.Gizmo.Select(objectId);
-#if RSC_DEVELOPMENT
         connection.HumanGizmo?.Select(null);
-#endif
     }
 
     /// <summary>UI 2: the selected object's existing editor, from its own tab, under the list.</summary>

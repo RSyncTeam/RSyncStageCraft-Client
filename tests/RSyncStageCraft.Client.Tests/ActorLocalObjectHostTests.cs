@@ -1170,12 +1170,10 @@ public sealed class ActorLocalObjectHostTests
         for (var index = 0; index < ActorCapacityPolicy.ActiveMaximumActorsPerScene - 1; index++)
             Draw(creaturesFirst, first, Actor());
         Assert.Equal(ActorCapacityPolicy.ActiveMaximumActorsPerScene, creaturesFirst.OwnedCount + creaturesFirst.UnresolvedPlaces);
-#if RSC_DEVELOPMENT
         // The plugin's human admission reads exactly this sum (PluginConnection's creature-places count).
         Assert.Equal(RSyncStageCraft.Core.Actors.Humans.HumanCoexistence.SceneFull,
             RSyncStageCraft.Core.Actors.Humans.HumanCoexistence.HumanAdmissionRefusal(
                 creaturesFirst.OwnedCount + creaturesFirst.UnresolvedPlaces));
-#endif
 
         // Human first: its place and the unresolved one leave six for creatures.
         var second = new FakeBackend();

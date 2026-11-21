@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Text.Json;
 using RSyncStageCraft.Core.Appearance;
 
@@ -12,7 +11,7 @@ namespace RSyncStageCraft.Core.Actors.Humans;
 public sealed record HumanGlamourerIdentity(AppearanceCharacterRace Race, byte BodyType);
 
 /// <summary>
-/// HV-6 G8 r1 (Debug only): the actor's 26-byte customize array (every
+/// HV-6 G8 r1: the actor's 26-byte customize array (every
 /// exported field; byte 7's unexported bits per policy P7-a), decoded
 /// before anything is created from the entry's stored Glamourer readback
 /// reference (C7, <c>GetState</c> as JSON), and written to the
@@ -201,4 +200,3 @@ public sealed class HumanCustomizeInitialization
         return properties;
     }
 }
-#endif

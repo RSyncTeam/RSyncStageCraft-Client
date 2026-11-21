@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Text;
 using RSyncStageCraft.Core.Actors.Humans;
 using RSyncStageCraft.Core.Appearance;
@@ -155,4 +154,3 @@ public sealed class HumanSharedPackageTests : IDisposable
         Assert.NotEqual(HumanSharedEntry.EntryIdOf(id), HumanSharedEntry.EntryIdOf(ContentHash.Of("other"u8)));
     }
 }
-#endif

@@ -3,9 +3,7 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility.Raii;
 using RSyncStageCraft.Core.Furniture;
 using RSyncStageCraft.Core.Protocol;
-#if RSC_DEVELOPMENT
 using RSyncStageCraft.Core.Actors.Humans;
-#endif
 
 namespace RSyncStageCraft.Ui;
 
@@ -55,7 +53,6 @@ internal static class ActorStatusDots
     internal static FurnitureUnsupportedReport? ReportFor(IReadOnlyList<FurnitureUnsupportedReport>? reports, RscObjectId objectId) =>
         reports?.FirstOrDefault(report => report.ObjectId == objectId);
 
-#if RSC_DEVELOPMENT
     /// <summary>A human, from the human host's own status: Visible green, Stopped or Removed red, anything else yellow.</summary>
     internal static ActorDot ForHuman(HumanHostObjectStatus? status) => new(
         status?.Kind switch
@@ -65,7 +62,6 @@ internal static class ActorStatusDots
             _ => ActorDotKind.Loading,
         },
         HumanHostStatus.Notice(status));
-#endif
 
     internal static Vector4 Color(ActorDotKind kind) => kind switch
     {

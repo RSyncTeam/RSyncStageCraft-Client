@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using Dalamud.Plugin;
 using Penumbra.Api.Enums;
 using RSyncStageCraft.Core.Actors.Humans;
@@ -19,7 +18,7 @@ using PenumbraSetCutsceneParentIndex = Penumbra.Api.IpcSubscribers.SetCutscenePa
 namespace RSyncStageCraft.Adapters;
 
 /// <summary>
-/// HV-2 only (Debug build, dev plugin): Penumbra through the pinned
+/// HV-2: Penumbra through the pinned
 /// Penumbra.Api 5.15.1 subscribers, for one actor-specific temporary
 /// collection. Bound: <c>ApiVersion</c>, <c>GetModDirectory</c>,
 /// <c>GetGameObjectResourcePaths</c>, <c>GetMetaManipulations</c>,
@@ -277,4 +276,3 @@ internal sealed class HumanActorPenumbraIpc : IHumanActorPenumbra
         }
     }
 }
-#endif

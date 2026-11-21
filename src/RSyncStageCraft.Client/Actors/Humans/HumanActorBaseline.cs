@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Numerics;
 using RSyncStageCraft.Core.Appearance;
 
@@ -12,7 +11,7 @@ public readonly record struct HumanActorPlacement(Vector3 Position, float Rotati
 /// call is made on the game thread and every decision is
 /// <see cref="HumanActorBaseline"/>'s. Nothing here sends anything to the game
 /// server, calls another plugin or writes the object kind. The only
-/// implementation is the plugin's Debug-only HV-1 adapter.
+/// implementation is the plugin's HV-1 adapter.
 /// </summary>
 public interface IHumanActorBackend
 {
@@ -220,7 +219,7 @@ public interface IHumanActorShowCheck
 }
 
 /// <summary>
-/// HV-1 (Debug only): one regular, visible, client-only human actor, created
+/// HV-1: one regular, visible, client-only human actor, created
 /// and deleted correctly, with no Penumbra, Glamourer or Customize+ call and
 /// no IVCS dependency. The sequence follows the game's own initialization as
 /// a posing tool's complete spawn does it, with RSC's ownership proof and
@@ -466,6 +465,9 @@ public sealed class HumanActorBaseline
             return Refuse("a spawn from an entry needs the Penumbra, Glamourer and Customize+ stages and W-3");
         if (plan is not null && plan.DrawObject is null)
             return Refuse("a spawn from an entry needs the draw-object read");
+        // D-8: a shared placement with a non-finite value is refused before anything is created, as Move declines one.
+        if (plan?.Placement is { } planned && !IsFinite(planned))
+            return Refuse("the placement is not finite");
         if (plan is not null && plan.TestScale && plan.Profile is not null)
             return Refuse("the test scale and an entry's profile are mutually exclusive");
         if (Stop is not null)
@@ -636,9 +638,8 @@ public sealed class HumanActorBaseline
         var placement = plan?.Placement ?? InFrontOf(beside);
         if (Write(candidate, "placement", owned => backend.Place(owned, placement)) is { } lostAtPlacement)
             return Lost(lostAtPlacement);
-        if (backend.ReadPlacement(address) is not { } placed ||
-            Vector3.Distance(placed.Position, placement.Position) > PlacementTolerance ||
-            MathF.Abs(placed.Rotation - placement.Rotation) > PlacementTolerance)
+        // D-8: the read-back must be positively within the tolerance, as Move's is (I1 r4, F-1); a non-finite value never is.
+        if (!ReadsBackAt(backend.ReadPlacement(address), placement, wrapYaw: false))
             return Halt("placement", "the placement did not read back", candidate);
         if (Write(candidate, "untargetable", owned => backend.MakeUntargetable(owned)) is { } lostAtTargetable)
             return Lost(lostAtTargetable);
@@ -699,13 +700,16 @@ public sealed class HumanActorBaseline
     /// </summary>
     internal static bool ReadsBackAt(HumanActorPlacement? read, HumanActorPlacement target, bool wrapYaw)
     {
-        if (read is not { } value ||
-            !float.IsFinite(value.Position.X) || !float.IsFinite(value.Position.Y) || !float.IsFinite(value.Position.Z) ||
-            !float.IsFinite(value.Rotation))
+        if (read is not { } value || !IsFinite(value))
             return false;
         var facing = wrapYaw ? YawDifference(value.Rotation, target.Rotation) : MathF.Abs(value.Rotation - target.Rotation);
         return Vector3.Distance(value.Position, target.Position) <= PlacementTolerance && facing <= PlacementTolerance;
     }
+
+    /// <summary>Every coordinate and the facing are finite numbers.</summary>
+    private static bool IsFinite(HumanActorPlacement placement) =>
+        float.IsFinite(placement.Position.X) && float.IsFinite(placement.Position.Y) && float.IsFinite(placement.Position.Z) &&
+        float.IsFinite(placement.Rotation);
 
     /// <summary>I1 r3: a draw object's rotation for a yaw (radians, about the vertical axis), as RSC's creature actors set it.</summary>
     public static Quaternion DrawnRotation(float yaw) => Quaternion.CreateFromAxisAngle(Vector3.UnitY, yaw);
@@ -1796,4 +1800,3 @@ public sealed class HumanActorBaseline
         public int AssignedUpdate { get; set; }
     }
 }
-#endif

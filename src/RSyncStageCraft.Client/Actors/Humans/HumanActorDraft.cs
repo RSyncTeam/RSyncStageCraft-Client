@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Numerics;
 using RSyncStageCraft.Core.Furniture;
 using RSyncStageCraft.Core.Protocol;
@@ -13,7 +12,7 @@ public readonly record struct HumanActorDraftApply(
     string? Message);
 
 /// <summary>
-/// I1 (Debug only): the selected own human's typed fields, position and
+/// I1: the selected own human's typed fields, position and
 /// facing only (a human has no scale), as one draft like
 /// <see cref="ActorDraft"/>. Editing changes only the draft;
 /// <see cref="TryApply"/> gives one transform from the revision the edits
@@ -126,4 +125,3 @@ public sealed class HumanActorDraft
 
     private static float Pick(float typed, float shown) => MathF.Abs(typed - shown) <= PositionTolerance ? shown : typed;
 }
-#endif

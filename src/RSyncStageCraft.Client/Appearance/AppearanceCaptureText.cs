@@ -19,19 +19,10 @@ public static class AppearanceCaptureText
 
     public const string StateOnlyLabel = "State only - no Penumbra mod files";
 
-    /// <summary>Shown with every saved-design capture summary.</summary>
-    public const string SavedDesignMetadataNotice =
-        "Its Glamourer text still includes the design's name, Glamourer folder, dates, description, tags, links to your other designs " +
-        "and Penumbra mod associations (mod folder names, names and settings, not files). Group members who can read this entry " +
-        "receive this text. A copied saved design may include its description, tags and mod-association metadata, but Glamourer " +
-        "may not preserve every association. Penumbra mod files are never included, and the copy's appearance may differ.";
-
     public static string Title(AppearanceCapturePlan plan)
     {
         ArgumentNullException.ThrowIfNull(plan);
-        return plan.Source == AppearanceCaptureSource.SavedDesign
-            ? $"Saved Glamourer design \"{plan.DesignName}\" ({StateOnlyLabel})"
-            : "Your current character";
+        return "Your current character";
     }
 
     /// <summary>What is uploaded if the owner confirms, and what never leaves the computer.</summary>
@@ -55,12 +46,6 @@ public static class AppearanceCaptureText
     {
         ArgumentNullException.ThrowIfNull(plan);
         var warnings = new List<string>();
-        if (plan.Source == AppearanceCaptureSource.SavedDesign)
-        {
-            warnings.Add("This saved design is captured as Glamourer state only. Its Penumbra mod files are not included.");
-            // What the design's Glamourer text still carries.
-            warnings.Add(SavedDesignMetadataNotice);
-        }
         if (plan.PenumbraMetaExcluded)
             warnings.Add("Penumbra meta changes are not included; the captured appearance may be incomplete.");
         if (plan.SwappedPaths > 0)

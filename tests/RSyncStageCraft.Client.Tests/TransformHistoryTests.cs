@@ -796,7 +796,6 @@ public sealed class FurnitureGizmoReceiptTests
     }
 }
 
-#if RSC_DEVELOPMENT
 /// <summary>UI 3 r1: the human gizmo's receipts, for its typed fields and Move to me (no drag setup).</summary>
 public sealed class HumanGizmoReceiptTests
 {
@@ -890,4 +889,3 @@ public sealed class HumanGizmoReceiptTests
         Assert.Equal(0, fixture.History.Count);
     }
 }
-#endif

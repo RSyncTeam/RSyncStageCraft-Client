@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using RSyncStageCraft.Core.Actors.Humans;
 using RSyncStageCraft.Core.Appearance;
 using RSyncStageCraft.Core.Protocol;
@@ -226,4 +225,3 @@ public sealed class HumanSharedEndToEndTests : IDisposable
         Assert.Equal(0, b.Cache.Usage.InUseEntries);
     }
 }
-#endif

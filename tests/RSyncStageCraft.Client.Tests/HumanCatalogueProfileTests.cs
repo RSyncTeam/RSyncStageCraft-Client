@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Text;
 using RSyncStageCraft.Core.Actors.Humans;
 
@@ -450,4 +449,3 @@ internal sealed class FakeProfileReads : IHumanCatalogueProfileReads
         return Fingerprint;
     }
 }
-#endif

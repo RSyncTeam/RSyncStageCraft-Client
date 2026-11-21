@@ -613,7 +613,7 @@ public sealed class AppearanceCacheLimitTests : IDisposable
     public async Task ACapturesWorkingFileIsReservedWithinTheLimitUntilThePlanIsDisposed()
     {
         var work = Folder();
-        var read = new AppearanceCaptureRead(AppearanceCaptureSource.SavedDesign, "design-base64-state", [], "Evening look");
+        var read = new AppearanceCaptureRead(AppearanceCaptureSource.CurrentCharacter, "design-base64-state", []);
         var state = Encoding.UTF8.GetByteCount(read.GlamourerState);
 
         // No room: refused before anything is written.

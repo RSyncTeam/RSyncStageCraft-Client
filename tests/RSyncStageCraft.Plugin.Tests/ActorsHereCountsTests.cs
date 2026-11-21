@@ -9,7 +9,6 @@ namespace RSyncStageCraft.Tests;
 /// </summary>
 public sealed class ActorsHereCountsTests
 {
-#if RSC_DEVELOPMENT
     [Theory]
     [InlineData(0, 0, "0 of at most 8 actors · Human 0 of 1 · Non-Human 0")]
     [InlineData(1, 0, "1 of at most 8 actors · Human 1 of 1 · Non-Human 0")]
@@ -17,11 +16,4 @@ public sealed class ActorsHereCountsTests
     [InlineData(1, 7, "8 of at most 8 actors · Human 1 of 1 · Non-Human 7")]
     public void TheLineShowsTheCombinedCountAndEachKind(int humans, int nonHumans, string expected) =>
         Assert.Equal(expected, ActorsHereCounts.Text(humans, nonHumans));
-#else
-    [Theory]
-    [InlineData(0, "0 of at most 8 actors · Non-Human 0")]
-    [InlineData(8, "8 of at most 8 actors · Non-Human 8")]
-    public void TheLineShowsTheCountOfNonHumans(int nonHumans, string expected) =>
-        Assert.Equal(expected, ActorsHereCounts.Text(nonHumans));
-#endif
 }

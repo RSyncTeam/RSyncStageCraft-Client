@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Numerics;
 using RSyncStageCraft.Core.Actors;
 using RSyncStageCraft.Core.Actors.Humans;
@@ -541,4 +540,3 @@ internal sealed class FakeHumanActorScene : IHumanActorBackend
         public float DrawnRotation { get; set; }
     }
 }
-#endif

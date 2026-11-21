@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Numerics;
 using RSyncStageCraft.Core.Actors.Humans;
 
@@ -203,4 +202,3 @@ public sealed class HumanActorMoveTests
         Assert.Equal(0.5f, HumanActorBaseline.YawDifference(0.25f, -0.25f), 5);
     }
 }
-#endif

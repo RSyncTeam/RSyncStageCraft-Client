@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using RSyncStageCraft.Core.Appearance;
 
 namespace RSyncStageCraft.Core.Actors.Humans;
@@ -7,7 +6,7 @@ namespace RSyncStageCraft.Core.Actors.Humans;
 /// HV-2's whole Penumbra surface, through Penumbra's public IPC only. Every
 /// member is called on the game thread and is total: a provider that does not
 /// answer gives null or false. The only implementation is the plugin's
-/// Debug-only HV-2 adapter. There is no forced assignment, no
+/// HV-2 adapter. There is no forced assignment, no
 /// <c>SetCollectionForObject</c>, no collection-wide write and no Penumbra
 /// redraw: the actor is undrawn and drawn again by RSC itself.
 /// </summary>
@@ -121,7 +120,7 @@ public sealed record HumanActorPenumbraPackage(
 }
 
 /// <summary>
-/// HV-2 (Debug only): one actor-specific temporary collection for HV-1's
+/// HV-2: one actor-specific temporary collection for HV-1's
 /// visible human, through Penumbra's ordinary pipeline. Called by
 /// <see cref="HumanActorBaseline"/> only, on the game thread, after the
 /// actor's first draw (still at alpha 0):
@@ -670,4 +669,3 @@ public sealed class HumanActorPenumbraStage
         public bool AssignAttempted { get; set; }
     }
 }
-#endif

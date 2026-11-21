@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Text;
 using System.Text.Json;
 
@@ -12,7 +11,7 @@ namespace RSyncStageCraft.Core.Actors.Humans;
 /// apply with this spawn's key. Every call is made on the game thread. A
 /// provider that does not answer throws; the stage treats every throw after an apply was
 /// requested as an uncertain state. The only implementation is the plugin's
-/// Debug-only HV-3 adapter.
+/// HV-3 adapter.
 /// </summary>
 public interface IHumanActorGlamourer
 {
@@ -71,7 +70,7 @@ public enum HumanGlamourerState
 }
 
 /// <summary>
-/// HV-3 (Debug only): one Glamourer state for HV-2's actor, equipment only,
+/// HV-3: one Glamourer state for HV-2's actor, equipment only,
 /// by object index only. Called by <see cref="HumanActorBaseline"/> only.
 /// <list type="number">
 /// <item>The gate: Glamourer API (1, ≥8), Glamourer exactly 1.7.1.3 and
@@ -1030,4 +1029,3 @@ public static class HumanGlamourerComparison
         return properties;
     }
 }
-#endif

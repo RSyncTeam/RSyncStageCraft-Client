@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Security.Cryptography;
 using System.Text;
 using RSyncStageCraft.Core.Actors.Humans;
@@ -128,4 +127,3 @@ public sealed class HumanPuppetT3ObservationTests
             HumanPuppetT3Observations.CompareSkeletons([new("puppet skeleton", "no human draw object")], player));
     }
 }
-#endif

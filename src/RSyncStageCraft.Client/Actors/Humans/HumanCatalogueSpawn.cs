@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Buffers;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -6,7 +5,7 @@ using RSyncStageCraft.Core.Appearance;
 
 namespace RSyncStageCraft.Core.Actors.Humans;
 
-// HV-5 M2 (Debug only): a spawn from one local catalogue entry. The entry is
+// HV-5 M2: a spawn from one local catalogue entry. The entry is
 // read and never modified; its stored files are held open for the actor's
 // whole life and released last, only once the actor's deletion and the
 // temporary collection's removal are both confirmed (amendment 1 §3).
@@ -964,38 +963,6 @@ public sealed class HumanCatalogueDeformerRecheck : IHumanActorShowCheck
     }
 }
 /// <summary>
-/// HV-5 M2 (U-6): the spawn steps. The test scale is its own step,
-/// <c>spawn-test-scale &lt;label&gt;</c>, never a suffix, so every valid label
-/// (including one that ends in " test-scale") stays addressable by
-/// <c>spawn &lt;label&gt;</c>; the label rule is unchanged.
-/// </summary>
-public static class HumanCatalogueSpawnCommand
-{
-    public const string Spawn = "spawn";
-    public const string SpawnTestScale = "spawn-test-scale";
-
-    /// <summary>True for either spawn step with a non-empty rest; <paramref name="label"/> is the rest as typed (the label rule trims it).</summary>
-    public static bool TryParse(string? step, out string label, out bool testScale)
-    {
-        label = string.Empty;
-        testScale = false;
-        if (step is null)
-            return false;
-        foreach (var (verb, scaled) in new[] { (SpawnTestScale, true), (Spawn, false) })
-        {
-            var lead = verb + " ";
-            if (step.StartsWith(lead, StringComparison.Ordinal) && step.Length > lead.Length)
-            {
-                label = step[lead.Length..];
-                testScale = scaled;
-                return true;
-            }
-        }
-        return false;
-    }
-}
-
-/// <summary>
 /// HV-5 M2 (item 7): the same-process record of retained holds, independent of
 /// the disk. An environment variable of the game process (never written to
 /// the system or user environment) holds the process's id and start time and
@@ -1042,4 +1009,3 @@ public static class HumanCatalogueRetentionMarker
         return id == process.Id && start == process.StartTicksUtc;
     }
 }
-#endif

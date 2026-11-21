@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Buffers;
 using System.Security.Cryptography;
 using System.Text;
@@ -626,4 +625,3 @@ public static class HumanCatalogueCapture
         }
     }
 }
-#endif

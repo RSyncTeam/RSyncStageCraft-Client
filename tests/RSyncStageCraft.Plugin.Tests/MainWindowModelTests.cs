@@ -382,7 +382,6 @@ public sealed class MainWindowModelTests
         Assert.Equal("Furniture 0 · Lights 0 · Actors 0 of 8", SceneHere.Counts([], 8));
     }
 
-#if RSC_DEVELOPMENT
     [Fact]
     public void SceneHereListsTheScenesHumansAsActorsOwnedById()
     {
@@ -406,7 +405,6 @@ public sealed class MainWindowModelTests
         Assert.Equal("Furniture 0 · Lights 0 · Actors 3 of 8", SceneHere.Counts(rows, 8));
     }
 
-#endif
     [Fact]
     public void RetryIsOfferedWhenAnyReportHasFailed()
     {

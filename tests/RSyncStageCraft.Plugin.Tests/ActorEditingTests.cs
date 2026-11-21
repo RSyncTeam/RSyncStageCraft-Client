@@ -1,9 +1,7 @@
 using RSyncStageCraft.Core.Furniture;
 using RSyncStageCraft.Core.Protocol;
 using RSyncStageCraft.Ui;
-#if RSC_DEVELOPMENT
 using RSyncStageCraft.Core.Actors.Humans;
-#endif
 
 namespace RSyncStageCraft.Tests;
 
@@ -45,7 +43,6 @@ public sealed class ActorEditingTests
         Assert.Null(ActorStatusDots.ReportFor(null, First));
     }
 
-#if RSC_DEVELOPMENT
     // The expected dot is a name: ActorDotKind is internal and cannot be a public theory's parameter type.
     [Theory]
     [InlineData(HumanHostStatusKind.Visible, "Visible")]
@@ -64,7 +61,6 @@ public sealed class ActorEditingTests
     [Fact]
     public void AHumanWithoutAStatusIsLoading() =>
         Assert.Equal(new ActorDot(ActorDotKind.Loading, HumanHostStatus.Notice(null)), ActorStatusDots.ForHuman(null));
-#endif
 
     [Fact]
     public void ConfirmDeleteStaysArmedOnlyForTheSameSelectionInTheSameScene()

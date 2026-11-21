@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using RSyncStageCraft.Core.Actors.Humans;
 using RSyncStageCraft.Core.Actors;
 using RSyncStageCraft.Core.Receiver.Ports;
@@ -1714,6 +1713,78 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         Assert.Empty(customizePlus.Profiles);
     }
 
+    /// <summary>D-8: a finite shared placement, with one of X, Y, Z (0 to 2) or the yaw (3) replaced by <paramref name="value"/>.</summary>
+    private static HumanActorPlacement PlacementWith(int axis, float value)
+    {
+        var position = new System.Numerics.Vector3(14f, 0.5f, -1f);
+        var yaw = -1.25f;
+        switch (axis)
+        {
+            case 0: position.X = value; break;
+            case 1: position.Y = value; break;
+            case 2: position.Z = value; break;
+            default: yaw = value; break;
+        }
+        return new HumanActorPlacement(position, yaw);
+    }
+
+    [Theory]
+    [InlineData(0, float.NaN)]
+    [InlineData(0, float.PositiveInfinity)]
+    [InlineData(0, float.NegativeInfinity)]
+    [InlineData(1, float.NaN)]
+    [InlineData(1, float.PositiveInfinity)]
+    [InlineData(1, float.NegativeInfinity)]
+    [InlineData(2, float.NaN)]
+    [InlineData(2, float.PositiveInfinity)]
+    [InlineData(2, float.NegativeInfinity)]
+    [InlineData(3, float.NaN)]
+    [InlineData(3, float.PositiveInfinity)]
+    [InlineData(3, float.NegativeInfinity)]
+    public void D8ANonFiniteSharedPlacementIsRefusedBeforeAnythingIsCreated(int axis, float value)
+    {
+        var baseline = Baseline();
+
+        Assert.False(baseline.Spawn(Plan() with { Placement = PlacementWith(axis, value) }));
+
+        Assert.Equal("the placement is not finite", baseline.LastSpawnRefusal);
+        Assert.Contains(Prefix + "refused: the placement is not finite.", lines);
+        Assert.Null(baseline.Stop);
+        Assert.DoesNotContain("create", scene.Calls);
+        Assert.DoesNotContain(scene.Calls, call => call.StartsWith("place", StringComparison.Ordinal));
+        Assert.Equal(0, baseline.LiveCount);
+        // Not latched: a finite placement spawns afterwards.
+        Assert.True(baseline.Spawn(Plan() with { Placement = PlacementWith(axis, 0f) }), string.Join(" | ", lines));
+        Assert.Null(baseline.LastSpawnRefusal);
+    }
+
+    [Theory]
+    [InlineData(0, float.NaN)]
+    [InlineData(0, float.PositiveInfinity)]
+    [InlineData(0, float.NegativeInfinity)]
+    [InlineData(1, float.NaN)]
+    [InlineData(1, float.PositiveInfinity)]
+    [InlineData(1, float.NegativeInfinity)]
+    [InlineData(2, float.NaN)]
+    [InlineData(2, float.PositiveInfinity)]
+    [InlineData(2, float.NegativeInfinity)]
+    [InlineData(3, float.NaN)]
+    [InlineData(3, float.PositiveInfinity)]
+    [InlineData(3, float.NegativeInfinity)]
+    public void D8ANonFinitePlacementReadBackAtTheSpawnIsAStopAndTheActorIsCleanedUp(int axis, float value)
+    {
+        // "difference > tolerance" is false for NaN, so the spawn's read-back is tested positively, as Move's is.
+        var baseline = Baseline();
+        scene.PlacementReadsAs = PlacementWith(axis, value);
+
+        Assert.False(baseline.Spawn(Plan() with { Placement = PlacementWith(axis, 0f) }));
+
+        Assert.Equal("placement: the placement did not read back", baseline.Stop);
+        Assert.Contains(lines, line => line.Contains("STOP at placement: the placement did not read back", StringComparison.Ordinal));
+        Assert.False(scene.Exists(200));
+        Assert.Equal(0, baseline.LiveCount);
+    }
+
     [Fact]
     public void TheTestScaleAndAnEntryProfileTogetherAreRefusedBeforeAnythingIsCreated()
     {
@@ -2507,4 +2578,3 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         public void DeleteComObject(int comIndex) => scene.Calls.Add($"delete ignored {comIndex}");
     }
 }
-#endif

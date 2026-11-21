@@ -416,50 +416,6 @@ public sealed class AppearanceCaptureSkeletonGroupTests : IDisposable
         Assert.Equal(12, plan.Excluded.Count(entry => entry.Reason == AppearanceCaptureExclusion.SkeletonGroupRefused));
     }
 
-    // ---------- preview only: refused locally, before any request ----------
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task AFormatTwoUploadIsRefusedLocallyAfterTheSnapshotIsCheckedAgain(bool changeAfterCapture)
-    {
-        var sklb = Write("base.sklb", Sklb());
-        var reader = new Reader { Read = Read(Local(sklb, BaseSklb)) };
-        var service = new FakeAppearanceService();
-        var cache = new AppearanceBlobCache(Path.Combine(root, "cache"));
-        using var client = new AppearanceTransferClient(() => service.Settings("alice"), cache, null, service);
-        var authoring = new AppearanceAuthoring(reader, client, () => Owner, cache.TemporaryDirectory, On);
-
-        var captured = await authoring.CaptureCurrentCharacterAsync(CancellationToken.None);
-        using var plan = captured.Plan!;
-        Assert.True(plan.PreviewOnly);
-        if (changeAfterCapture)
-            File.WriteAllBytes(sklb, Sklb(payload: 64));
-
-        var uploaded = await authoring.UploadAsync(plan, AppearanceUploadTarget.NewEntry("Look"), CancellationToken.None);
-
-        Assert.Equal(
-            changeAfterCapture ? AppearanceTransferStatus.CaptureChanged : AppearanceTransferStatus.SkeletonGroupUploadNotEnabled,
-            uploaded.Result.Status);
-        Assert.Empty(service.Requests);
-    }
-
-    [Fact]
-    public async Task AFormatOneCaptureWithGroupsOnStillUploads()
-    {
-        var reader = new Reader { Read = Read(Vanilla(BaseSklb), Local(Write("top.mdl", RandomNumberGenerator.GetBytes(300)), Model)) };
-        var service = new FakeAppearanceService();
-        var cache = new AppearanceBlobCache(Path.Combine(root, "cache"));
-        using var client = new AppearanceTransferClient(() => service.Settings("alice"), cache, null, service);
-        var authoring = new AppearanceAuthoring(reader, client, () => Owner, cache.TemporaryDirectory, On);
-
-        using var plan = (await authoring.CaptureCurrentCharacterAsync(CancellationToken.None)).Plan!;
-        Assert.False(plan.PreviewOnly);
-        var uploaded = await authoring.UploadAsync(plan, AppearanceUploadTarget.NewEntry("Look"), CancellationToken.None);
-
-        Assert.True(uploaded.Result.Succeeded);
-    }
-
     // ---------- unchanged when skeleton groups are off ----------
 
     [Fact]
@@ -500,17 +456,6 @@ public sealed class AppearanceCaptureSkeletonGroupTests : IDisposable
             Assert.Equal(today!.BundleId, manifest.BundleId);
             Assert.DoesNotContain(AppearanceCaptureText.Warnings(plan), line => line.Contains("keleton", StringComparison.Ordinal));
         }
-    }
-
-    [Fact]
-    public async Task ASavedDesignNeverHasAGroup()
-    {
-        var read = new AppearanceCaptureRead(AppearanceCaptureSource.SavedDesign, "design-state", [], "Look", CharacterRace: VieraRava);
-
-        using var plan = await Plan(read);
-
-        Assert.Equal(AppearanceSkeletonGroupOutcome.NotPresent, plan.SkeletonGroup);
-        Assert.Equal(1, plan.Manifest!.FormatVersion);
     }
 
     [Fact]
@@ -606,13 +551,5 @@ public sealed class AppearanceCaptureSkeletonGroupTests : IDisposable
             BinaryPrimitives.WriteInt32LittleEndian(data.AsSpan(4 + i * 12 + 4), i == n - 1 ? tablesEnd : 0);
         }
         return data;
-    }
-
-    private sealed class Reader : IAppearanceCaptureReader
-    {
-        public AppearanceCaptureRead? Read { get; set; }
-
-        public Task<AppearanceReadResult<AppearanceCaptureRead>> ReadCurrentCharacterAsync(CancellationToken cancellationToken) =>
-            Task.FromResult(new AppearanceReadResult<AppearanceCaptureRead>(AppearanceReadStatus.Ok, Read));
     }
 }

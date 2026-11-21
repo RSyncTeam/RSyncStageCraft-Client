@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using RSyncStageCraft.Core.Actors.Humans;
 using RSyncStageCraft.Core.Appearance;
 
@@ -514,30 +513,6 @@ public sealed class HumanCatalogueRevisionTests : IDisposable
 
     // ---------- U-6: the spawn steps ----------
 
-    [Theory]
-    [InlineData("spawn Rsc One", "Rsc One", false)]
-    [InlineData("spawn Rsc One test-scale", "Rsc One test-scale", false)]
-    [InlineData("spawn test-scale", "test-scale", false)]
-    [InlineData("spawn-test-scale Rsc One", "Rsc One", true)]
-    [InlineData("spawn-test-scale Rsc One test-scale", "Rsc One test-scale", true)]
-    [InlineData("spawn-test-scale spawn-test-scale", "spawn-test-scale", true)]
-    public void EveryLabelIsAddressableAndTheTestScaleIsItsOwnStep(string step, string label, bool testScale)
-    {
-        Assert.True(HumanCatalogueSpawnCommand.TryParse(step, out var parsed, out var scaled));
-        Assert.Equal((label, testScale), (parsed, scaled));
-        // Each parsed label is valid under the unchanged label rule.
-        Assert.Equal(label, HumanCatalogueLabel.Normalize(parsed, out _));
-    }
-
-    [Theory]
-    [InlineData(null)]
-    [InlineData("spawn")]
-    [InlineData("spawn ")]
-    [InlineData("spawn-test-scale")]
-    [InlineData("spawnRsc One")]
-    [InlineData("capture Rsc One")]
-    public void OtherTextIsNotASpawnStep(string? step) => Assert.False(HumanCatalogueSpawnCommand.TryParse(step, out _, out _));
-
     // ---------- item 7: the same-process marker ----------
 
     [Fact]
@@ -570,4 +545,3 @@ public sealed class HumanCatalogueRevisionTests : IDisposable
         }
     }
 }
-#endif
