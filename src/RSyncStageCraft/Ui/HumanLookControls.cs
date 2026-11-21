@@ -1,5 +1,6 @@
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using RSyncStageCraft.Core.Actors.Humans;
 using RSyncStageCraft.Core.Connection;
@@ -24,7 +25,11 @@ namespace RSyncStageCraft.Ui;
 /// your current profile. Nothing in Customize+ is changed at either step.
 /// Candidate S also adds, for the chosen saved look, Rename and a confirmed
 /// Delete saved look (local only), and Redraw my character beside Save (one
-/// request per press, no capture after it, no retry).
+/// request per press, no capture after it, no retry). Candidate S r4 (UI
+/// only): the explanations are in word-wrapped tooltips (an info marker
+/// beside a heading or field, or the button's own hover, which also works
+/// while it is disabled and then names why); errors, refusals and results
+/// stay visible in the panel.
 /// </summary>
 internal sealed class HumanLookControls
 {
@@ -45,20 +50,27 @@ internal sealed class HumanLookControls
     internal const string StepUpload = "2. Upload & Publish a saved look";
     internal const string StepPublish = "3. Place it in Actors";
     internal const string StepPublishNote =
-        "When Upload & Publish reports Ready in Actors, open Actors and press Place human here. Nothing is placed before that. " +
-        "My appearances keeps Publish, Unpublish, Delete and Use in Actors for every look.";
+        "When Upload & Publish reports Ready in Actors, open Actors and press Place human here. Placement is a separate step. " +
+        "My appearances also provides Publish, Unpublish, Delete and Use in Actors.";
     internal const string SaveNeedsIdle =
         "Save as human look waits until no human actor is shown or prepared on this client and no stored files are held.";
     internal const string LocalOnlyNote =
         "Saving and loading stay on this client, connected or not. Nothing is uploaded until you press Upload & Publish.";
-    // Candidate S: what Save reads, and when a profile is stored.
-    internal const string SaveDisclosure =
-        "Save reads your character's Penumbra files and Glamourer state, and your active normal Customize+ profile, in each of its two reads " +
-        "(before and after the files are copied, which must match). If you have an active normal profile, it is stored with this saved look. " +
-        "If Customize+ is not loaded, or it reports no active normal profile, the look is saved without one. If the profile cannot be read, " +
-        "or is incompatible, malformed or has no usable bone, nothing is saved. The result line says whether a profile was stored. " +
-        "Nothing in Customize+ is changed. Temporary profiles, the Customize+ editor and its global default profile cannot be read, " +
-        "and Customize+ does not report whether it is turned off in its settings: an active profile is stored even then.";
+    // Candidate S: what Save reads, and when a profile is stored. Candidate S r4: the same disclosure, in three tooltip sections.
+    internal const string SaveReadsHeading = "What Save reads";
+    internal const string SaveReads =
+        "Your character's Penumbra files and Glamourer state, and your active normal Customize+ profile, in each of two snapshots " +
+        "(before and after the files are copied). Both snapshots must match, or nothing is saved.";
+    internal const string SaveProfileHeading = "Customize+";
+    internal const string SaveProfile =
+        "If you have an active normal profile, it is stored with this saved look automatically. If Customize+ is not loaded, or it reports " +
+        "no active normal profile, the look is saved without one. If the profile cannot be read, or is incompatible, malformed or has no " +
+        "usable bone, nothing is saved. The result line says whether a profile was stored.";
+    internal const string SaveLimitsHeading = "Limits";
+    internal const string SaveLimits =
+        "Nothing in Customize+ is changed. Temporary profiles, the Customize+ editor and its global default profile cannot be read. " +
+        "Customize+ does not report whether it is turned off in its settings: while it is still loaded, an active profile is stored even then.";
+    internal const string PendingNote = "An operation is queued or running. Wait for its result.";
     internal const string RedrawLabel = "Redraw my character";
     internal const string RedrawNote =
         "Asks Penumbra to redraw your own character once. Nothing is captured, retried or changed in Glamourer, Penumbra's settings or Customize+.";
@@ -70,8 +82,11 @@ internal sealed class HumanLookControls
         "if it has one. Your current Customize+ profile is never read. Publishing happens only after the upload is confirmed; " +
         "then the look is chosen in Actors. Placing stays a separate step.";
     internal const string AfterSaveNote = "After saving, press Load saved looks to list it.";
-    internal const string LocalManageNote =
-        "Rename and Delete saved look change only this PC's saved looks. Published copies in My appearances and placed actors are not changed.";
+    internal const string RenameNote =
+        "Changes this saved look's name on this PC only. Its published copy in My appearances and any placed actor are not changed.";
+    internal const string DeleteNote =
+        "Deletes this saved look from this PC only, after you confirm. Files another saved look uses are kept. " +
+        "Its published copy in My appearances and any placed actor are not changed.";
     internal const string DeleteDisclosure =
         "Removes this saved look from this PC. Its published copy, if any, and any placed actor are not changed. Files another saved look uses are kept.";
 
@@ -90,7 +105,7 @@ internal sealed class HumanLookControls
         var view = run.Debug.Snapshot();
         var state = connection.Service.Status.State;
         if (view.ActionPending)
-            ImGui.TextDisabled("An operation is queued or running. Wait for its result.");
+            ImGui.TextDisabled(PendingNote);
         DrawProblems(view);
 
         ImGui.Spacing();
@@ -99,7 +114,7 @@ internal sealed class HumanLookControls
         DrawUpload(connection, run, view, state);
         ImGui.Spacing();
         ImGui.TextUnformatted(StepPublish);
-        ImGui.TextDisabled(StepPublishNote);
+        Info(StepPublishNote);
         ImGui.Spacing();
         ImGui.Separator();
     }
@@ -124,14 +139,12 @@ internal sealed class HumanLookControls
     private void DrawSave(HumanCatalogueRun run, AppearanceDebugSnapshot view)
     {
         ImGui.TextUnformatted(StepSave);
-        ImGui.TextDisabled(LocalOnlyNote);
+        Info(LocalOnlyNote);
         ImGui.SetNextItemWidth(240);
         ImGui.InputText("Look label", ref lookLabel, 64);
         var validLook = HumanCatalogueLabel.Normalize(lookLabel, out var lookRefusal) is not null;
         // Candidate S: no Customize+ choice; the step reads the current profile and stores it when there is one.
-        ImGui.PushTextWrapPos(0f);
-        ImGui.TextDisabled(SaveDisclosure);
-        ImGui.PopTextWrapPos();
+        Info((SaveReadsHeading, SaveReads), (SaveProfileHeading, SaveProfile), (SaveLimitsHeading, SaveLimits));
         // The runner keeps its own checks (game state, no human shown or prepared, no held files, the player re-checked).
         var saveBlock = view.SharedBusy ? SaveNeedsIdle
             : !validLook ? lookRefusal ?? "Choose a valid label."
@@ -141,6 +154,8 @@ internal sealed class HumanLookControls
             if (ImGui.Button("Save as human look"))
                 run.RequestStep(HumanCatalogueCaptureCommand.Capture + lookLabel + HumanCatalogueCaptureCommand.CurrentProfile);
         }
+        // Candidate S r4: the hover names why Save is disabled, or what to do after saving.
+        ItemTooltip(view.ActionPending ? PendingNote : saveBlock ?? AfterSaveNote);
         // Candidate S: one explicit redraw request per press; the runner checks again and never captures after it.
         ImGui.SameLine();
         using (ImRaii.Disabled(view.ActionPending || view.SharedBusy))
@@ -148,11 +163,8 @@ internal sealed class HumanLookControls
             if (ImGui.Button(RedrawLabel))
                 run.RequestStep(HumanCatalogueManageCommand.Redraw);
         }
-        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip(view.SharedBusy ? "Redraw my character waits until no human actor is shown or prepared on this client." : RedrawNote);
-        ImGui.PushTextWrapPos(0f);
-        ImGui.TextDisabled(saveBlock ?? AfterSaveNote);
-        ImGui.PopTextWrapPos();
+        ItemTooltip(view.ActionPending ? PendingNote
+            : view.SharedBusy ? "Redraw my character waits until no human actor is shown or prepared on this client." : RedrawNote);
     }
 
     private void DrawUpload(PluginConnection connection, HumanCatalogueRun run, AppearanceDebugSnapshot view,
@@ -204,11 +216,14 @@ internal sealed class HumanLookControls
             if (ImGui.Button("Upload & Publish") && chosen is not null)
                 run.RequestStep("upload-publish " + chosen.Label + (chosen.HasProfile ? HumanCatalogueCaptureCommand.WithProfile : string.Empty));
         }
-        ImGui.PushTextWrapPos(0f);
-        ImGui.TextDisabled(uploadBlock ?? UploadNote);
+        // Candidate S r4: the hover names why Upload & Publish is disabled (connection, SyncReady, sign-in, host, choice), or what it does.
+        ItemTooltip(view.ActionPending ? PendingNote : uploadBlock ?? UploadNote);
         if (connection.HumanShared?.LastUpload is { } last)
+        {
+            ImGui.PushTextWrapPos(0f);
             ImGui.TextUnformatted("Last upload: " + last);
-        ImGui.PopTextWrapPos();
+            ImGui.PopTextWrapPos();
+        }
     }
 
     /// <summary>
@@ -227,6 +242,7 @@ internal sealed class HumanLookControls
                 renameText = chosen.Label;
                 deleteArmed = null;
             }
+            ItemTooltip(view.ActionPending ? PendingNote : RenameNote);
         }
         else
         {
@@ -267,6 +283,7 @@ internal sealed class HumanLookControls
                     renameText = null;
                 }
             }
+            ItemTooltip(view.ActionPending ? PendingNote : chosen.ShortId.Length == 0 ? "Press Load saved looks again to delete this saved look." : DeleteNote);
         }
         else
         {
@@ -283,8 +300,59 @@ internal sealed class HumanLookControls
             ImGui.TextColored(Waiting, $"Delete \"{chosen.Label}\"? " + DeleteDisclosure);
             ImGui.PopTextWrapPos();
         }
-        ImGui.PushTextWrapPos(0f);
-        ImGui.TextDisabled(LocalManageNote);
+    }
+
+    /// <summary>Candidate S r4: the width every tooltip here wraps at, in font sizes.</summary>
+    private const float TooltipWidthInFonts = 28f;
+
+    /// <summary>Candidate S r4: a small info marker on the same line, with a word-wrapped tooltip.</summary>
+    private static void Info(string text)
+    {
+        ImGui.SameLine();
+        InfoMarker();
+        if (ImGui.IsItemHovered())
+            Tooltip(text);
+    }
+
+    /// <summary>Candidate S r4: a small info marker on the same line, with a tooltip of headed, word-wrapped sections.</summary>
+    private static void Info(params (string Heading, string Body)[] sections)
+    {
+        ImGui.SameLine();
+        InfoMarker();
+        if (!ImGui.IsItemHovered())
+            return;
+        ImGui.BeginTooltip();
+        ImGui.PushTextWrapPos(ImGui.GetFontSize() * TooltipWidthInFonts);
+        for (var index = 0; index < sections.Length; index++)
+        {
+            if (index > 0)
+                ImGui.Spacing();
+            ImGui.TextUnformatted(sections[index].Heading);
+            ImGui.TextDisabled(sections[index].Body);
+        }
         ImGui.PopTextWrapPos();
+        ImGui.EndTooltip();
+    }
+
+    private static void InfoMarker()
+    {
+        using (ImRaii.PushFont(UiBuilder.IconFont))
+            ImGui.TextDisabled(FontAwesomeIcon.InfoCircle.ToIconString());
+    }
+
+    /// <summary>Candidate S r4: the last item's word-wrapped tooltip, shown while it is disabled too.</summary>
+    private static void ItemTooltip(string text)
+    {
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            Tooltip(text);
+    }
+
+    private static void Tooltip(string text)
+    {
+        ImGui.BeginTooltip();
+        ImGui.PushTextWrapPos(ImGui.GetFontSize() * TooltipWidthInFonts);
+        ImGui.TextUnformatted(text);
+        ImGui.PopTextWrapPos();
+        ImGui.EndTooltip();
     }
 }
