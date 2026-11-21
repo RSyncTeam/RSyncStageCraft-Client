@@ -126,4 +126,54 @@ public sealed class AppearanceDebugStateTests
         state.Catalogue([], new AppearanceCatalogueUsage(0, 2000));
         Assert.Equal(new AppearanceCatalogueUsage(0, 2000), state.Snapshot().Usage);
     }
+
+    [Fact]
+    public void ASaveWhoseReloadFailedStaysSavedKeepsItsIdentityAndDoesNotCloseThePopup()
+    {
+        // T-1 r1 (F1): the entry was written, but the reload after it failed, so the shown list is the earlier one.
+        var state = new AppearanceDebugState();
+        state.Catalogue([new AppearanceDebugEntry("Old", 2, false, "00000001")]);
+        var ticket = state.NextSaveTicket();
+        state.SaveEnded(ticket, true, "abcd1234", AppearanceSaveOutcome.SavedText("New", "abcd1234", listed: false), listed: false);
+        var snapshot = state.Snapshot();
+        Assert.Equal(AppearanceSaveStep.SavedNotListed, AppearanceDebugState.Step(ticket, snapshot));
+        var outcome = Assert.IsType<AppearanceSaveOutcome>(snapshot.LastSave);
+        Assert.True(outcome.Saved);
+        Assert.False(outcome.Listed);
+        Assert.Equal("abcd1234", outcome.ShortId);
+        Assert.Contains(AppearanceSaveOutcome.ReloadUnavailable, outcome.Text);
+        Assert.DoesNotContain("No entry was written", outcome.Text);
+        // A reload that ran but whose list does not hold the new identity does not reveal it either.
+        var second = state.NextSaveTicket();
+        state.SaveEnded(second, true, "beef0002", AppearanceSaveOutcome.SavedText("Other", "beef0002", listed: true), listed: true);
+        Assert.Equal(AppearanceSaveStep.SavedNotListed, AppearanceDebugState.Step(second, state.Snapshot()));
+    }
+
+    [Fact]
+    public void ASaveThatWasListedIsRevealedOnlyWhenTheShownListHoldsIt()
+    {
+        var state = new AppearanceDebugState();
+        var ticket = state.NextSaveTicket();
+        state.Catalogue([new AppearanceDebugEntry("Old", 2, false, "00000001"), new AppearanceDebugEntry("New", 29, true, "abcd1234")]);
+        state.SaveEnded(ticket, true, "abcd1234", AppearanceSaveOutcome.SavedText("New", "abcd1234", listed: true), listed: true);
+        Assert.Equal(AppearanceSaveStep.Revealed, AppearanceDebugState.Step(ticket, state.Snapshot()));
+        Assert.DoesNotContain(AppearanceSaveOutcome.ReloadUnavailable, state.Snapshot().LastSave!.Text);
+    }
+
+    [Fact]
+    public void AnotherSavesOutcomeLeavesThisPopupWaiting()
+    {
+        var state = new AppearanceDebugState();
+        var mine = state.NextSaveTicket();
+        var other = state.NextSaveTicket();
+        state.Catalogue([new AppearanceDebugEntry("New", 29, true, "abcd1234")]);
+        Assert.Equal(AppearanceSaveStep.Waiting, AppearanceDebugState.Step(mine, state.Snapshot()));
+        state.SaveEnded(other, true, "abcd1234", AppearanceSaveOutcome.SavedText("New", "abcd1234", listed: true), listed: true);
+        Assert.Equal(AppearanceSaveStep.Waiting, AppearanceDebugState.Step(mine, state.Snapshot()));
+        Assert.Equal(AppearanceSaveStep.Waiting, AppearanceDebugState.Step(0, state.Snapshot()));
+        // Its own refusal is NotSaved; a refused save is never listed.
+        state.SaveEnded(mine, false, "ignored", "RSC HV-5 capture refused: x. No entry was written.", listed: true);
+        Assert.Equal(AppearanceSaveStep.NotSaved, AppearanceDebugState.Step(mine, state.Snapshot()));
+        Assert.False(state.Snapshot().LastSave!.Listed);
+    }
 }

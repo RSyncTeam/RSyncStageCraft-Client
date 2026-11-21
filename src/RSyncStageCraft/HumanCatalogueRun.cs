@@ -244,7 +244,7 @@ internal sealed class HumanCatalogueRun
             return;
         }
         var token = stopping.Token;
-        var task = chosen == "list" ? Task.Run(() => List(), token)
+        var task = chosen == "list" ? Task.Run(() => { List(); }, token)
             : renaming || HumanCatalogueManageCommand.TryParseDelete(chosen, out _, out _) ? Task.Run(() => ManageAsync(chosen, token), token)
             : Task.Run(() => CaptureAsync(chosen, ticket, token), token);
         lock (gate)
@@ -346,13 +346,16 @@ internal sealed class HumanCatalogueRun
             log(line);
     }
 
-    private void List()
+    /// <summary>Lists the store and publishes it; T-1 r1: true once the shown list was replaced by this listing.</summary>
+    private bool List()
     {
+        var listed = false;
         try
         {
             var list = Store().List();
             Debug.Catalogue(list.Entries.Select(entry => new AppearanceDebugEntry(entry.Label, entry.Files, entry.ProfileBones is not null, entry.ShortId)),
                 new AppearanceCatalogueUsage(list.UsedBytes, list.LimitBytes));
+            listed = true;
             Say($"RSC HV-5 catalogue: {list.Entries.Count} entr{(list.Entries.Count == 1 ? "y" : "ies")}, {list.UnreadableEntries} unreadable, " +
                 $"{list.OrphanFiles} unreferenced file(s), {list.UsedBytes} of {list.LimitBytes} byte(s) used.");
             foreach (var entry in list.Entries)
@@ -371,13 +374,15 @@ internal sealed class HumanCatalogueRun
             // The type only: an exception message may name a path.
             Say($"RSC HV-5 list failed ({exception.GetType().Name}).");
         }
+        return listed;
     }
 
     /// <summary>
     /// The capture step. T-1: after a save, the list is read again so the new
     /// look is listed, and then the save's outcome (with the new look's short
     /// id) is reported under <paramref name="ticket"/>; a refusal,
-    /// cancellation or failure is reported under it too.
+    /// cancellation or failure is reported under it too. T-1 r1: the outcome
+    /// says whether that reload replaced the shown list.
     /// </summary>
     private async Task CaptureAsync(string step, long ticket, CancellationToken cancellationToken)
     {
@@ -396,9 +401,9 @@ internal sealed class HumanCatalogueRun
             }
             foreach (var line in result.Lines)
                 Say(LogPrefix + line);
-            if (ticket != 0)
-                List();
-            Debug.SaveEnded(ticket, true, entry.ShortId, $"Saved \"{entry.Label}\" ({entry.ShortId}) on this PC.");
+            // T-1 r1: the entry is written whatever the reload does; a failed reload is its own result, never "not saved".
+            var listed = ticket != 0 && List();
+            Debug.SaveEnded(ticket, true, entry.ShortId, AppearanceSaveOutcome.SavedText(entry.Label, entry.ShortId, listed), listed);
             return;
         }
         catch (OperationCanceledException)

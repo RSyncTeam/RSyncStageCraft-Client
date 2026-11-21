@@ -50,6 +50,9 @@ internal sealed class HumanLookControls
     // result line (kept visible after the popup closes), and a request to close the popup on this frame.
     private long saveTicket;
     private string? saveRefusal;
+    // T-1 r1: a saved look whose reload failed (its short id, chosen once a list holds it), and the popup's note for it.
+    private string? revealId;
+    private string? saveNotice;
     private string? lastSave;
     private bool closeSavePopup;
     // Candidate S: the rename box's text while renaming, and the short id of the saved look whose delete is armed.
@@ -158,25 +161,43 @@ internal sealed class HumanLookControls
         ImGui.TextUnformatted(StepSave);
         Info(LocalOnlyNote);
         // T-1: only the outcome of the save this popup started is acted on; any other save's result is ignored here.
-        if (saveTicket != 0 && view.LastSave is { } outcome && outcome.Ticket == saveTicket)
+        // T-1 r1: it closes and chooses the look only when the shown list holds it; a saved look whose reload
+        // failed keeps its identity (chosen once a later list holds it), and the popup stays open and says so.
+        var step = AppearanceDebugState.Step(saveTicket, view);
+        if (step != AppearanceSaveStep.Waiting && view.LastSave is { } outcome)
         {
             saveTicket = 0;
             lastSave = outcome.Text;
-            if (outcome.Saved)
+            switch (step)
             {
-                Reveal(outcome.ShortId, view);
-                closeSavePopup = true;
+                case AppearanceSaveStep.Revealed:
+                    revealId = null;
+                    Reveal(outcome.ShortId, view);
+                    closeSavePopup = true;
+                    break;
+                case AppearanceSaveStep.SavedNotListed:
+                    revealId = outcome.ShortId;
+                    saveNotice = outcome.Listed
+                        ? outcome.Text + " It is not in the reloaded list yet: press Load saved looks."
+                        : outcome.Text;
+                    break;
+                default:
+                    saveRefusal = outcome.Text;
+                    break;
             }
-            else
-            {
-                saveRefusal = outcome.Text;
-            }
+        }
+        else if (revealId is { } kept && view.Entries.Any(entry => entry.ShortId == kept))
+        {
+            // T-1 r1: a later list (Load saved looks) holds the saved look: choose it now.
+            revealId = null;
+            Reveal(kept, view);
         }
         using (ImRaii.Disabled(view.ActionPending || saveTicket != 0))
         {
             if (ImGui.Button(OpenSaveLabel))
             {
                 saveRefusal = null;
+                saveNotice = null;
                 ImGui.OpenPopup(SavePopup);
             }
         }
@@ -225,6 +246,8 @@ internal sealed class HumanLookControls
                         if (ImGui.Button("Save as human look"))
                         {
                             saveRefusal = null;
+                            saveNotice = null;
+                            revealId = null;
                             saveTicket = run.Debug.NextSaveTicket();
                             run.RequestStep(HumanCatalogueCaptureCommand.Capture + lookLabel + HumanCatalogueCaptureCommand.CurrentProfile, saveTicket);
                         }
@@ -243,6 +266,8 @@ internal sealed class HumanLookControls
                         ImGui.TextColored(Waiting, SavingNote);
                     if (saveRefusal is { } refusal)
                         ImGui.TextColored(Bad, "Not saved: " + refusal);
+                    if (saveNotice is { } notice)
+                        ImGui.TextColored(Waiting, notice);
                     ImGui.PopTextWrapPos();
                 }
             }
@@ -287,6 +312,7 @@ internal sealed class HumanLookControls
                             selectedId.Length > 0 && entry.ShortId == selectedId))
                     {
                         selectedId = entry.ShortId;
+                        revealId = null;
                         renameText = null;
                         deleteArmed = null;
                     }

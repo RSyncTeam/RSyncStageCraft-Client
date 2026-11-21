@@ -16,8 +16,31 @@ internal sealed record AppearanceDebugSnapshot(
 /// T-1: how one Save that the UI started ended. <see cref="Ticket"/> is the
 /// number the UI took for that save, so a result can be matched to the save
 /// it belongs to; <see cref="ShortId"/> names the new saved look on success.
+/// T-1 r1: <see cref="Listed"/> is true only when the reload after the save
+/// replaced the shown list; a save whose reload failed is still saved.
 /// </summary>
-internal sealed record AppearanceSaveOutcome(long Ticket, bool Saved, string? ShortId, string Text);
+internal sealed record AppearanceSaveOutcome(long Ticket, bool Saved, string? ShortId, string Text, bool Listed = false)
+{
+    internal const string ReloadUnavailable = "saved, list reload unavailable";
+
+    /// <summary>T-1 r1: the result line for a written entry, with or without the reload.</summary>
+    internal static string SavedText(string label, string shortId, bool listed) => listed
+        ? $"Saved \"{label}\" ({shortId}) on this PC."
+        : $"Saved \"{label}\" ({shortId}) on this PC: {ReloadUnavailable}. Press Load saved looks to list it.";
+}
+
+/// <summary>T-1 r1: what the Save popup does with the last outcome.</summary>
+internal enum AppearanceSaveStep
+{
+    /// <summary>No outcome yet for this popup's save, or the outcome belongs to another save: nothing changes.</summary>
+    Waiting,
+    /// <summary>Saved and listed: close the popup and choose the new look.</summary>
+    Revealed,
+    /// <summary>Saved, but the shown list does not hold it: keep its identity, stay open and say so.</summary>
+    SavedNotListed,
+    /// <summary>Refused, cancelled or failed: stay open and show why.</summary>
+    NotSaved,
+}
 
 /// <summary>T-1: the local saved-look store's use and limit, from its last listing.</summary>
 internal sealed record AppearanceCatalogueUsage(long UsedBytes, long LimitBytes);
@@ -86,12 +109,29 @@ internal sealed class AppearanceDebugState
     /// T-1: how the save with <paramref name="ticket"/> ended. Only the last
     /// outcome is kept; the UI acts on it only when the ticket is its own.
     /// </summary>
-    internal void SaveEnded(long ticket, bool saved, string? shortId, string text)
+    internal void SaveEnded(long ticket, bool saved, string? shortId, string text, bool listed = false)
     {
         if (ticket == 0)
             return;
         lock (gate)
-            state = state with { LastSave = new AppearanceSaveOutcome(ticket, saved, saved ? shortId : null, text) };
+            state = state with { LastSave = new AppearanceSaveOutcome(ticket, saved, saved ? shortId : null, text, saved && listed) };
+    }
+
+    /// <summary>
+    /// T-1 r1: what the popup whose save has <paramref name="ticket"/> does
+    /// with <paramref name="snapshot"/>. It closes and chooses the look only
+    /// when the outcome is its own, the entry was saved and listed, and the
+    /// shown list holds that identity.
+    /// </summary>
+    internal static AppearanceSaveStep Step(long ticket, AppearanceDebugSnapshot snapshot)
+    {
+        if (ticket == 0 || snapshot.LastSave is not { } outcome || outcome.Ticket != ticket)
+            return AppearanceSaveStep.Waiting;
+        if (!outcome.Saved)
+            return AppearanceSaveStep.NotSaved;
+        return outcome.Listed && outcome.ShortId is { Length: > 0 } id && snapshot.Entries.Any(entry => entry.ShortId == id)
+            ? AppearanceSaveStep.Revealed
+            : AppearanceSaveStep.SavedNotListed;
     }
 
     internal AppearanceDebugSnapshot Snapshot()

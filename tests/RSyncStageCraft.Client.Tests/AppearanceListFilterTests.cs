@@ -76,10 +76,20 @@ public sealed class AppearanceListFilterTests
     [InlineData("Par\u0000ty", "a folder cannot hold a control character, a tab or a line break")]
     [InlineData("Par\u007Fty", "a folder cannot hold a control character, a tab or a line break")]
     [InlineData("Par\u0085ty", "a folder cannot hold a control character, a tab or a line break")]
-    [InlineData("Par�ty", "a folder cannot hold the replacement character (U+FFFD)")]
-    [InlineData("Par\uD800ty", "a folder cannot hold an invalid character")]
+    [InlineData("Par\uFFFDty", "a folder cannot hold the replacement character (U+FFFD)")]
     public void AFolderTheServerWouldRefuseIsRefusedWithItsReason(string folder, string reason) =>
         Assert.Equal(reason, AppearanceFolderName.Refusal(folder));
+
+    [Fact]
+    public void AnUnpairedSurrogateIsRefusedAsInvalidNotAsTheReplacementCharacter()
+    {
+        // Built at run time: a lone surrogate in attribute data can reach the test as U+FFFD instead.
+        var folder = "Par" + (char)0xD800 + "ty";
+        Assert.True(char.IsHighSurrogate(folder[3]));
+        Assert.DoesNotContain('\uFFFD', folder);
+        Assert.Equal("a folder cannot hold an invalid character", AppearanceFolderName.Refusal(folder));
+        Assert.Equal("a folder cannot hold an invalid character", AppearanceFolderName.Refusal("Par" + (char)0xDC00));
+    }
 
     [Fact]
     public void NullIsNeverAFolderToSend() =>

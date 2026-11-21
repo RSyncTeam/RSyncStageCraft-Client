@@ -61,6 +61,9 @@ internal sealed class AppearanceWindow
     private string mineSearch = string.Empty;
     private string othersSearch = string.Empty;
     private string? folderFilter;
+    // T-1 r1: one selection per catalogue, by bundle id; details and actions are drawn outside the list.
+    private ContentHash? selectedMine;
+    private ContentHash? selectedOther;
     private string? message;
     private AppearanceUsage? usage;
     private IReadOnlyList<AppearanceBundleSummary> bundles = [];
@@ -206,6 +209,13 @@ internal sealed class AppearanceWindow
     {
         var mine = bundles.Where(bundle => self is { } user && bundle.Owner == user.Value).ToList();
         var others = bundles.Where(bundle => self is not { } user || bundle.Owner != user.Value).ToList();
+        // T-1 r1: a selection whose entry is gone is dropped, with any edit or delete state that belonged to it.
+        var chosenMine = selectedMine is { } mineId ? mine.FirstOrDefault(bundle => bundle.BundleId == mineId) : null;
+        if (chosenMine is null)
+            SelectMine(null);
+        var chosenOther = selectedOther is { } otherId ? others.FirstOrDefault(bundle => bundle.BundleId == otherId) : null;
+        if (chosenOther is null)
+            selectedOther = null;
 
         ImGui.TextUnformatted($"My appearances ({mine.Count})");
         ImGui.TextDisabled(AppearanceCaptureText.UnpublishNotice);
@@ -217,62 +227,120 @@ internal sealed class AppearanceWindow
         var shownMine = mine.Where(bundle => AppearanceListFilter.Matches(bundle.Name, mineSearch) &&
             AppearanceListFilter.InFolder(bundle.Folder, folderFilter)).ToList();
         ImGui.TextDisabled($"{shownMine.Count} of {mine.Count} shown");
-        using (var list = ImRaii.Child("##mine-list", new Vector2(-1, 260), true))
+        // T-1 r1: compact rows only; choosing one sends nothing. Its details and actions are drawn below the list.
+        using (var list = ImRaii.Child("##mine-list", new Vector2(-1, 180), true))
         {
             if (list.Success)
             {
                 foreach (var bundle in shownMine)
-                    DrawOwnEntry(authoring, bundle);
+                {
+                    var human = formats.ContainsKey(bundle.BundleId) && HumanRow(bundle, self).IsHumanLook;
+                    if (Row("mine-" + bundle.BundleId.Value, selectedMine == bundle.BundleId,
+                            $"{Label(bundle)} · {(bundle.Published ? "published" : "private")}{(human ? " · " + HumanLookCatalogue.Kind : string.Empty)} · " +
+                            FolderText(bundle.Folder)))
+                        SelectMine(bundle.BundleId);
+                }
             }
         }
+        if (chosenMine is not null)
+            DrawOwnEntry(authoring, chosenMine);
+        else
+            ImGui.TextDisabled("Choose an entry in the list to see its details and actions.");
 
         ImGui.Spacing();
+        ImGui.Separator();
         ImGui.TextUnformatted($"Published by others in the group ({others.Count})");
         ImGui.SetNextItemWidth(220);
         ImGui.InputTextWithHint("##others-search", "Search by name", ref othersSearch, 64);
         var shownOthers = others.Where(bundle => AppearanceListFilter.Matches(bundle.Name, othersSearch)).ToList();
         ImGui.TextDisabled($"{shownOthers.Count} of {others.Count} shown");
-        using (var list = ImRaii.Child("##others-list", new Vector2(-1, 180), true))
+        using (var list = ImRaii.Child("##others-list", new Vector2(-1, 150), true))
         {
-            if (!list.Success)
-                return;
-            foreach (var bundle in shownOthers)
+            if (list.Success)
             {
-                using var id = ImRaii.PushId("other-" + bundle.BundleId.Value);
-                ImGui.TextUnformatted(Label(bundle));
-                ImGui.SameLine();
-                ImGui.TextDisabled($"by {OwnerLabel(bundle)} · {AppearanceCaptureText.Size(bundle.TotalBytes)} · {FolderText(bundle.Folder)}");
-                // I1: another member's human look is labelled as one (it is used for human actors).
-                if (formats.ContainsKey(bundle.BundleId) && HumanRow(bundle, self).IsHumanLook)
+                foreach (var bundle in shownOthers)
                 {
-                    ImGui.SameLine();
-                    ImGui.TextColored(Waiting, HumanLookCatalogue.Kind);
+                    if (Row("other-" + bundle.BundleId.Value, selectedOther == bundle.BundleId, $"{Label(bundle)} · by {OwnerLabel(bundle)}"))
+                        selectedOther = bundle.BundleId;
                 }
             }
+        }
+        // Others' entries stay read-only: details only, no action.
+        if (chosenOther is not null)
+            DrawOtherDetails(chosenOther, self);
+    }
+
+    /// <summary>
+    /// T-1 r1: one compact selectable row. Its ImGui identity is
+    /// <paramref name="identity"/> (the bundle id), and its text is drawn
+    /// literally, so a name or folder holding "##" is shown in full.
+    /// </summary>
+    private static bool Row(string identity, bool selected, string text)
+    {
+        using var id = ImRaii.PushId(identity);
+        var pressed = ImGui.Selectable("##row", selected);
+        ImGui.SameLine();
+        ImGui.TextUnformatted(text);
+        return pressed;
+    }
+
+    /// <summary>T-1 r1: changing (or losing) My appearances' selection drops the drafts and an armed delete.</summary>
+    private void SelectMine(ContentHash? bundleId)
+    {
+        if (selectedMine == bundleId)
+            return;
+        selectedMine = bundleId;
+        confirmDelete = null;
+        renameDrafts.Clear();
+        folderDrafts.Clear();
+    }
+
+    /// <summary>T-1 r1: another member's entry, read-only.</summary>
+    private void DrawOtherDetails(AppearanceBundleSummary bundle, RscUserId? self)
+    {
+        using var id = ImRaii.PushId("other-details");
+        ImGui.Separator();
+        ImGui.TextUnformatted(Label(bundle));
+        // I1: another member's human look is labelled as one (it is used for human actors).
+        if (formats.ContainsKey(bundle.BundleId) && HumanRow(bundle, self).IsHumanLook)
+        {
+            ImGui.SameLine();
+            ImGui.TextColored(Waiting, HumanLookCatalogue.Kind);
+        }
+        ImGui.TextDisabled($"by {OwnerLabel(bundle)} · {AppearanceCaptureText.Size(bundle.TotalBytes)} · " +
+            $"created {bundle.CreatedAt.ToLocalTime().ToString("g", CultureInfo.CurrentCulture)} · {FolderText(bundle.Folder)}");
+        if (bundle.Description.Length > 0)
+        {
+            ImGui.PushTextWrapPos(0f);
+            ImGui.TextUnformatted(bundle.Description);
+            ImGui.PopTextWrapPos();
         }
     }
 
     /// <summary>
     /// T-1: My appearances' folder filter: all folders, no folder, or one
     /// folder in use (exactly as stored). A chosen folder that is no longer
-    /// in use falls back to all folders.
+    /// in use falls back to all folders. T-1 r1: the combo is an arrow only
+    /// and the current filter is drawn beside it literally; each folder row
+    /// has its own index identity and literal text, so "##" is shown as typed.
     /// </summary>
     private void DrawFolderFilter(IReadOnlyList<AppearanceBundleSummary> mine)
     {
         var folders = AppearanceListFilter.Folders(mine.Select(bundle => bundle.Folder));
         if (folderFilter is { Length: > 0 } current && !folders.Contains(current, StringComparer.Ordinal))
             folderFilter = null;
-        ImGui.SetNextItemWidth(200);
-        if (!ImGui.BeginCombo("Folder##mine-folder", folderFilter is null ? "All folders" : folderFilter.Length == 0 ? "No folder" : folderFilter))
+        var open = ImGui.BeginCombo("##mine-folder", string.Empty, ImGuiComboFlags.NoPreview);
+        ImGui.SameLine();
+        ImGui.TextUnformatted("Folder: " + (folderFilter is null ? "All folders" : folderFilter.Length == 0 ? "No folder" : folderFilter));
+        if (!open)
             return;
-        if (ImGui.Selectable("All folders", folderFilter is null))
+        if (Row("folder-all", folderFilter is null, "All folders"))
             folderFilter = null;
-        if (ImGui.Selectable("No folder", folderFilter is { Length: 0 }))
+        if (Row("folder-none", folderFilter is { Length: 0 }, "No folder"))
             folderFilter = string.Empty;
         for (var index = 0; index < folders.Count; index++)
         {
-            using var id = ImRaii.PushId(index);
-            if (ImGui.Selectable(folders[index], folderFilter == folders[index]))
+            if (Row("folder-" + index.ToString(CultureInfo.InvariantCulture), folderFilter == folders[index], folders[index]))
                 folderFilter = folders[index];
         }
         ImGui.EndCombo();
