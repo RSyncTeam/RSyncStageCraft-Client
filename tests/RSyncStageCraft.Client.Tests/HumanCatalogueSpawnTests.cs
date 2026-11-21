@@ -1659,6 +1659,36 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
     }
 
     [Fact]
+    public void TheOwnerChangingTheirNormalProfileWhileAnActorIsPlacedNeitherStopsItsRemovalNorBlocksTheNextSpawn()
+    {
+        // P-C1 (Candidate P's Release smoke run): the owner's own Customize+ profiles stay independently editable while
+        // a saved actor with its stored profile is placed. The comparison after the removal is diagnostic only.
+        var payload = EntryProfile();
+        var baseline = Visible(profile: payload);
+        customizePlus.OwnerFingerprint = "active 0:roleplay; list 2:roleplay";
+        Assert.True(baseline.Remove(), string.Join(" | ", lines));
+        Assert.Null(baseline.Stop);
+        Assert.Empty(customizePlus.Profiles);
+        Assert.Equal(HumanCustomizePlusState.Removed, customizePlusStage!.State);
+        Assert.Equal(0, customizePlusStage.CleanupFailures);
+        Assert.Contains(lines, line => line.StartsWith(Prefix + "customize+ cleanup: removed by receipt ", StringComparison.Ordinal));
+        Assert.Contains(Prefix + "customize+ note: the owner's normal profiles changed between the apply and the removal (diagnostic only, " +
+            "not a stop); nothing corrected.", lines);
+        Assert.Contains(Prefix + "removed: deleted, slot empty yes.", lines);
+        // RSC never restores or writes the owner's profiles.
+        Assert.Equal("active 0:roleplay; list 2:roleplay", customizePlus.OwnerFingerprint);
+
+        // The next spawn, with its stored profile, is still allowed and shows its actor with the profile applied again.
+        Assert.True(baseline.Spawn(Plan(profile: payload)), string.Join(" | ", lines));
+        Assert.Null(baseline.LastSpawnRefusal);
+        RunUntil(baseline, HumanActorPhase.Visible);
+        Assert.Null(baseline.Stop);
+        Assert.Equal(HumanActorPhase.Visible, baseline.Phase);
+        Assert.Equal(2, customizePlus.Applies);
+        Assert.Equal(payload.Json, Assert.Single(customizePlus.Profiles).Value.Json);
+    }
+
+    [Fact]
     public void AnEntryProfileStaysAppliedThroughASuccessfulReconfirmationAndIsNeverAppliedAgain()
     {
         var check = new FakeShowCheck();

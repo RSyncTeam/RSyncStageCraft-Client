@@ -262,13 +262,17 @@ public sealed class HumanActorCustomizePlusStage
                 return "customize+: " + unowned;
             if (Changed() is { } changed)
                 return "customize+: " + changed;
+            // P-C1: the owner's normal profiles are read only for a diagnostic comparison. The owner may edit them at any time
+            // (an actor's stored profile and the owner's own are independent), so a failed read never refuses or stops anything.
             try
             {
                 ownerBefore = customizePlus.OwnerProfiles();
             }
             catch (Exception exception) when (exception is not OutOfMemoryException)
             {
-                return $"customize+: the owner's profiles could not be read ({exception.GetType().Name})";
+                ownerBefore = null;
+                log(prefix + $"customize+ note: the owner's normal profiles could not be read before the apply ({exception.GetType().Name}); " +
+                    "no comparison will be made (diagnostic only, not a stop).");
             }
 
             // From here a profile may exist until the answer proves otherwise.
@@ -301,7 +305,7 @@ public sealed class HumanActorCustomizePlusStage
             log(prefix + (payload is null
                 ? $"customize+: temporary profile Success, receipt {Tag(receipt)}; parent -1; "
                 : $"customize+: entry profile applied, receipt {Tag(receipt)}, {payload.Description}; parent -1; ") +
-                "owner's normal profiles read (temporary profiles cannot be read).");
+                (ownerBefore is null ? "owner's normal profiles not read (diagnostic only)." : "owner's normal profiles read (temporary profiles cannot be read)."));
             return null;
         }
         finally
@@ -313,7 +317,8 @@ public sealed class HumanActorCustomizePlusStage
     /// <summary>
     /// Cleanup, first, while the actor may still exist: deletion by the
     /// receipt only, never by object index. Null when nothing was applied or
-    /// nothing of RSC's remains; otherwise the cleanup failure or finding.
+    /// nothing of RSC's remains; otherwise the cleanup failure. The owner's
+    /// normal profiles are then compared for a diagnostic line only (P-C1).
     /// </summary>
     public string? Remove()
     {
@@ -387,7 +392,8 @@ public sealed class HumanActorCustomizePlusStage
             {
                 return Leave($"the deletion answered {Describe(answer)}", "CLEANUP FAILURE");
             }
-            return OwnerUnchanged();
+            CompareOwnerProfiles();
+            return null;
         }
         finally
         {
@@ -397,8 +403,20 @@ public sealed class HumanActorCustomizePlusStage
 
     public string Status() => $"customize+ {State}, removed profiles {RemovedProfiles}, cleanup failures {CleanupFailures}";
 
-    private string? OwnerUnchanged()
+    /// <summary>
+    /// P-C1: after a successful removal by receipt, a diagnostic comparison of
+    /// the owner's normal profiles with the read before the apply. It logs
+    /// only: a difference (the owner's own edit is allowed while an actor is
+    /// placed) or an unreadable profile never stops, never invalidates the
+    /// removal, and is never corrected.
+    /// </summary>
+    private void CompareOwnerProfiles()
     {
+        if (ownerBefore is null)
+        {
+            log(prefix + "customize+ note: the owner's normal profiles were not compared (not read before the apply; diagnostic only).");
+            return;
+        }
         string after;
         try
         {
@@ -406,16 +424,17 @@ public sealed class HumanActorCustomizePlusStage
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
-            log(prefix + $"customize+ finding: the owner's normal profiles could not be read after the removal ({exception.GetType().Name}).");
-            return "customize+ finding: the owner's normal profiles could not be read after the removal";
+            log(prefix + $"customize+ note: the owner's normal profiles could not be read after the removal ({exception.GetType().Name}); " +
+                "not compared (diagnostic only, not a stop).");
+            return;
         }
         if (string.Equals(after, ownerBefore, StringComparison.Ordinal))
         {
             log(prefix + "customize+: owner's normal profiles unchanged (temporary profiles cannot be read).");
-            return null;
+            return;
         }
-        log(prefix + "customize+ finding: the owner's normal profiles changed between the apply and the removal; nothing corrected.");
-        return "customize+ finding: the owner's normal profiles changed";
+        log(prefix + "customize+ note: the owner's normal profiles changed between the apply and the removal (diagnostic only, not a stop); " +
+            "nothing corrected.");
     }
 
     /// <summary>

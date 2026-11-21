@@ -93,6 +93,10 @@ public sealed class HumanActorCustomizePlusTests
 
     private IEnumerable<string> CustomizePlusCalls => scene.Calls.Where(call => call.StartsWith("customize+", StringComparison.Ordinal));
 
+    /// <summary>How many Customize+ calls were made before the scene's call <paramref name="from"/>.</summary>
+    private int CustomizePlusCallsBefore(int from) =>
+        scene.Calls.Take(from).Count(call => call.StartsWith("customize+", StringComparison.Ordinal));
+
     [Fact]
     public void ACleanRunDetachesAppliesOnTheNextUpdateAndRemovesByReceiptFirst()
     {
@@ -498,14 +502,59 @@ public sealed class HumanActorCustomizePlusTests
     }
 
     [Fact]
-    public void AChangeInTheOwnersNormalProfilesIsAFindingAndNothingIsCorrected()
+    public void AChangeInTheOwnersNormalProfilesIsADiagnosticOnlyAndNothingIsCorrected()
     {
+        // P-C1: the owner may change their own appearance and Customize+ profiles while an actor is placed.
         var baseline = Applied();
         customizePlus.OwnerFingerprint = "active 0:changed; list 2:changed";
+        var from = scene.Calls.Count;
         Assert.True(baseline.Remove());
-        Assert.Equal("customize+ finding: the owner's normal profiles changed", baseline.Stop);
-        Assert.Contains(Prefix + "customize+ finding: the owner's normal profiles changed between the apply and the removal; nothing corrected.", lines);
+        Assert.Null(baseline.Stop);
+        Assert.Contains(Prefix + "customize+ note: the owner's normal profiles changed between the apply and the removal (diagnostic only, " +
+            "not a stop); nothing corrected.", lines);
+        Assert.Contains(lines, line => line.StartsWith(Prefix + "customize+ cleanup: removed by receipt ", StringComparison.Ordinal));
         Assert.Equal(HumanCustomizePlusState.Removed, Stage.State);
+        Assert.Equal(1, Stage.RemovedProfiles);
+        Assert.Equal(0, Stage.CleanupFailures);
+        // Nothing of the owner's is written or restored: one deletion by receipt, then one read.
+        Assert.Equal(new[] { "customize+ delete", "customize+ owner" }, CustomizePlusCalls.Skip(CustomizePlusCallsBefore(from)).ToArray());
+        Assert.Equal("active 0:changed; list 2:changed", customizePlus.OwnerFingerprint);
+        Assert.DoesNotContain(lines, line => line.Contains("customize+ finding", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void AnOwnerProfileReadThatFailsAfterTheRemovalIsADiagnosticOnly()
+    {
+        var baseline = Applied();
+        customizePlus.OwnerThrows = true;
+        Assert.True(baseline.Remove());
+        Assert.Null(baseline.Stop);
+        Assert.Contains(Prefix + "customize+ note: the owner's normal profiles could not be read after the removal (InvalidOperationException); " +
+            "not compared (diagnostic only, not a stop).", lines);
+        Assert.Equal(HumanCustomizePlusState.Removed, Stage.State);
+        Assert.Equal(0, Stage.CleanupFailures);
+    }
+
+    [Fact]
+    public void AnOwnerProfileReadThatFailsBeforeTheApplyIsADiagnosticOnlyAndTheProfileIsStillAppliedAndRemovedByReceipt()
+    {
+        var baseline = GlamourerApplied();
+        customizePlus.OwnerThrows = true;
+        Run(baseline, 1);
+        Assert.Null(baseline.Stop);
+        Assert.Equal(HumanCustomizePlusState.Applied, Stage.State);
+        Assert.Equal(1, customizePlus.Applies);
+        Assert.Contains(Prefix + "customize+ note: the owner's normal profiles could not be read before the apply (InvalidOperationException); " +
+            "no comparison will be made (diagnostic only, not a stop).", lines);
+        Assert.Contains(lines, line => line.EndsWith("; parent -1; owner's normal profiles not read (diagnostic only).", StringComparison.Ordinal));
+        customizePlus.OwnerThrows = false;
+        var from = scene.Calls.Count;
+        Assert.True(baseline.Remove());
+        Assert.Null(baseline.Stop);
+        Assert.Equal(HumanCustomizePlusState.Removed, Stage.State);
+        Assert.Contains(Prefix + "customize+ note: the owner's normal profiles were not compared (not read before the apply; diagnostic only).", lines);
+        // No read after the removal when there is nothing to compare with.
+        Assert.Equal(new[] { "customize+ delete" }, CustomizePlusCalls.Skip(CustomizePlusCallsBefore(from)).ToArray());
     }
 
     [Fact]
@@ -866,6 +915,8 @@ public sealed class FakeHumanActorCustomizePlus : IHumanActorCustomizePlus
     public int? DeleteAnswer { get; set; }
     public bool DeleteThrows { get; set; }
     public string OwnerFingerprint { get; set; } = "active 3:none; list 1:abc";
+    /// <summary>P-C1: the owner's normal profiles cannot be read.</summary>
+    public bool OwnerThrows { get; set; }
     public int Applies { get; private set; }
 
     public bool PluginListThrows { get; set; }
@@ -946,6 +997,8 @@ public sealed class FakeHumanActorCustomizePlus : IHumanActorCustomizePlus
     public string OwnerProfiles()
     {
         scene.Calls.Add("customize+ owner");
+        if (OwnerThrows)
+            throw new InvalidOperationException();
         return OwnerFingerprint;
     }
 
