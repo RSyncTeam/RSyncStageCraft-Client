@@ -246,9 +246,11 @@ public sealed class HumanActorCustomizePlusStage
     /// state is then None, Uncertain or Applied). With no
     /// <paramref name="payload"/>, the fixed <see cref="PayloadJson"/> (HV-4
     /// and D14); with one (HV-5 M3), its text, by the same single call, the
-    /// same receipt and the same removal.
+    /// same receipt and the same removal. <paramref name="owner"/> is the
+    /// baseline's checks, made again after the owner-profile read and before
+    /// the apply (P-C1 r1); null makes no fresh check.
     /// </summary>
-    public string? Apply(int objectIndex, string? unowned, HumanCustomizePlusPayload? payload = null)
+    public string? Apply(int objectIndex, string? unowned, HumanCustomizePlusPayload? payload = null, Func<string?>? owner = null)
     {
         if (Enter() is { } reentered)
             return "customize+: " + reentered;
@@ -274,6 +276,13 @@ public sealed class HumanActorCustomizePlusStage
                 log(prefix + $"customize+ note: the owner's normal profiles could not be read before the apply ({exception.GetType().Name}); " +
                     "no comparison will be made (diagnostic only, not a stop).");
             }
+            // P-C1 r1: the read is a provider call, so the actor, its parent and the plugin generation are checked again
+            // after it, whether it answered or threw. Nothing is applied on checks made before it.
+            const string AfterRead = " (after the owner-profile read before the apply); no apply was made";
+            if (owner?.Invoke() is { } lostAtRead)
+                return "customize+: " + lostAtRead + AfterRead;
+            if (Changed() is { } changedAtRead)
+                return "customize+: " + changedAtRead + AfterRead;
 
             // From here a profile may exist until the answer proves otherwise.
             State = HumanCustomizePlusState.Uncertain;

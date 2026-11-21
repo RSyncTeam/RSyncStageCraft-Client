@@ -1688,6 +1688,60 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         Assert.Equal(payload.Json, Assert.Single(customizePlus.Profiles).Value.Json);
     }
 
+    [Theory]
+    [InlineData("replaced", false)]
+    [InlineData("replaced", true)]
+    [InlineData("removed", false)]
+    [InlineData("removed", true)]
+    [InlineData("parent", false)]
+    [InlineData("parent", true)]
+    [InlineData("generation", false)]
+    [InlineData("generation", true)]
+    public void AnActorOrPluginChangeInsideTheOwnerProfileReadIsCheckedAgainAndNothingIsAppliedToTheStaleIndex(string how, bool throws)
+    {
+        // P-C1 r1: the read is a provider call. Whether it answers or throws, the actor, its Customize+ parent and the
+        // plugin generation are checked again after it, and the apply is never made on the checks from before it.
+        customizePlus.OwnerThrows = throws;
+        customizePlus.DuringOwner = () =>
+        {
+            switch (how)
+            {
+                case "replaced":
+                    ReplaceWithTheSameName();
+                    break;
+                case "removed":
+                    scene.DeleteComObject(scene.ComIndexOf(scene.At(200).Address));
+                    break;
+                case "parent":
+                    customizePlus.Parents[200] = 0;
+                    break;
+                default:
+                    customizePlus.Generation++;
+                    break;
+            }
+        };
+        var baseline = Baseline();
+        Assert.True(baseline.Spawn(Plan(profile: EntryProfile())), string.Join(" | ", lines));
+        RunUntil(baseline, HumanActorPhase.Visible);
+
+        Assert.Contains("customize+ owner", scene.Calls);
+        Assert.Equal(0, customizePlus.Applies);
+        Assert.DoesNotContain("customize+ apply 200", scene.Calls);
+        Assert.Empty(customizePlus.Profiles);
+        Assert.Equal(0, Shows());
+        Assert.NotNull(baseline.Stop);
+        Assert.StartsWith("customize+: ", baseline.Stop, StringComparison.Ordinal);
+        Assert.EndsWith(" (after the owner-profile read before the apply); no apply was made", baseline.Stop, StringComparison.Ordinal);
+        if (how == "generation")
+            Assert.Contains("a plugin loaded or unloaded since the gate", baseline.Stop, StringComparison.Ordinal);
+        // Nothing was applied, so nothing is left to remove by receipt.
+        Assert.NotEqual(HumanCustomizePlusState.Uncertain, customizePlusStage!.State);
+        Assert.NotEqual(HumanCustomizePlusState.Applied, customizePlusStage.State);
+        Assert.Equal(0, customizePlusStage.CleanupFailures);
+        Assert.Equal(throws, lines.Contains(Prefix + "customize+ note: the owner's normal profiles could not be read before the apply " +
+            "(InvalidOperationException); no comparison will be made (diagnostic only, not a stop)."));
+    }
+
     [Fact]
     public void AnEntryProfileStaysAppliedThroughASuccessfulReconfirmationAndIsNeverAppliedAgain()
     {

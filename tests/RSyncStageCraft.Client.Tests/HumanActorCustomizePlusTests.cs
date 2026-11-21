@@ -110,8 +110,12 @@ public sealed class HumanActorCustomizePlusTests
 
         var before = scene.Calls.Count;
         Run(baseline, 1);
-        // One update later: the parent check, the owner's normal profiles, the apply, and the parent again.
-        Assert.Equal(new[] { "customize+ getparent 200", "customize+ owner", "customize+ apply 200", "customize+ getparent 200" },
+        // One update later: the parent check, the owner's normal profiles, the parent checked again after that read (P-C1 r1),
+        // the apply, and the parent again.
+        Assert.Equal(new[]
+            {
+                "customize+ getparent 200", "customize+ owner", "customize+ getparent 200", "customize+ apply 200", "customize+ getparent 200",
+            },
             scene.Calls.Skip(before).ToArray());
         Assert.Equal(HumanCustomizePlusState.Applied, Stage.State);
         // The profile is keyed to the actor's synthetic name, never the player's.
@@ -917,6 +921,8 @@ public sealed class FakeHumanActorCustomizePlus : IHumanActorCustomizePlus
     public string OwnerFingerprint { get; set; } = "active 3:none; list 1:abc";
     /// <summary>P-C1: the owner's normal profiles cannot be read.</summary>
     public bool OwnerThrows { get; set; }
+    /// <summary>P-C1 r1: runs inside the owner-profile read, before it answers or throws.</summary>
+    public Action? DuringOwner { get; set; }
     public int Applies { get; private set; }
 
     public bool PluginListThrows { get; set; }
@@ -997,6 +1003,7 @@ public sealed class FakeHumanActorCustomizePlus : IHumanActorCustomizePlus
     public string OwnerProfiles()
     {
         scene.Calls.Add("customize+ owner");
+        DuringOwner?.Invoke();
         if (OwnerThrows)
             throw new InvalidOperationException();
         return OwnerFingerprint;

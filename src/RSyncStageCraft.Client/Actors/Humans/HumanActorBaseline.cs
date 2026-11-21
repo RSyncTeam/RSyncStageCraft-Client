@@ -928,7 +928,7 @@ public sealed class HumanActorBaseline
                 else if (customizePlus is not null && !current.CustomizePlusTried && glamourer?.State == HumanGlamourerState.Applied)
                 {
                     current.CustomizePlusTried = true;
-                    if (customizePlus.Apply(current.GlobalIndex, CustomizePlusChecks(current)) is { } refusedProfile)
+                    if (customizePlus.Apply(current.GlobalIndex, CustomizePlusChecks(current), owner: () => CustomizePlusChecks(current)) is { } refusedProfile)
                         Halt("customize+", refusedProfile.StartsWith(CustomizePlusPrefix, StringComparison.Ordinal)
                             ? refusedProfile[CustomizePlusPrefix.Length..] : refusedProfile, current);
                 }
@@ -1228,7 +1228,7 @@ public sealed class HumanActorBaseline
         {
             // D14: HV-4's fixed profile, a regression check only; or M3: the entry's own profile. Still at alpha 0.
             current.CustomizePlusTried = true;
-            if (customizePlus!.Apply(current.GlobalIndex, CustomizePlusChecks(current), current.Plan?.Profile) is { } refusedProfile)
+            if (customizePlus!.Apply(current.GlobalIndex, CustomizePlusChecks(current), current.Plan?.Profile, () => CustomizePlusChecks(current)) is { } refusedProfile)
                 Halt("customize+", refusedProfile.StartsWith(CustomizePlusPrefix, StringComparison.Ordinal)
                     ? refusedProfile[CustomizePlusPrefix.Length..] : refusedProfile, current);
             return;
