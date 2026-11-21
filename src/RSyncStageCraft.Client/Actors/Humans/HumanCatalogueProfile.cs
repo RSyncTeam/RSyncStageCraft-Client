@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using RSyncStageCraft.Core.Appearance;
 
 namespace RSyncStageCraft.Core.Actors.Humans;
 
@@ -344,7 +345,11 @@ public static class HumanCatalogueProfile
 /// without an id, a failed or malformed content read, a profile with no bone
 /// or none on the captured skeleton, or the owner's profiles changing during
 /// the read. A refusal never becomes "no profile". The skeleton's bone names
-/// are read (through <c>skeleton</c>) only once a profile's content was read.
+/// are read (through <c>skeleton</c>) only once a profile's content was read,
+/// and only after <c>skeletonGate</c> answers null immediately before it
+/// (Candidate S r1: the run is not unloading and the captured player is still
+/// the local player at its table entry); otherwise the read refuses and the
+/// bone names, at a possibly stale address, are not read.
 /// Limitations: a temporary profile on the owner's character (L-1), an open
 /// Customize+ editor (L-2) and the global default profile are not readable
 /// here; in a rare priority case Customize+ shows another of the character's
@@ -359,7 +364,22 @@ public static class HumanCatalogueProfileReader
     /// <summary>The required read (<c>with-customize+</c>): any answer other than a usable profile refuses.</summary>
     public static (HumanCatalogueProfileRead? Read, string? Refusal) Read(
         IHumanCatalogueProfileReads reads, ushort objectIndex, IReadOnlyList<IReadOnlyList<string>?>? skeleton, IReadOnlyList<string> summary) =>
-        Read(reads, objectIndex, () => skeleton, summary, current: false, out _);
+        Read(reads, objectIndex, static () => null, () => skeleton, summary, current: false, out _);
+
+    /// <summary>
+    /// Candidate S r1: the check made immediately before the bone names are
+    /// read: null while the run is not unloading and <paramref name="player"/>
+    /// is still the local player at its object-table entry
+    /// (<see cref="IAppearancePlayerLocator.IsStill"/>); otherwise the reason.
+    /// </summary>
+    public static Func<string?> SkeletonGate(Func<bool> unloading, IAppearancePlayerLocator locator, AppearancePlayer player)
+    {
+        ArgumentNullException.ThrowIfNull(unloading);
+        ArgumentNullException.ThrowIfNull(locator);
+        return () => unloading() ? "the plugin is unloading"
+            : locator.IsStill(player) ? null
+            : "the player changed during the read";
+    }
 
     /// <summary>
     /// Candidate S: one read, required or <paramref name="current"/>. With
@@ -368,10 +388,11 @@ public static class HumanCatalogueProfileReader
     /// <paramref name="absent"/> is always null and an absence refuses.
     /// </summary>
     public static (HumanCatalogueProfileRead? Read, string? Refusal) Read(
-        IHumanCatalogueProfileReads reads, ushort objectIndex, Func<IReadOnlyList<IReadOnlyList<string>?>?> skeleton,
+        IHumanCatalogueProfileReads reads, ushort objectIndex, Func<string?> skeletonGate, Func<IReadOnlyList<IReadOnlyList<string>?>?> skeleton,
         IReadOnlyList<string> summary, bool current, out string? absent)
     {
         ArgumentNullException.ThrowIfNull(reads);
+        ArgumentNullException.ThrowIfNull(skeletonGate);
         ArgumentNullException.ThrowIfNull(skeleton);
         ArgumentNullException.ThrowIfNull(summary);
         absent = null;
@@ -430,6 +451,18 @@ public static class HumanCatalogueProfileReader
         }
         if (HumanCatalogueProfile.Canonicalize(answer.Json, out var bones, out var invalid) is not { } canonical)
             return (null, lead + invalid);
+        // Candidate S r1: immediately before the bone names, the run and the captured player are checked again; a stale address is never read.
+        string? stale;
+        try
+        {
+            stale = skeletonGate();
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            return (null, lead + $"the player could not be checked before the bone names were read ({exception.GetType().Name})");
+        }
+        if (stale is not null)
+            return (null, lead + stale + "; the bone names were not read");
         IReadOnlyList<IReadOnlyList<string>?>? names;
         try
         {

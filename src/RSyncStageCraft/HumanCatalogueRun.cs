@@ -502,7 +502,9 @@ internal sealed class HumanCatalogueRun
             {
                 // D2 and D-M3-2: the active normal profile on this object, and only its content; the bone names classify it and are dropped.
                 // Candidate S: the bone names are read only once a profile's content was read; the player is re-checked after the read.
+                // Candidate S r1: and immediately before it (not unloading, still the local player at its table entry), so a stale address is never read.
                 var (profileRead, refusal) = HumanCatalogueProfileReader.Read(customizePlus, player.ObjectIndex,
+                    HumanCatalogueProfileReader.SkeletonGate(() => shutDown, locator, player),
                     () => HumanSkeletonNative.SkeletonBoneNames(player.Address), summary, mode == HumanCatalogueProfileMode.Current, out absent);
                 if (profileRead is null && absent is null)
                     return HumanCatalogueReadResult.Refused(refusal ?? "Customize+ profile: not read");

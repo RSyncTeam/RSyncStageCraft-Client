@@ -1,5 +1,6 @@
 using System.Text;
 using RSyncStageCraft.Core.Actors.Humans;
+using RSyncStageCraft.Core.Appearance;
 
 namespace RSyncStageCraft.Tests;
 
@@ -340,7 +341,7 @@ public sealed class HumanCatalogueProfileTests
         Func<IReadOnlyList<IReadOnlyList<string>?>?>? skeleton = null)
     {
         var boneReads = 0;
-        var (read, refusal) = HumanCatalogueProfileReader.Read(reads, 0, () =>
+        var (read, refusal) = HumanCatalogueProfileReader.Read(reads, 0, static () => null, () =>
         {
             boneReads++;
             return skeleton is null ? ProfileSample.Skeleton : skeleton();
@@ -458,8 +459,134 @@ public sealed class HumanCatalogueProfileTests
         var notFound = new FakeProfileReads { Answer = new HumanCatalogueProfileAnswer(HumanActorCustomizePlusStage.ProfileNotFound, null, null, null) };
         Assert.Equal("Customize+ profile: no normal profile is active on the character (temporary profiles, the editor and the global default profile cannot be read)",
             HumanCatalogueProfileReader.Read(notFound, 0, ProfileSample.Skeleton, ProfileSample.Summary).Refusal);
-        HumanCatalogueProfileReader.Read(new FakeProfileReads { Version = null }, 0, () => ProfileSample.Skeleton, ProfileSample.Summary, current: false, out var absent);
+        HumanCatalogueProfileReader.Read(new FakeProfileReads { Version = null }, 0, static () => null, () => ProfileSample.Skeleton, ProfileSample.Summary,
+            current: false, out var absent);
         Assert.Null(absent);
+    }
+
+    // ---------- Candidate S r1: the check immediately before the bone names ----------
+
+    private static readonly AppearancePlayer Captured = new(0, 0x1000, 0x10000001);
+
+    /// <summary>
+    /// One profile read as the capture's run makes it: required (<c>with-customize+</c>) or the Save button's automatic read,
+    /// with the gate the run builds from its unloading flag and a fake player table; the bone names count their reads.
+    /// </summary>
+    private static (HumanCatalogueProfileRead? Read, string? Refusal, string? Absent, int BoneReads) Gated(bool current, FakeTable table,
+        Func<bool>? unloading = null)
+    {
+        var boneReads = 0;
+        var (read, refusal) = HumanCatalogueProfileReader.Read(new FakeProfileReads(), Captured.ObjectIndex,
+            HumanCatalogueProfileReader.SkeletonGate(unloading ?? (static () => false), table, Captured), () =>
+            {
+                boneReads++;
+                return ProfileSample.Skeleton;
+            }, ProfileSample.Summary, current, out var absent);
+        return (read, refusal, absent, boneReads);
+    }
+
+    [Theory]
+    [InlineData(false, "removed")]
+    [InlineData(false, "replaced at its entry")]
+    [InlineData(false, "another local player")]
+    [InlineData(false, "unloading")]
+    [InlineData(true, "removed")]
+    [InlineData(true, "replaced at its entry")]
+    [InlineData(true, "another local player")]
+    [InlineData(true, "unloading")]
+    public void AStalePlayerOrAnUnloadingRunRefusesBeforeTheBoneNamesAreRead(bool current, string change)
+    {
+        var table = new FakeTable(Captured);
+        var unloading = false;
+        // The change happens after the profile's content was read and before the bone names would be.
+        switch (change)
+        {
+            case "removed": table.Local = null; table.AtIndex = null; break;
+            case "replaced at its entry": table.AtIndex = Captured with { Address = 0x2000, GameObjectId = 0x10000002 }; break;
+            case "another local player": table.Local = Captured with { Address = 0x2000, GameObjectId = 0x10000002 }; break;
+            case "unloading": unloading = true; break;
+        }
+
+        var (read, refusal, absent, boneReads) = Gated(current, table, () => unloading);
+
+        Assert.Null(read);
+        Assert.Null(absent);
+        Assert.Equal(0, boneReads);
+        Assert.Equal(change == "unloading"
+            ? "Customize+ profile: the plugin is unloading; the bone names were not read"
+            : "Customize+ profile: the player changed during the read; the bone names were not read", refusal);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TheSamePlayerAtItsEntryPassesTheGateAndTheBoneNamesAreReadOnce(bool current)
+    {
+        var table = new FakeTable(Captured);
+
+        var (read, refusal, absent, boneReads) = Gated(current, table);
+
+        Assert.Null(refusal);
+        Assert.Null(absent);
+        Assert.NotNull(read);
+        Assert.Equal(1, boneReads);
+        Assert.Equal(1, table.Checks);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AConfirmedAbsenceOrAnEarlierRefusalNeverReachesTheGate(bool current)
+    {
+        var table = new FakeTable(Captured);
+        var boneReads = 0;
+
+        HumanCatalogueProfileReader.Read(new FakeProfileReads { Version = null }, 0,
+            HumanCatalogueProfileReader.SkeletonGate(static () => false, table, Captured), () =>
+            {
+                boneReads++;
+                return ProfileSample.Skeleton;
+            }, ProfileSample.Summary, current, out _);
+
+        Assert.Equal(0, table.Checks);
+        Assert.Equal(0, boneReads);
+    }
+
+    [Fact]
+    public void AGateThatThrowsRefusesWithItsTypeOnlyAndTheBoneNamesAreNotRead()
+    {
+        var boneReads = 0;
+        var (read, refusal) = HumanCatalogueProfileReader.Read(new FakeProfileReads(), 0, () => throw new InvalidOperationException("a path C:/x"), () =>
+        {
+            boneReads++;
+            return ProfileSample.Skeleton;
+        }, ProfileSample.Summary, current: true, out var absent);
+
+        Assert.Null(read);
+        Assert.Null(absent);
+        Assert.Equal(0, boneReads);
+        Assert.Equal("Customize+ profile: the player could not be checked before the bone names were read (InvalidOperationException)", refusal);
+    }
+
+    /// <summary>
+    /// A synthetic object table: the local player and the object at the captured index, compared as the plugin's locator does
+    /// (the same address, index and game object id as the local player, and the same object at its entry).
+    /// </summary>
+    private sealed class FakeTable(AppearancePlayer player) : IAppearancePlayerLocator
+    {
+        public AppearancePlayer? Local { get; set; } = player;
+
+        public AppearancePlayer? AtIndex { get; set; } = player;
+
+        public int Checks { get; private set; }
+
+        public AppearancePlayer? LocalPlayer() => Local;
+
+        public bool IsStill(AppearancePlayer candidate)
+        {
+            Checks++;
+            return Local == candidate && AtIndex is { } entry && entry.Address == candidate.Address && entry.GameObjectId == candidate.GameObjectId;
+        }
     }
 
     [Fact]
