@@ -473,10 +473,10 @@ public sealed class HumanCatalogueProfileTests
     /// with the gate the run builds from its unloading flag and a fake player table; the bone names count their reads.
     /// </summary>
     private static (HumanCatalogueProfileRead? Read, string? Refusal, string? Absent, int BoneReads) Gated(bool current, FakeTable table,
-        Func<bool>? unloading = null)
+        FakeProfileReads reads, Func<bool>? unloading = null)
     {
         var boneReads = 0;
-        var (read, refusal) = HumanCatalogueProfileReader.Read(new FakeProfileReads(), Captured.ObjectIndex,
+        var (read, refusal) = HumanCatalogueProfileReader.Read(reads, Captured.ObjectIndex,
             HumanCatalogueProfileReader.SkeletonGate(unloading ?? (static () => false), table, Captured), () =>
             {
                 boneReads++;
@@ -496,19 +496,30 @@ public sealed class HumanCatalogueProfileTests
     [InlineData(true, "unloading")]
     public void AStalePlayerOrAnUnloadingRunRefusesBeforeTheBoneNamesAreRead(bool current, string change)
     {
+        // The player starts valid and the run is not unloading; the change happens during the active-profile read,
+        // after every earlier check and before the bone names would be read.
         var table = new FakeTable(Captured);
         var unloading = false;
-        // The change happens after the profile's content was read and before the bone names would be.
-        switch (change)
+        var transitioned = false;
+        var reads = new FakeProfileReads
         {
-            case "removed": table.Local = null; table.AtIndex = null; break;
-            case "replaced at its entry": table.AtIndex = Captured with { Address = 0x2000, GameObjectId = 0x10000002 }; break;
-            case "another local player": table.Local = Captured with { Address = 0x2000, GameObjectId = 0x10000002 }; break;
-            case "unloading": unloading = true; break;
-        }
+            DuringActive = () =>
+            {
+                Assert.True(table.IsStill(Captured));
+                switch (change)
+                {
+                    case "removed": table.Local = null; table.AtIndex = null; break;
+                    case "replaced at its entry": table.AtIndex = Captured with { Address = 0x2000, GameObjectId = 0x10000002 }; break;
+                    case "another local player": table.Local = Captured with { Address = 0x2000, GameObjectId = 0x10000002 }; break;
+                    case "unloading": unloading = true; break;
+                }
+                transitioned = true;
+            },
+        };
 
-        var (read, refusal, absent, boneReads) = Gated(current, table, () => unloading);
+        var (read, refusal, absent, boneReads) = Gated(current, table, reads, () => unloading);
 
+        Assert.True(transitioned);
         Assert.Null(read);
         Assert.Null(absent);
         Assert.Equal(0, boneReads);
@@ -524,7 +535,7 @@ public sealed class HumanCatalogueProfileTests
     {
         var table = new FakeTable(Captured);
 
-        var (read, refusal, absent, boneReads) = Gated(current, table);
+        var (read, refusal, absent, boneReads) = Gated(current, table, new FakeProfileReads());
 
         Assert.Null(refusal);
         Assert.Null(absent);
