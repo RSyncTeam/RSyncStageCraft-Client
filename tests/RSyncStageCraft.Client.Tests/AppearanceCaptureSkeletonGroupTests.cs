@@ -394,7 +394,7 @@ public sealed class AppearanceCaptureSkeletonGroupTests : IDisposable
         Assert.DoesNotContain("codes compared", AppearanceCaptureText.SkeletonGroupReason(other), StringComparison.Ordinal);
         // A race refusal without kept codes reads exactly as before.
         var bare = new AppearanceSkeletonGroupOutcome(AppearanceSkeletonGroupState.Refused, AppearanceSkeletonGroupReason.RaceMismatch);
-        Assert.Equal("Penumbra's base skeleton is for a different race than your character's; redraw and capture again",
+        Assert.Equal("the look's identity and Penumbra's base skeleton disagree; capture again after checking the look",
             AppearanceCaptureText.SkeletonGroupReason(bare));
         Assert.EndsWith("not why.]", AppearanceCaptureText.SkeletonGroupReason(bare with { Race = evidence }), StringComparison.Ordinal);
     }

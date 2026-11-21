@@ -335,24 +335,57 @@ public static class HumanCatalogueProfile
 /// read in the same call; a profile with no bone present on it is refused
 /// (D-M3-10).</item>
 /// </list>
+/// Candidate S: with <c>current</c> (the Save button's automatic read), exactly
+/// two answers are a confirmed absence and give no profile with the reason in
+/// <c>absent</c>: Dalamud's plugin list holds no loaded Customize+, or the
+/// checked Customize+ answers <c>ProfileNotFound</c> for the active profile.
+/// Everything else that is not a usable profile stays a refusal: another
+/// version or API, not valid, a thrown read, <c>InvalidCharacter</c>, Success
+/// without an id, a failed or malformed content read, a profile with no bone
+/// or none on the captured skeleton, or the owner's profiles changing during
+/// the read. A refusal never becomes "no profile". The skeleton's bone names
+/// are read (through <c>skeleton</c>) only once a profile's content was read.
 /// Limitations: a temporary profile on the owner's character (L-1), an open
 /// Customize+ editor (L-2) and the global default profile are not readable
 /// here; in a rare priority case Customize+ shows another of the character's
-/// profiles than the one read (L-4).
+/// profiles than the one read (L-4). Candidate S (L-5): no supported
+/// Customize+ 2.2.1.3 IPC reports its global "plugin enabled" setting
+/// (<c>IsValid</c> stays true when it is turned off), so a profile that is
+/// active but not shown because Customize+ is turned off is still read and
+/// stored.
 /// </summary>
 public static class HumanCatalogueProfileReader
 {
+    /// <summary>The required read (<c>with-customize+</c>): any answer other than a usable profile refuses.</summary>
     public static (HumanCatalogueProfileRead? Read, string? Refusal) Read(
-        IHumanCatalogueProfileReads reads, ushort objectIndex, IReadOnlyList<IReadOnlyList<string>?>? skeleton, IReadOnlyList<string> summary)
+        IHumanCatalogueProfileReads reads, ushort objectIndex, IReadOnlyList<IReadOnlyList<string>?>? skeleton, IReadOnlyList<string> summary) =>
+        Read(reads, objectIndex, () => skeleton, summary, current: false, out _);
+
+    /// <summary>
+    /// Candidate S: one read, required or <paramref name="current"/>. With
+    /// <paramref name="current"/>, a confirmed absence returns no profile and
+    /// no refusal, with its reason in <paramref name="absent"/>; without it,
+    /// <paramref name="absent"/> is always null and an absence refuses.
+    /// </summary>
+    public static (HumanCatalogueProfileRead? Read, string? Refusal) Read(
+        IHumanCatalogueProfileReads reads, ushort objectIndex, Func<IReadOnlyList<IReadOnlyList<string>?>?> skeleton,
+        IReadOnlyList<string> summary, bool current, out string? absent)
     {
         ArgumentNullException.ThrowIfNull(reads);
+        ArgumentNullException.ThrowIfNull(skeleton);
         ArgumentNullException.ThrowIfNull(summary);
+        absent = null;
         const string lead = "Customize+ profile: ";
         HumanCatalogueProfileAnswer answer;
         try
         {
             if (reads.PluginVersion is not { } version)
-                return (null, lead + "Customize+ is not loaded");
+            {
+                if (!current)
+                    return (null, lead + "Customize+ is not loaded");
+                absent = NotLoaded;
+                return (null, null);
+            }
             if (version != HumanActorCustomizePlusStage.RequiredVersion)
                 return (null, lead + $"Customize+ {version} is not the checked {HumanActorCustomizePlusStage.RequiredVersion}");
             if (reads.ApiVersion is not { } api || api != (HumanActorCustomizePlusStage.RequiredApiMajor, HumanActorCustomizePlusStage.RequiredApiMinor))
@@ -372,6 +405,11 @@ public static class HumanCatalogueProfileReader
         {
             case HumanActorCustomizePlusStage.Success when answer.IdTag is { Length: 8 }:
                 break;
+            case HumanActorCustomizePlusStage.ProfileNotFound when current:
+                absent = NoActiveProfile;
+                return (null, null);
+            case HumanActorCustomizePlusStage.Success when current:
+                return (null, lead + "the active-profile read answered Success without a profile id");
             case HumanActorCustomizePlusStage.Success:
             case HumanActorCustomizePlusStage.ProfileNotFound:
                 return (null, lead + "no normal profile is active on the character (temporary profiles, the editor and the global default profile cannot be read)");
@@ -392,11 +430,26 @@ public static class HumanCatalogueProfileReader
         }
         if (HumanCatalogueProfile.Canonicalize(answer.Json, out var bones, out var invalid) is not { } canonical)
             return (null, lead + invalid);
-        if (skeleton is null || !HumanCatalogueProfile.MatchesSummary(skeleton, summary))
+        IReadOnlyList<IReadOnlyList<string>?>? names;
+        try
+        {
+            names = skeleton();
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            return (null, lead + $"the captured skeleton's bone names could not be read ({exception.GetType().Name})");
+        }
+        if (names is null || !HumanCatalogueProfile.MatchesSummary(names, summary))
             return (null, lead + "the captured skeleton's bone names could not be read");
-        var counts = HumanCatalogueProfile.Classify(bones, skeleton);
+        var counts = HumanCatalogueProfile.Classify(bones, names);
         if (counts.Base + counts.Other == 0)
             return (null, lead + $"none of its {counts.Bones} bone(s) is on the captured skeleton");
         return (new HumanCatalogueProfileRead(canonical, HumanCatalogueEntry.HashOf(canonical), counts, answer.IdTag!), null);
     }
+
+    /// <summary>Candidate S: the confirmed absence when Dalamud's plugin list holds no loaded Customize+.</summary>
+    public const string NotLoaded = "Customize+ is not loaded";
+
+    /// <summary>Candidate S: the confirmed absence when the checked Customize+ answers ProfileNotFound.</summary>
+    public const string NoActiveProfile = "Customize+ reports no active normal profile on your character";
 }

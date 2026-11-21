@@ -28,6 +28,12 @@ namespace RSyncStageCraft.Ui;
 /// by any selection or scene change, or the target leaving, as for actors);
 /// one Show gizmo toggle replaces the mode radios; Facing is a value bar with
 /// an exact typed value. The editing permissions and commands are unchanged.
+/// Candidate S: Place where I stand is Place Furniture; Place light moved
+/// into the (still collapsible, initially collapsed) Catalogue, right of
+/// Place Furniture, with the selected furnishing beside them; then search
+/// and filters, then the count and results. A light's Brightness and Range
+/// are value bars with an exact typed value, like Facing. Their behaviour,
+/// gates, limits and validation are unchanged.
 /// </summary>
 internal sealed class FurnitureWindow
 {
@@ -78,8 +84,6 @@ internal sealed class FurnitureWindow
         ImGui.Spacing();
         ImGui.Separator();
         DrawPlaced(connected, here);
-        ImGui.Spacing();
-        DrawPlaceLight(connected, here);
         ImGui.Spacing();
         ImGui.Separator();
         // Initially collapsed (ImGui keeps it open or closed for the session once toggled).
@@ -163,6 +167,9 @@ internal sealed class FurnitureWindow
 
     private void DrawCatalogue(bool connected, SceneLocation? here)
     {
+        // Candidate S: the two place buttons and the selected furnishing first, then search and filters, then the count and results.
+        DrawCatalogueSelection(connected, here);
+        ImGui.Spacing();
         ImGui.SetNextItemWidth(240);
         ImGui.InputTextWithHint("##furniture-search", "Filter by name (optional)", ref search, 64);
         ImGui.SameLine();
@@ -173,9 +180,6 @@ internal sealed class FurnitureWindow
         SourceRadio("Outdoor", FurnitureSourceFilter.Outdoor);
         // Recomputed only when a filter changed, not every frame.
         browser.SetFilter(search, sourceFilter);
-
-        // UI 3: the selected item and Place where I stand directly under the search, above the results.
-        DrawCatalogueSelection(connected, here);
 
         ImGui.Spacing();
         var rows = browser.Rows;
@@ -211,28 +215,16 @@ internal sealed class FurnitureWindow
 
     private void DrawCatalogueSelection(bool connected, SceneLocation? here)
     {
-        if (browser.Selected is not { } selected || selectedSupport is null)
-        {
-            ImGui.TextDisabled("Selected: none. Select an item below to place it.");
-            return;
-        }
-
-        icons.Draw(selected.IconId, PropertiesIcon);
-        ImGui.SameLine();
-        using (ImRaii.Group())
-        {
-            ImGui.TextUnformatted($"Selected: {selected.Name}");
-            ImGui.TextDisabled($"{SourceName(selected.Source)}, shared as {selected.Identity}");
-            ImGui.TextColored(selectedSupport.IsSupported ? Good : Bad, selectedSupport.Describe());
-            if (selectedSupport.Layout is { } layout)
-                ImGui.TextDisabled($"Layout: {layout}");
-        }
-
-        var blocked = PlaceBlock.Reason(connected, here is not null && pose() is not null,
-            selectedSupport.IsSupported ? null : selectedSupport.Describe(), connection.Gizmo.View.CanEdit);
+        // Candidate S: Place Furniture, then Place light right of it (independent of the selection), then the selected furnishing.
+        var selected = browser.Selected;
+        var support = selected is null ? null : selectedSupport;
+        var blocked = selected is null || support is null
+            ? "Select an item below to place it."
+            : PlaceBlock.Reason(connected, here is not null && pose() is not null,
+                support.IsSupported ? null : support.Describe(), connection.Gizmo.View.CanEdit);
         using (ImRaii.Disabled(blocked is not null))
         {
-            if (ImGui.Button("Place where I stand"))
+            if (ImGui.Button("Place Furniture") && selected is not null)
             {
                 var player = pose()!;
                 Send(connection.Editor.PlaceAsync(here, selected.Identity, player.Position, player.Rotation),
@@ -241,7 +233,25 @@ internal sealed class FurnitureWindow
         }
         if (blocked is not null && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(blocked);
-        if (!selectedSupport.IsSupported)
+        ImGui.SameLine();
+        DrawPlaceLight(connected, here);
+
+        if (selected is null || support is null)
+        {
+            ImGui.TextDisabled("Selected: none. Select an item below to place it.");
+            return;
+        }
+        icons.Draw(selected.IconId, PropertiesIcon);
+        ImGui.SameLine();
+        using (ImRaii.Group())
+        {
+            ImGui.TextUnformatted($"Selected: {selected.Name}");
+            ImGui.TextDisabled($"{SourceName(selected.Source)}, shared as {selected.Identity}");
+            ImGui.TextColored(support.IsSupported ? Good : Bad, support.Describe());
+            if (support.Layout is { } layout)
+                ImGui.TextDisabled($"Layout: {layout}");
+        }
+        if (!support.IsSupported)
             ImGui.TextDisabled("Only single-model items can be shared in this version.");
     }
 
@@ -513,16 +523,13 @@ internal sealed class FurnitureWindow
             ImGui.IsItemActive() || ImGui.IsMouseDown(ImGuiMouseButton.Left), ImGui.IsItemHovered(), wheel: false);
 
         float intensity = lightDraft.Intensity, range = lightDraft.Range;
+        // Candidate S: value bars like Facing, each with an exact typed value; the draft validates the limits, as before.
         ImGui.TextUnformatted("Brightness");
-        ImGui.SameLine(110);
-        ScrubControls.Value("light-brightness", ref intensity, ScrubControls.FacingColor, 110f, 0.05f, "%.2f",
-            $"Brightness ({LightLimits.MinimumIntensity} to {LightLimits.MaximumIntensity})");
-        ImGui.TextUnformatted("Range");
-        ImGui.SameLine(110);
-        ScrubControls.Value("light-range", ref range, ScrubControls.FacingColor, 110f, 0.5f, "%.2f",
-            $"Range in yalms ({LightLimits.MinimumRange} to {LightLimits.MaximumRange})");
-        ImGui.SameLine();
-        ImGui.TextDisabled("yalms");
+        ScrubControls.Bar("light-brightness", ref intensity, LightLimits.MinimumIntensity, LightLimits.MaximumIntensity, "%.2f",
+            $"Brightness ({LightLimits.MinimumIntensity} to {LightLimits.MaximumIntensity})", MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
+        ImGui.TextUnformatted("Range (yalms)");
+        ScrubControls.Bar("light-range", ref range, LightLimits.MinimumRange, LightLimits.MaximumRange, "%.2f",
+            $"Range in yalms ({LightLimits.MinimumRange} to {LightLimits.MaximumRange})", MathF.Min(ImGui.GetContentRegionAvail().X, 330f));
         if (!locked)
         {
             var step = StepEdit(light, scene, EditControls.EndFields());

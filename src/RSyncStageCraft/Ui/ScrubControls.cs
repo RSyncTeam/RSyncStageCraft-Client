@@ -92,15 +92,6 @@ internal static class ScrubControls
     internal static bool FacingBar(string id, ref float degrees, float totalWidth) =>
         Bar($"{id}-facing", ref degrees, 0f, FacingBarMaximum, "%.2f", "Facing (degrees, 0 to 359.99)", totalWidth);
 
-    /// <summary>
-    /// One scrub field for a light value (brightness, range), with the
-    /// same wheel, drag and typed-entry behaviour as the position fields.
-    /// The caller's draft validates the bounds. Returns true when it changed.
-    /// </summary>
-    internal static bool Value(string id, ref float value, Vector4 color, float width, float step, string format,
-        string tooltip) =>
-        Field(id, ref value, color, width, step, step, format, $"{tooltip}\n{Help}");
-
     private static bool Field(string id, ref float value, Vector4 color, float width, float wheelStep, float dragStep,
         string format, string tooltip)
     {

@@ -40,6 +40,39 @@ public sealed class HumanCatalogueHold : IDisposable
         return new HumanCatalogueHold(lease.Blob.Hash.Value, lease.Blob.Size, lease.Path, stream, lease);
     }
 
+    /// <summary>
+    /// Candidate S: a hold on a stored file of the local store that also
+    /// keeps one use of the store (<see cref="HumanCatalogueStore.UseAsync"/>):
+    /// disposing it closes the handle, then releases the use. A detach of
+    /// <see cref="Stream"/> leaves the use in place, as it leaves the handle.
+    /// </summary>
+    internal static HumanCatalogueHold Stored(string hash, long size, string filePath, FileStream stream, IDisposable use)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        ArgumentNullException.ThrowIfNull(use);
+        return new HumanCatalogueHold(hash, size, filePath, stream, new StoredOwner(stream, use));
+    }
+
+    /// <summary>Candidate S: closes the handle, then releases the store use, once.</summary>
+    private sealed class StoredOwner(FileStream stream, IDisposable use) : IDisposable
+    {
+        private int disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref disposed, 1) != 0)
+                return;
+            try
+            {
+                stream.Dispose();
+            }
+            finally
+            {
+                use.Dispose();
+            }
+        }
+    }
+
     private HumanCatalogueHold(string hash, long size, string filePath, FileStream stream, IDisposable owner)
         : this(hash, size, filePath, stream)
     {

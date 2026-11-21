@@ -240,7 +240,6 @@ public sealed class ReleaseDebugSeparationTests
     [InlineData("RemoveTemporaryMod")]
     [InlineData("SetCollectionForObject")]
     [InlineData("SetCollection")]
-    [InlineData("RedrawObject")]
     [InlineData("RedrawAll")]
     public void NoBuildReferencesAPenumbraWrite(string subscriber)
     {
@@ -272,6 +271,36 @@ public sealed class ReleaseDebugSeparationTests
         Assert.DoesNotContain(Plugin.UserStrings, value => value.StartsWith("Penumbra." + subscriber, StringComparison.Ordinal));
     }
 
+    private const string PlayerRedrawType = "RSyncStageCraft.Adapters.PlayerRedrawIpc";
+
+    [Fact]
+    public void OnlyRedrawMyCharacterCallsPenumbrasObjectRedrawOnceFromItsAdapter()
+    {
+        // Candidate S, both builds: Redraw my character is Penumbra's RedrawObject, exactly that subscriber (not a
+        // legacy by-index or by-name one, nor RedrawAll), called only by its adapter's one method; only the catalogue
+        // run constructs the adapter, and only the run (and what the compiler nests in it) calls its redraw. No
+        // IPC label is written by RSC, and no redraw event is subscribed.
+        const string prefix = "Penumbra.Api.IpcSubscribers.";
+        Assert.Equal(new[] { prefix + "RedrawObject" }, Plugin.ReferencedTypeNames
+            .Where(name => name.StartsWith(prefix + "Redraw", StringComparison.Ordinal)).ToArray());
+        var callers = Plugin.ReferenceCallers(target => target.Type.StartsWith(prefix + "RedrawObject", StringComparison.Ordinal)).ToArray();
+        Assert.NotEmpty(callers);
+        Assert.All(callers, caller => Assert.True(caller.Type == PlayerRedrawType || caller.Type.StartsWith(PlayerRedrawType + "+", StringComparison.Ordinal),
+            caller.ToString()));
+        Assert.DoesNotContain(Plugin.ReferenceCallers(target => target.Type.StartsWith("Penumbra.", StringComparison.Ordinal) &&
+            target.Name.StartsWith("Redraw", StringComparison.Ordinal)), caller => caller.Type != PlayerRedrawType);
+        Assert.Equal(new[] { new MethodName(Hv5RunType, ".ctor") },
+            Plugin.Callers(target => target.Type == PlayerRedrawType && target.Name == ".ctor").Distinct().ToArray());
+        var redraws = Plugin.Callers(target => target.Type == PlayerRedrawType && target.Name == "Redraw").ToArray();
+        Assert.NotEmpty(redraws);
+        Assert.All(redraws, caller => Assert.StartsWith(Hv5RunType, caller.Type, StringComparison.Ordinal));
+        Assert.DoesNotContain(Plugin.UserStrings, value => value.StartsWith("Penumbra.Redraw", StringComparison.Ordinal));
+        Assert.DoesNotContain(Plugin.ReferencedTypeNames, name => name.StartsWith(prefix + "GameObjectRedrawn", StringComparison.Ordinal));
+        Assert.Contains(RedrawButtonLabel, Plugin.UserStrings);
+    }
+
+    private const string RedrawButtonLabel = "Redraw my character";
+
     [Fact]
     public void EveryPenumbraSubscriberReferencedIsOnTheAllowlist()
     {
@@ -284,6 +313,8 @@ public sealed class ReleaseDebugSeparationTests
             "ApiVersion", "GetGameObjectResourcePaths", "GetModDirectory",
             // The human stage's reads: its manipulations, the object's collection and both parent-map ends.
             "GetMetaManipulations", "GetCollectionForObject", "GetCutsceneParentIndex", "SetCutsceneParentIndex",
+            // Candidate S: Redraw my character only (kept to its adapter by OnlyRedrawMyCharacterCallsPenumbrasObjectRedrawOnceFromItsAdapter).
+            "RedrawObject",
         };
         // The human stage's writes (kept to its adapter by NoBuildReferencesAPenumbraWrite).
         allowed.UnionWith(Hv2PenumbraWrites);
@@ -546,7 +577,8 @@ public sealed class ReleaseDebugSeparationTests
         Assert.DoesNotContain(Plugin.ReferenceCallers(target => target.Type == Hv1BaselineType || target.Type == Hv2StageType ||
             target.Type == Hv3StageType || target.Type == Hv4StageType), caller => caller.Type.StartsWith(Hv5RunType, StringComparison.Ordinal));
         // Every plugin adapter member the run (or what the compiler nests in it) calls is on this read-only
-        // allowlist: no stage, write, spawn, native write or collection member is reachable from it. The only
+        // allowlist (Candidate S: apart from Redraw my character's one Penumbra redraw of the player's own object):
+        // no stage, other write, spawn, native write or collection member is reachable from it. The only
         // Customize+ member is the adapter's constructor; its profile reads are reached only through the Client's
         // profile reader.
         static bool InHv5Run(MethodName caller) => caller.Type.StartsWith(Hv5RunType, StringComparison.Ordinal);
@@ -570,6 +602,9 @@ public sealed class ReleaseDebugSeparationTests
             new(SkeletonNativeType, "SkeletonBoneNames"),
             new(Hv4CustomizePlusType, ".ctor"),
             new("RSyncStageCraft.Adapters.DalamudGameVersion", "Read"),
+            // Candidate S: Redraw my character, the run's one write to the game, through Penumbra.
+            new(PlayerRedrawType, ".ctor"),
+            new(PlayerRedrawType, "Redraw"),
         };
         var adapterCalls = Plugin.CalledBy(InHv5Run).Where(target => target.Type.StartsWith("RSyncStageCraft.Adapters.", StringComparison.Ordinal))
             .Distinct().ToArray();
@@ -872,13 +907,16 @@ public sealed class ReleaseDebugSeparationTests
             Assert.Contains(Plugin.Callers(method => method.Type == furniture && method.Name == target),
                 method => method.Type == furniture && method.Name == caller);
         Assert.Contains("Open in its tab", Plugin.UserStrings);
-        // UI 2 item 2: the catalogue is under a header, and Place light is drawn by the tab itself, not by the catalogue's selection.
+        // UI 2 item 2: the catalogue is under a header. Candidate S: Place light is drawn inside it, beside Place
+        // Furniture, by the catalogue's selection row (no longer by the tab itself), and the catalogue draws that row first.
         Assert.Contains(Plugin.ReferenceCallers(target => target.Type == "Dalamud.Bindings.ImGui.ImGui" && target.Name == "CollapsingHeader"),
             caller => caller.Type == furniture && caller.Name == "Draw");
         Assert.Equal(new[] { new MethodName(furniture, "Draw") },
             Plugin.Callers(target => target.Type == furniture && target.Name == "DrawCatalogue").Distinct().ToArray());
-        Assert.Equal(new[] { new MethodName(furniture, "Draw") },
+        Assert.Equal(new[] { new MethodName(furniture, "DrawCatalogueSelection") },
             Plugin.Callers(target => target.Type == furniture && target.Name == "DrawPlaceLight").Distinct().ToArray());
+        Assert.Contains("Place Furniture", Plugin.UserStrings);
+        Assert.DoesNotContain("Place where I stand", Plugin.UserStrings);
         // UI 2 item 8: Place actor here is drawn by the catalogue before its results.
         Assert.Contains(Plugin.Callers(target => target.Type == actors && target.Name == "DrawCatalogueSelection"),
             caller => caller.Type == actors && caller.Name == "DrawCatalogue");
@@ -923,7 +961,7 @@ public sealed class ReleaseDebugSeparationTests
             caller => caller.Type == furniture && caller.Name == "ObserveSelection");
         Assert.Contains(Plugin.Callers(target => target.Type == furniture && target.Name == "PlacedHere"),
             caller => caller.Type == furniture && caller.Name == "ObserveSelection");
-        // Item 1: Place where I stand is drawn by the catalogue (under its search).
+        // Item 1: Place Furniture (Candidate S: formerly Place where I stand) is drawn by the catalogue, before its search.
         Assert.Contains(Plugin.Callers(target => target.Type == furniture && target.Name == "DrawCatalogueSelection"),
             caller => caller.Type == furniture && caller.Name == "DrawCatalogue");
         // Item 6: Facing and Scale are value bars (the chevron field is gone).
@@ -932,6 +970,10 @@ public sealed class ReleaseDebugSeparationTests
             caller => caller.Type == furniture && caller.Name == "DrawProperties");
         Assert.Contains(Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.ScrubControls" && target.Name == "Bar"),
             caller => caller.Type == "RSyncStageCraft.Ui.ActorWindow" && caller.Name == "DrawProperties");
+        // Candidate S: a light's Brightness and Range are value bars too; the scrub field they used is gone.
+        Assert.Contains(Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.ScrubControls" && target.Name == "Bar"),
+            caller => caller.Type == furniture && caller.Name == "DrawLightProperties");
+        Assert.False(Plugin.HasMethod("RSyncStageCraft.Ui.ScrubControls", "Value"));
     }
 
     [Fact]
@@ -1174,6 +1216,17 @@ public sealed class ReleaseDebugSeparationTests
             target.Type.StartsWith("Glamourer.", StringComparison.Ordinal) || target.Type.StartsWith("CustomizePlus", StringComparison.Ordinal) ||
             target.Name is "CaptureAsync" or "PlaceHumanAsync" or "SetHumanTransformAsync" or "DeleteAsync" or
                 "ActiveProfile" or "SkeletonBoneNames" or "GetStateJson" or "StateJson" or "ReadNow");
+        // Candidate S: no Customize+ choice at Save or Upload; the saved-look management and the redraw are queued steps too.
+        foreach (var removed in new[] { "Include my active Customize+ profile", "Save without Customize+", "Include the stored Customize+ profile",
+                     "Upload without its stored profile" })
+            Assert.DoesNotContain(removed, Plugin.UserStrings);
+        foreach (var added in new[] { "Rename", "Save name", "Delete saved look", "Confirm delete", RedrawButtonLabel })
+            Assert.Contains(added, Plugin.UserStrings);
+        Assert.Contains(Plugin.Callers(target => target.Type == Hv5RunType && target.Name == "RequestStep"),
+            caller => caller.Type == panel && caller.Name == "DrawManage");
+        Assert.Contains(Plugin.Callers(target => target.Type == panel && target.Name == "DrawManage"),
+            caller => caller.Type == panel && caller.Name == "DrawUpload");
+        Assert.DoesNotContain(calls, target => target.Name is "RenameAsync" or "UseAsync" or "Redraw");
     }
 
     [Theory]

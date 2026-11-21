@@ -28,6 +28,9 @@ public sealed record HumanCatalogueListing(
     string Label, string ShortId, DateTimeOffset CapturedUtc, int GamePaths, int Files, long Bytes, int Outside, bool Complete,
     HumanCatalogueSkeleton? Skeleton, HumanCatalogueVersions Versions, int? ProfileBones = null);
 
+/// <summary>Candidate S: how one saved-look delete ended (counts only; no path, hash or label).</summary>
+public sealed record HumanCatalogueDeleteResult(bool Deleted, string? Refusal, int Removed, int Kept, int NotRemoved);
+
 /// <summary>The catalogue as listed: its entries, entry files that could not be read, and stored files no entry names.</summary>
 public sealed record HumanCatalogueList(IReadOnlyList<HumanCatalogueListing> Entries, int UnreadableEntries, int OrphanFiles, long UsedBytes, long LimitBytes);
 
@@ -39,15 +42,24 @@ public sealed record HumanCatalogueList(IReadOnlyList<HumanCatalogueListing> Ent
 /// files, named by content. A file is copied to a temporary name while it is
 /// hashed, then renamed; a copy whose hash or size is not the planned one is
 /// removed and the capture is refused.</item>
-/// <item><c>entries/&lt;entry id&gt;.json</c>: one immutable entry each,
-/// written to a temporary name and renamed without overwriting.</item>
+/// <item><c>entries/&lt;entry id&gt;.json</c>: one entry each, written to a
+/// temporary name and renamed without overwriting. Candidate S: only
+/// <see cref="RenameAsync"/> replaces an entry file, with exactly its label
+/// changed.</item>
 /// <item>Nothing is ever evicted, replaced or deleted, apart from this
-/// store's own temporary files (removed at startup and on failure). A
-/// capture that does not fit within the limit (owner decision D6: 2 GiB) is
-/// refused. Files no entry names are only counted.</item>
+/// store's own temporary files (removed at startup and on failure) and
+/// Candidate S's two owner-requested operations: <see cref="RenameAsync"/>
+/// (one entry's label) and <see cref="DeleteAsync"/> (one entry and the
+/// stored files that no other entry names). A capture that does not fit
+/// within the limit (owner decision D6: 2 GiB) is refused. Files no entry
+/// names are only counted.</item>
 /// <item>The folder and its two subfolders are never used through a link.</item>
 /// </list>
 /// One capture at a time: every write is serialized by the store.
+/// Candidate S: a capture, an upload or publication of a saved look, and
+/// every hold on a stored file each keep one use of the store
+/// (<see cref="UseAsync"/>); a delete is admitted only when there is none,
+/// and a use started during a delete waits for it.
 /// </summary>
 public sealed class HumanCatalogueStore
 {
@@ -62,6 +74,8 @@ public sealed class HumanCatalogueStore
     private readonly string blobs;
     private readonly string entries;
     private readonly SemaphoreSlim writer = new(1, 1);
+    // Candidate S: uses are taken only under the writer, so a delete holding it sees every use that started before it.
+    private int uses;
 
     /// <summary>Creates the folders if needed and removes this store's leftover temporary files.</summary>
     /// <exception cref="IOException">The folder or a subfolder is a link, or cannot be prepared.</exception>
@@ -259,6 +273,40 @@ public sealed class HumanCatalogueStore
     }
 
     /// <summary>
+    /// Candidate S: one use of the store, for a capture, an upload or
+    /// publication of a saved look, or a hold. It is taken under the store's
+    /// write lock, so one started while a delete runs waits for that delete;
+    /// disposing it releases it, once. A delete is refused while any is kept.
+    /// </summary>
+    public async Task<IDisposable> UseAsync(CancellationToken cancellationToken)
+    {
+        await writer.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            Interlocked.Increment(ref uses);
+            return new Use(this);
+        }
+        finally
+        {
+            writer.Release();
+        }
+    }
+
+    /// <summary>Candidate S: the uses kept now (a capture, an upload or publication, a hold).</summary>
+    public int Uses => Volatile.Read(ref uses);
+
+    private sealed class Use(HumanCatalogueStore store) : IDisposable
+    {
+        private int released;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref released, 1) == 0)
+                Interlocked.Decrement(ref store.uses);
+        }
+    }
+
+    /// <summary>
     /// HV-5 M2: one held lease on a stored file. The file is opened once,
     /// for reading, sharing only reading (so nothing can write, replace or
     /// delete it while held), re-hashed in full through that handle, and kept
@@ -270,19 +318,33 @@ public sealed class HumanCatalogueStore
         ArgumentNullException.ThrowIfNull(blob);
         if (!ContentHash.TryParse(blob.Hash, out var hash))
             return (null, "has no valid hash");
+        // Candidate S: the hold keeps one use of the store until it is disposed; released here if no hold results.
+        var use = await UseAsync(cancellationToken).ConfigureAwait(false);
         var file = BlobFile(hash);
         FileStream stream;
         try
         {
             if (!File.Exists(file))
+            {
+                use.Dispose();
                 return (null, "is missing");
+            }
             if (IsLink(file))
+            {
+                use.Dispose();
                 return (null, "is a link");
+            }
             stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, BufferBytes, FileOptions.SequentialScan);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
+            use.Dispose();
             return (null, "could not be opened");
+        }
+        catch
+        {
+            use.Dispose();
+            throw;
         }
         var kept = false;
         var buffer = ArrayPool<byte>.Shared.Rent(BufferBytes);
@@ -298,7 +360,7 @@ public sealed class HumanCatalogueStore
                 return (null, "does not verify");
             stream.Position = 0;
             kept = true;
-            return (new HumanCatalogueHold(hash.Value, blob.Size, file, stream), null);
+            return (HumanCatalogueHold.Stored(hash.Value, blob.Size, file, stream, use), null);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -308,7 +370,163 @@ public sealed class HumanCatalogueStore
         {
             ArrayPool<byte>.Shared.Return(buffer);
             if (!kept)
+            {
                 await stream.DisposeAsync().ConfigureAwait(false);
+                use.Dispose();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Candidate S: renames one saved look. Under the write lock: the label
+    /// is checked (the capture's rules, unique ignoring case among the other
+    /// entries), the entry with <paramref name="label"/> is read and checked
+    /// as <see cref="List"/> reads it, and its file is written again with
+    /// only the label changed: to a temporary file, decoded again and
+    /// compared, then moved over the old file. On any failure the old file
+    /// stays as it was. The entry id, files, Glamourer state, skeleton
+    /// summary and profile are unchanged; nothing outside the entry file is
+    /// written, and nothing reaches the server.
+    /// </summary>
+    public async Task<(bool Renamed, string? Refusal)> RenameAsync(string label, string newLabelText, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(label);
+        if (HumanCatalogueLabel.Normalize(newLabelText, out var labelRefusal) is not { } newLabel)
+            return (false, labelRefusal);
+        await writer.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var (found, unreadable) = ReadEntries();
+            var matches = found.Where(entry => HumanCatalogueLabel.Same(entry.Label, label)).ToList();
+            if (matches.Count != 1)
+                return (false, matches.Count == 0
+                    ? unreadable > 0 ? $"no readable saved look has that name ({unreadable} entry file(s) could not be read)" : "no saved look has that name"
+                    : "more than one saved look has that name");
+            var entry = matches[0];
+            if (string.Equals(entry.Label, newLabel, StringComparison.Ordinal))
+                return (false, "the new name is the current name");
+            if (found.Any(other => other.EntryId != entry.EntryId && HumanCatalogueLabel.Same(other.Label, newLabel)))
+                return (false, "that name is already used");
+            var renamed = entry with { Label = newLabel };
+            var bytes = HumanCatalogueEntryCodec.Serialize(renamed);
+            if (bytes.Length > HumanCatalogueEntryCodec.MaximumEntryBytes)
+                return (false, "the entry is too large");
+            var final = Path.Combine(entries, entry.EntryId.ToString("N") + EntryExtension);
+            var temporary = Path.Combine(entries, $"{entry.EntryId:N}.{Guid.NewGuid():N}{TemporaryExtension}");
+            try
+            {
+                await using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, BufferBytes, FileOptions.Asynchronous))
+                {
+                    await stream.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
+                    await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                    stream.Flush(flushToDisk: true);
+                }
+                // The written file decodes to exactly the renamed entry before it replaces the old one.
+                var decoded = HumanCatalogueEntryCodec.TryParse(await File.ReadAllBytesAsync(temporary, cancellationToken).ConfigureAwait(false), out _);
+                if (decoded is null || !HumanCatalogueEntryCodec.Serialize(decoded).AsSpan().SequenceEqual(bytes) ||
+                    !HumanCatalogueEntryCodec.Serialize(decoded with { Label = entry.Label }).AsSpan()
+                        .SequenceEqual(HumanCatalogueEntryCodec.Serialize(entry)))
+                {
+                    TryDelete(temporary);
+                    return (false, "the renamed entry did not read back; nothing was changed");
+                }
+                File.Move(temporary, final, overwrite: true);
+                return (true, null);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                TryDelete(temporary);
+                return (false, "the entry could not be written; nothing was changed");
+            }
+            catch
+            {
+                TryDelete(temporary);
+                throw;
+            }
+        }
+        finally
+        {
+            writer.Release();
+        }
+    }
+
+    /// <summary>
+    /// Candidate S: deletes one saved look, confirmed in the UI. Under the
+    /// write lock, in one step:
+    /// <list type="number">
+    /// <item>Admission: refused while any use is kept (a capture, an upload
+    /// or publication, a hold); a use started now waits for the lock.</item>
+    /// <item>Every entry file is read first. One that cannot be read or
+    /// decoded refuses the delete (it might name a shared file), as does an
+    /// entry matching <paramref name="shortId"/> and
+    /// <paramref name="label"/> other than exactly one.</item>
+    /// <item>The entry file is deleted; if that fails, nothing is removed.</item>
+    /// <item>Each stored file this entry named that no other entry names is
+    /// deleted; one that cannot be is counted, never retried.</item>
+    /// </list>
+    /// Never touched: files no entry named before, other entries, the
+    /// appearance cache, server entries, publications and placed actors.
+    /// </summary>
+    public async Task<HumanCatalogueDeleteResult> DeleteAsync(string shortId, string label, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(shortId);
+        ArgumentNullException.ThrowIfNull(label);
+        static HumanCatalogueDeleteResult Refused(string why) => new(false, why, 0, 0, 0);
+        await writer.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (Uses > 0)
+                return Refused("a save, an upload or a held file is using the saved looks; nothing was removed");
+            var (found, unreadable) = ReadEntries();
+            if (unreadable > 0)
+                return Refused($"{unreadable} saved-look file(s) could not be read, and one might use the same files; nothing was removed");
+            var matches = found.Where(entry => entry.ShortId == shortId && HumanCatalogueLabel.Same(entry.Label, label)).ToList();
+            if (matches.Count != 1)
+                return Refused(matches.Count == 0
+                    ? "no saved look has that name and id (it may have been renamed or deleted); nothing was removed"
+                    : "more than one saved look has that name and id; nothing was removed");
+            var entry = matches[0];
+            var others = found.Where(other => other.EntryId != entry.EntryId)
+                .SelectMany(other => other.Blobs.Select(blob => blob.Hash)).ToHashSet(StringComparer.Ordinal);
+            try
+            {
+                File.Delete(Path.Combine(entries, entry.EntryId.ToString("N") + EntryExtension));
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                return Refused("the saved look's file could not be deleted; nothing was removed");
+            }
+            int removed = 0, kept = 0, notRemoved = 0;
+            foreach (var hash in entry.Blobs.Select(blob => blob.Hash).Distinct(StringComparer.Ordinal))
+            {
+                if (others.Contains(hash))
+                {
+                    kept++;
+                    continue;
+                }
+                if (!ContentHash.TryParse(hash, out var parsed))
+                {
+                    notRemoved++;
+                    continue;
+                }
+                var file = BlobFile(parsed);
+                try
+                {
+                    if (!File.Exists(file))
+                        continue;
+                    File.Delete(file);
+                    removed++;
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    notRemoved++;
+                }
+            }
+            return new HumanCatalogueDeleteResult(true, null, removed, kept, notRemoved);
+        }
+        finally
+        {
+            writer.Release();
         }
     }
 

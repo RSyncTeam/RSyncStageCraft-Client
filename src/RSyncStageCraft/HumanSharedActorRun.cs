@@ -777,6 +777,8 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     {
         try
         {
+            // Candidate S: one use of the local store from the package build until its holds are released, so a saved-look delete waits or is refused.
+            using var use = await store().UseAsync(cancellationToken).ConfigureAwait(false);
             if (Package(label, withProfile, self, running, out var refusal) is not { } package)
             {
                 Say($"share refused: {refusal}. Nothing was uploaded.");
@@ -799,6 +801,8 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     {
         try
         {
+            // Candidate S: one use of the local store from the package build until its holds are released, so a saved-look delete waits or is refused.
+            using var use = await store().UseAsync(cancellationToken).ConfigureAwait(false);
             if (Package(label, withProfile, self, running, out var refusal) is not { } package)
             {
                 Uploaded($"upload refused: {refusal}. Nothing was uploaded.");
@@ -832,6 +836,8 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     {
         try
         {
+            // Candidate S: one use of the local store from the package build until its holds are released, so a saved-look delete waits or is refused.
+            using var use = await store().UseAsync(cancellationToken).ConfigureAwait(false);
             if (Package(label, withProfile, self, running, out var refusal) is not { } package)
             {
                 Uploaded($"upload refused: {refusal}. Nothing was uploaded or published.");

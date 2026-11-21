@@ -15,10 +15,16 @@ namespace RSyncStageCraft.Ui;
 /// uploads; UI 2: Save and Load saved looks also run while connected (both
 /// stay local). Upload &amp; Publish, connected at SyncReady and signed in,
 /// uploads a saved look, publishes it to the group only once the upload is
-/// confirmed, and then chooses it for Actors; it never places. UI 2: Save includes your active Customize+
-/// profile by default (read once; "without" stays selectable); Upload's
-/// stored-profile choice is unchanged, off by default, and reads nothing in
-/// Customize+. Nothing in Customize+ is changed at either step.
+/// confirmed, and then chooses it for Actors; it never places. Candidate S:
+/// Save has no Customize+ choice: it stores your active normal Customize+
+/// profile when there is one, saves without one only when Customize+ is
+/// confirmed not loaded or confirms there is no active normal profile, and
+/// refuses on any other profile failure. Upload has no choice either: it
+/// sends the profile already stored with the look, or none, and never reads
+/// your current profile. Nothing in Customize+ is changed at either step.
+/// Candidate S also adds, for the chosen saved look, Rename and a confirmed
+/// Delete saved look (local only), and Redraw my character beside Save (one
+/// request per press, no capture after it, no retry).
 /// </summary>
 internal sealed class HumanLookControls
 {
@@ -26,10 +32,10 @@ internal sealed class HumanLookControls
     private static readonly Vector4 Bad = new(0.95f, 0.45f, 0.4f, 1f);
 
     private string lookLabel = "My human look";
-    // UI 2: the active profile is included by default (owner request of 2026-11-18); "without" stays selectable.
-    private bool lookProfile = true;
     private string entryLabel = string.Empty;
-    private bool entryProfile;
+    // Candidate S: the rename box's text while renaming, and the short id of the saved look whose delete is armed.
+    private string? renameText;
+    private string? deleteArmed;
 
     internal const string HumanLooksTitle = "Human looks";
     internal const string Intro =
@@ -45,26 +51,29 @@ internal sealed class HumanLookControls
         "Save as human look waits until no human actor is shown or prepared on this client and no stored files are held.";
     internal const string LocalOnlyNote =
         "Saving and loading stay on this client, connected or not. Nothing is uploaded until you press Upload & Publish.";
-    internal const string SaveWithoutProfile = "Save without Customize+";
-    internal const string SaveWithProfile = "Include my active Customize+ profile";
-    internal const string SaveWithoutProfileNote =
-        "Only the Penumbra files and Glamourer state are saved. Customize+ is not read.";
-    internal const string ProfileDisclosure =
-        "Your active Customize+ profile is read once, when you press Save as human look, and stored with this saved look. " +
-        "Nothing in Customize+ is changed. If you later Upload & Publish the look with this profile, the profile's proportions are shared with the group.";
-    internal const string UploadWithoutProfile = "Upload without its stored profile";
-    internal const string UploadWithProfile = "Include the stored Customize+ profile";
+    // Candidate S: what Save reads, and when a profile is stored.
+    internal const string SaveDisclosure =
+        "Save reads your character's Penumbra files and Glamourer state, and your active normal Customize+ profile, in each of its two reads " +
+        "(before and after the files are copied, which must match). If you have an active normal profile, it is stored with this saved look. " +
+        "If Customize+ is not loaded, or it reports no active normal profile, the look is saved without one. If the profile cannot be read, " +
+        "or is incompatible, malformed or has no usable bone, nothing is saved. The result line says whether a profile was stored. " +
+        "Nothing in Customize+ is changed. Temporary profiles, the Customize+ editor and its global default profile cannot be read, " +
+        "and Customize+ does not report whether it is turned off in its settings: an active profile is stored even then.";
+    internal const string RedrawLabel = "Redraw my character";
+    internal const string RedrawNote =
+        "Asks Penumbra to redraw your own character once. Nothing is captured, retried or changed in Glamourer, Penumbra's settings or Customize+.";
+    internal const string StoredProfileNote =
+        "This saved look has a stored Customize+ profile: Upload & Publish sends that stored profile, never your current one, and the group sees its proportions.";
     internal const string NoStoredProfile = "This saved look has no stored Customize+ profile, so it uploads without one.";
-    internal const string StoredProfileDisclosure =
-        "The profile stored with this saved look when it was saved is uploaded, not your current Customize+ profile. Nothing in Customize+ is read or changed. " +
-        "Upload & Publish shares the look, with this profile's proportions, with your private group.";
-    internal const string UploadWithoutProfileNote =
-        "The stored profile stays on this client and is not uploaded. Customize+ is not read.";
     internal const string UploadNote =
         "Uploads the selected saved look to My appearances and shares it with your private group (publishes it), with its stored Customize+ profile " +
-        "only if you include it above. Your current Customize+ profile is never read. Publishing happens only after the upload is confirmed; " +
+        "if it has one. Your current Customize+ profile is never read. Publishing happens only after the upload is confirmed; " +
         "then the look is chosen in Actors. Placing stays a separate step.";
     internal const string AfterSaveNote = "After saving, press Load saved looks to list it.";
+    internal const string LocalManageNote =
+        "Rename and Delete saved look change only this PC's saved looks. Published copies in My appearances and placed actors are not changed.";
+    internal const string DeleteDisclosure =
+        "Removes this saved look from this PC. Its published copy, if any, and any placed actor are not changed. Files another saved look uses are kept.";
 
     /// <summary>
     /// Draws the three steps. The runner publishes its status only when asked,
@@ -119,14 +128,9 @@ internal sealed class HumanLookControls
         ImGui.SetNextItemWidth(240);
         ImGui.InputText("Look label", ref lookLabel, 64);
         var validLook = HumanCatalogueLabel.Normalize(lookLabel, out var lookRefusal) is not null;
-        // The default choice first: Include my active Customize+ profile, then Save without Customize+.
-        if (ImGui.RadioButton(SaveWithProfile, lookProfile))
-            lookProfile = true;
-        ImGui.SameLine();
-        if (ImGui.RadioButton(SaveWithoutProfile, !lookProfile))
-            lookProfile = false;
+        // Candidate S: no Customize+ choice; the step reads the current profile and stores it when there is one.
         ImGui.PushTextWrapPos(0f);
-        ImGui.TextDisabled(lookProfile ? ProfileDisclosure : SaveWithoutProfileNote);
+        ImGui.TextDisabled(SaveDisclosure);
         ImGui.PopTextWrapPos();
         // The runner keeps its own checks (game state, no human shown or prepared, no held files, the player re-checked).
         var saveBlock = view.SharedBusy ? SaveNeedsIdle
@@ -135,8 +139,17 @@ internal sealed class HumanLookControls
         using (ImRaii.Disabled(view.ActionPending || saveBlock is not null))
         {
             if (ImGui.Button("Save as human look"))
-                run.RequestStep("capture " + lookLabel + (lookProfile ? " with-customize+" : string.Empty));
+                run.RequestStep(HumanCatalogueCaptureCommand.Capture + lookLabel + HumanCatalogueCaptureCommand.CurrentProfile);
         }
+        // Candidate S: one explicit redraw request per press; the runner checks again and never captures after it.
+        ImGui.SameLine();
+        using (ImRaii.Disabled(view.ActionPending || view.SharedBusy))
+        {
+            if (ImGui.Button(RedrawLabel))
+                run.RequestStep(HumanCatalogueManageCommand.Redraw);
+        }
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip(view.SharedBusy ? "Redraw my character waits until no human actor is shown or prepared on this client." : RedrawNote);
         ImGui.PushTextWrapPos(0f);
         ImGui.TextDisabled(saveBlock ?? AfterSaveNote);
         ImGui.PopTextWrapPos();
@@ -161,28 +174,24 @@ internal sealed class HumanLookControls
                         entryLabel == entry.Label))
                 {
                     entryLabel = entry.Label;
-                    entryProfile = false;
+                    renameText = null;
+                    deleteArmed = null;
                 }
             }
             ImGui.EndCombo();
         }
         var chosen = view.Entries.FirstOrDefault(entry => entry.Label == entryLabel);
-        if (chosen is not { HasProfile: true })
-            entryProfile = false;
-        if (chosen is { HasProfile: true })
+        // Candidate S: an armed delete or an open rename belongs to the look chosen when it started.
+        if (chosen is null || chosen.ShortId != deleteArmed)
+            deleteArmed = null;
+        if (chosen is null)
+            renameText = null;
+        if (chosen is not null)
         {
-            if (ImGui.RadioButton(UploadWithoutProfile, !entryProfile))
-                entryProfile = false;
-            ImGui.SameLine();
-            if (ImGui.RadioButton(UploadWithProfile, entryProfile))
-                entryProfile = true;
             ImGui.PushTextWrapPos(0f);
-            ImGui.TextDisabled(entryProfile ? StoredProfileDisclosure : UploadWithoutProfileNote);
+            ImGui.TextDisabled(chosen.HasProfile ? StoredProfileNote : NoStoredProfile);
             ImGui.PopTextWrapPos();
-        }
-        else if (chosen is not null)
-        {
-            ImGui.TextDisabled(NoStoredProfile);
+            DrawManage(run, view, chosen);
         }
         var uploadBlock = HumanUploadGate.Refusal(state, connection.Service.SelfUserId) is { } refusal ? "Upload & Publish: " + refusal + "."
             : !view.SharedAvailable ? "Upload & Publish: the human host is unavailable on this client."
@@ -191,13 +200,91 @@ internal sealed class HumanLookControls
         using (ImRaii.Disabled(view.ActionPending || uploadBlock is not null))
         {
             // One action per press: the button stays disabled while any step is queued or running.
+            // Candidate S: the stored profile goes with the look exactly when it has one; the step re-checks the entry.
             if (ImGui.Button("Upload & Publish") && chosen is not null)
-                run.RequestStep("upload-publish " + chosen.Label + (entryProfile ? " with-customize+" : string.Empty));
+                run.RequestStep("upload-publish " + chosen.Label + (chosen.HasProfile ? HumanCatalogueCaptureCommand.WithProfile : string.Empty));
         }
         ImGui.PushTextWrapPos(0f);
         ImGui.TextDisabled(uploadBlock ?? UploadNote);
         if (connection.HumanShared?.LastUpload is { } last)
             ImGui.TextUnformatted("Last upload: " + last);
+        ImGui.PopTextWrapPos();
+    }
+
+    /// <summary>
+    /// Candidate S: Rename (Save name or Enter; Cancel or Escape) and Delete
+    /// saved look, then Confirm delete, for the chosen saved look. Each is one
+    /// queued step; the store checks the name, the id and its admission again.
+    /// </summary>
+    private void DrawManage(HumanCatalogueRun run, AppearanceDebugSnapshot view, AppearanceDebugEntry chosen)
+    {
+        using var id = ImRaii.PushId("manage");
+        using var disabled = ImRaii.Disabled(view.ActionPending);
+        if (renameText is null)
+        {
+            if (ImGui.Button("Rename"))
+            {
+                renameText = chosen.Label;
+                deleteArmed = null;
+            }
+        }
+        else
+        {
+            ImGui.SetNextItemWidth(240);
+            string text = renameText ?? chosen.Label;
+            var entered = ImGui.InputText("New name", ref text, 64, ImGuiInputTextFlags.EnterReturnsTrue);
+            renameText = text;
+            var cancel = ImGui.IsItemFocused() && ImGui.IsKeyPressed(ImGuiKey.Escape);
+            var refusal = HumanCatalogueLabel.Normalize(text, out var why) is null ? why ?? "Choose a valid name." : null;
+            ImGui.SameLine();
+            using (ImRaii.Disabled(refusal is not null))
+            {
+                if ((ImGui.Button("Save name") || entered) && refusal is null)
+                {
+                    run.RequestStep(HumanCatalogueManageCommand.Rename + chosen.Label + HumanCatalogueManageCommand.RenameSeparator + text.Trim());
+                    renameText = null;
+                    return;
+                }
+            }
+            ImGui.SameLine();
+            if (ImGui.Button("Cancel##rename") || cancel)
+            {
+                renameText = null;
+                return;
+            }
+            if (refusal is not null)
+                ImGui.TextColored(Waiting, refusal);
+        }
+        if (renameText is null)
+            ImGui.SameLine();
+        if (deleteArmed is null)
+        {
+            using (ImRaii.Disabled(chosen.ShortId.Length == 0))
+            {
+                if (ImGui.Button("Delete saved look"))
+                {
+                    deleteArmed = chosen.ShortId;
+                    renameText = null;
+                }
+            }
+        }
+        else
+        {
+            if (ImGui.Button("Confirm delete"))
+            {
+                run.RequestStep(HumanCatalogueManageCommand.Delete + chosen.ShortId + " " + chosen.Label);
+                deleteArmed = null;
+                return;
+            }
+            ImGui.SameLine();
+            if (ImGui.Button("Cancel##delete"))
+                deleteArmed = null;
+            ImGui.PushTextWrapPos(0f);
+            ImGui.TextColored(Waiting, $"Delete \"{chosen.Label}\"? " + DeleteDisclosure);
+            ImGui.PopTextWrapPos();
+        }
+        ImGui.PushTextWrapPos(0f);
+        ImGui.TextDisabled(LocalManageNote);
         ImGui.PopTextWrapPos();
     }
 }

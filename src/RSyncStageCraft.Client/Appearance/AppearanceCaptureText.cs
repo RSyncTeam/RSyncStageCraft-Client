@@ -139,7 +139,7 @@ public static class AppearanceCaptureText
             AppearanceSkeletonGroupReason.DeformerNotAllowed => "the bone deformer cannot be shared by this build",
             AppearanceSkeletonGroupReason.RaceUnknown => "your character's race, clan and gender could not be read",
             AppearanceSkeletonGroupReason.RaceUnconfirmed => "Penumbra did not report one base skeleton for your character, so its race could not be confirmed",
-            AppearanceSkeletonGroupReason.RaceMismatch => "Penumbra's base skeleton is for a different race than your character's; redraw and capture again",
+            AppearanceSkeletonGroupReason.RaceMismatch => "the look's identity and Penumbra's base skeleton disagree; capture again after checking the look",
             AppearanceSkeletonGroupReason.MemberOutsideModDirectory => "a skeleton file is not inside your Penumbra mod folder",
             AppearanceSkeletonGroupReason.MemberExtensionMismatch => "a skeleton file's type does not match its game path",
             AppearanceSkeletonGroupReason.MemberUnreadable => "a skeleton file could not be read",

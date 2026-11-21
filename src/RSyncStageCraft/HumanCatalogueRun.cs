@@ -25,6 +25,18 @@ namespace RSyncStageCraft;
 /// C8, the normal Customize+ profile active on the owner's character (owner
 /// decision D2), read only (<see cref="HumanCatalogueProfileReader"/>), and
 /// stored in a new entry of format <c>hv5-local-2</c>.</item>
+/// <item>Candidate S: <c>capture &lt;label&gt; current-customize+</c>, the
+/// Save button's step: the same reads, with the active normal profile stored
+/// when there is one, and none only when its absence is confirmed
+/// (<see cref="HumanCatalogueProfileMode.Current"/>); any other profile
+/// failure refuses the capture.</item>
+/// <item>Candidate S: <c>rename &lt;label&gt; =&gt; &lt;new label&gt;</c> and
+/// <c>delete-look &lt;short id&gt; &lt;label&gt;</c>, local only
+/// (<see cref="HumanCatalogueStore.RenameAsync"/>,
+/// <see cref="HumanCatalogueStore.DeleteAsync"/>); then the list again.</item>
+/// <item>Candidate S: <c>redraw-self</c>, Redraw my character: one Penumbra
+/// redraw of the player's own object (<see cref="HumanPlayerRedraw"/>), with
+/// no capture after it and no retry.</item>
 /// <item><c>list</c>: the catalogue's entries, by label and short id, with
 /// counts, completeness and versions; no path.</item>
 /// <item>HV-6: the shared steps, run by <see cref="HumanSharedActorRun"/>.
@@ -61,6 +73,8 @@ internal sealed class HumanCatalogueRun
     private readonly HumanActorPenumbraIpc penumbra;
     private readonly HumanActorGlamourerIpc glamourer;
     private readonly HumanActorCustomizePlusIpc customizePlus;
+    // Candidate S: Redraw my character only.
+    private readonly PlayerRedrawIpc redraw;
     // Coexistence (HV-6 only): the creature host's current places, counted as that host admits against them (owned plus unresolved).
     private readonly Func<int> creaturePlaces;
     private readonly HumanSharedActorRun? shared;
@@ -119,6 +133,7 @@ internal sealed class HumanCatalogueRun
         glamourer = new HumanActorGlamourerIpc(pluginInterface, () => 0);
         // HV-5 M3: the capture's Customize+ reads only (the gate, the active profile and its content, the fingerprint); the generation is unused here.
         customizePlus = new HumanActorCustomizePlusIpc(pluginInterface, () => 0);
+        redraw = new PlayerRedrawIpc(pluginInterface);
         if (sharedServices is not null)
         {
             // HV-6's holds keep their own journal beside the catalogue; one kept by an earlier load of this process refuses HV-6's drawing too.
@@ -185,12 +200,21 @@ internal sealed class HumanCatalogueRun
             log("RSC HV-5 refused: a step is still running.");
             return;
         }
-        if (journalRefusal is not null && chosen != "list")
+        // Candidate S: the redraw runs here, on the framework thread, once, with its own gates.
+        if (chosen == HumanCatalogueManageCommand.Redraw)
+        {
+            log(LogPrefix + HumanPlayerRedraw.Request(RedrawRefusal, () => locator.LocalPlayer() is { } player && locator.IsStill(player)
+                ? player.ObjectIndex : null, index => redraw.Redraw(index)));
+            return;
+        }
+        // Candidate S: a rename touches one entry file only, so it is allowed while files are held, even from an earlier load.
+        var renaming = HumanCatalogueManageCommand.TryParseRename(chosen, out _, out _);
+        if (journalRefusal is not null && chosen != "list" && !renaming)
         {
             log($"RSC HV-5 refused: {journalRefusal}.");
             return;
         }
-        if (HumanCatalogueCaptureCommand.TryParse(chosen, out _, out _) && shared?.Busy == true)
+        if (HumanCatalogueCaptureCommand.TryParse(chosen, out _, out HumanCatalogueProfileMode _) && shared?.Busy == true)
         {
             log("RSC HV-5 refused: a spawn is being prepared, an actor exists, or stored files are held; capture after the removal.");
             return;
@@ -202,8 +226,8 @@ internal sealed class HumanCatalogueRun
             return;
         }
         var token = stopping.Token;
-        var task = chosen == "list"
-            ? Task.Run(() => List(), token)
+        var task = chosen == "list" ? Task.Run(() => List(), token)
+            : renaming || HumanCatalogueManageCommand.TryParseDelete(chosen, out _, out _) ? Task.Run(() => ManageAsync(chosen, token), token)
             : Task.Run(() => CaptureAsync(chosen, token), token);
         lock (gate)
             running = task;
@@ -255,7 +279,9 @@ internal sealed class HumanCatalogueRun
         string step;
         if (text is "list")
             step = text;
-        else if (HumanCatalogueCaptureCommand.TryParse(text, out _, out _))
+        else if (HumanCatalogueCaptureCommand.TryParse(text, out _, out HumanCatalogueProfileMode _))
+            step = text;
+        else if (HumanCatalogueManageCommand.IsManageStep(text))
             step = text;
         else if (shared is not null && HumanSharedCommand.TryParse(text, out _, out _) != HumanSharedStep.None)
             step = text;
@@ -293,7 +319,7 @@ internal sealed class HumanCatalogueRun
         try
         {
             var list = Store().List();
-            Debug.Catalogue(list.Entries.Select(entry => new AppearanceDebugEntry(entry.Label, entry.Files, entry.ProfileBones is not null)));
+            Debug.Catalogue(list.Entries.Select(entry => new AppearanceDebugEntry(entry.Label, entry.Files, entry.ProfileBones is not null, entry.ShortId)));
             Say($"RSC HV-5 catalogue: {list.Entries.Count} entr{(list.Entries.Count == 1 ? "y" : "ies")}, {list.UnreadableEntries} unreadable, " +
                 $"{list.OrphanFiles} unreferenced file(s), {list.UsedBytes} of {list.LimitBytes} byte(s) used.");
             foreach (var entry in list.Entries)
@@ -318,9 +344,9 @@ internal sealed class HumanCatalogueRun
     {
         try
         {
-            HumanCatalogueCaptureCommand.TryParse(step, out var label, out var withProfile);
-            var result = await HumanCatalogueCapture.CaptureAsync(label, Store(), token => ReadAsync(withProfile, token), () => DateTimeOffset.UtcNow,
-                cancellationToken, withProfile).ConfigureAwait(false);
+            HumanCatalogueCaptureCommand.TryParse(step, out var label, out HumanCatalogueProfileMode mode);
+            var result = await HumanCatalogueCapture.CaptureAsync(label, Store(), token => ReadAsync(mode, token), () => DateTimeOffset.UtcNow,
+                cancellationToken, mode == HumanCatalogueProfileMode.Required, mode == HumanCatalogueProfileMode.Current).ConfigureAwait(false);
             if (result.Entry is null)
             {
                 Say($"RSC HV-5 capture refused: {result.Refusal}. No entry was written.");
@@ -340,23 +366,74 @@ internal sealed class HumanCatalogueRun
         }
     }
 
+    /// <summary>
+    /// Candidate S: a rename or a confirmed delete of one saved look, local
+    /// only, then the list again so Appearances shows the result.
+    /// </summary>
+    private async Task ManageAsync(string step, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (HumanCatalogueManageCommand.TryParseRename(step, out var label, out var newLabel))
+            {
+                var (renamed, refusal) = await Store().RenameAsync(label, newLabel, cancellationToken).ConfigureAwait(false);
+                Say(renamed
+                    ? LogPrefix + $"renamed saved look \"{label.Trim()}\" to \"{newLabel.Trim()}\" on this PC. Its published copy, My appearances and any placed actor are not changed."
+                    : $"RSC HV-5 rename refused: {refusal}.");
+            }
+            else if (HumanCatalogueManageCommand.TryParseDelete(step, out var shortId, out var deleted))
+            {
+                var result = await Store().DeleteAsync(shortId, deleted, cancellationToken).ConfigureAwait(false);
+                Say(result.Deleted
+                    ? LogPrefix + HumanCatalogueManageCommand.Deleted(deleted.Trim(), shortId, result)
+                    : $"RSC HV-5 delete refused: {result.Refusal}.");
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            Say("RSC HV-5 rename or delete cancelled; nothing was changed.");
+            return;
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            // The type only: an exception message may name a path.
+            Say($"RSC HV-5 rename or delete failed ({exception.GetType().Name}).");
+        }
+        List();
+    }
+
+    /// <summary>Candidate S, framework thread: why Redraw my character is refused now, or null.</summary>
+    private string? RedrawRefusal()
+    {
+        if (shutDown)
+            return "the plugin is unloading";
+        if (shared?.Busy == true)
+            return "a human actor is shown or being prepared, or stored files are held";
+        if (CaptureSceneExit() is { } exit)
+            return exit;
+        if (appearance.PenumbraState() != AppearanceApiState.Ready)
+            return "Penumbra is not available";
+        return null;
+    }
+
     /// <summary>One read, on the framework thread, in one framework call.</summary>
-    private async Task<HumanCatalogueReadResult> ReadAsync(bool withProfile, CancellationToken cancellationToken)
+    private async Task<HumanCatalogueReadResult> ReadAsync(HumanCatalogueProfileMode mode, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (shutDown)
             return HumanCatalogueReadResult.Refused("the plugin is unloading");
-        return await framework.RunOnFrameworkThread<HumanCatalogueReadResult>(() => ReadOnFramework(withProfile)).ConfigureAwait(false);
+        return await framework.RunOnFrameworkThread<HumanCatalogueReadResult>(() => ReadOnFramework(mode)).ConfigureAwait(false);
     }
 
     /// <summary>
     /// Framework thread. The player is re-checked as the exact same object
     /// before and after every read; any change refuses the read. Nothing is
-    /// written to the game or to any plugin. HV-5 M3: with
-    /// <paramref name="withProfile"/>, the Customize+ profile is read last, in
-    /// the same call, with the skeleton's bone names (memory only).
+    /// written to the game or to any plugin. HV-5 M3: with a profile
+    /// <paramref name="mode"/>, the Customize+ profile is read last, in the
+    /// same call, with the skeleton's bone names (memory only; Candidate S:
+    /// read only once a profile's content was read).
     /// </summary>
-    private HumanCatalogueReadResult ReadOnFramework(bool withProfile)
+    private HumanCatalogueReadResult ReadOnFramework(HumanCatalogueProfileMode mode)
     {
         if (shutDown)
             return HumanCatalogueReadResult.Refused("the plugin is unloading");
@@ -420,14 +497,14 @@ internal sealed class HumanCatalogueRun
             if (!locator.IsStill(player))
                 return HumanCatalogueReadResult.Refused(changed);
             HumanCatalogueProfileRead? profile = null;
-            if (withProfile)
+            string? absent = null;
+            if (mode != HumanCatalogueProfileMode.None)
             {
                 // D2 and D-M3-2: the active normal profile on this object, and only its content; the bone names classify it and are dropped.
-                var bones = HumanSkeletonNative.SkeletonBoneNames(player.Address);
-                if (!locator.IsStill(player))
-                    return HumanCatalogueReadResult.Refused(changed);
-                var (profileRead, refusal) = HumanCatalogueProfileReader.Read(customizePlus, player.ObjectIndex, bones, summary);
-                if (profileRead is null)
+                // Candidate S: the bone names are read only once a profile's content was read; the player is re-checked after the read.
+                var (profileRead, refusal) = HumanCatalogueProfileReader.Read(customizePlus, player.ObjectIndex,
+                    () => HumanSkeletonNative.SkeletonBoneNames(player.Address), summary, mode == HumanCatalogueProfileMode.Current, out absent);
+                if (profileRead is null && absent is null)
                     return HumanCatalogueReadResult.Refused(refusal ?? "Customize+ profile: not read");
                 if (!locator.IsStill(player))
                     return HumanCatalogueReadResult.Refused(changed);
@@ -435,7 +512,7 @@ internal sealed class HumanCatalogueRun
             }
             var versions = CurrentVersions();
             return new HumanCatalogueReadResult(new HumanCatalogueRead(modDirectory, resources, state, reference, manipulations, race, bodyType,
-                summary, versions, $"{player.ObjectIndex}:{player.Address}:{player.GameObjectId}", profile), null);
+                summary, versions, $"{player.ObjectIndex}:{player.Address}:{player.GameObjectId}", profile, absent), null);
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {

@@ -2,7 +2,8 @@ using System.Text;
 
 namespace RSyncStageCraft.Ui;
 
-internal sealed record AppearanceDebugEntry(string Label, int Files, bool HasProfile);
+// Candidate S: the short id, for the confirmed delete's step (empty only in tests that do not need it).
+internal sealed record AppearanceDebugEntry(string Label, int Files, bool HasProfile, string ShortId = "");
 internal sealed record AppearanceDebugLine(DateTimeOffset Time, string Text);
 internal sealed record AppearanceDebugSnapshot(
     string SharedStatus, string? SharedStop,
