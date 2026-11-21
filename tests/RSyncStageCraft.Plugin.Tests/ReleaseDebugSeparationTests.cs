@@ -60,6 +60,7 @@ public sealed class ReleaseDebugSeparationTests
                 ("Server", SettingsSection.Server),
                 ("Plugins", SettingsSection.Plugins),
                 ("Location details", SettingsSection.LocationDetails),
+                ("Storage", SettingsSection.Storage),
                 ("About", SettingsSection.About),
             ],
             PluginNavigation.SettingsSections);
@@ -1227,6 +1228,49 @@ public sealed class ReleaseDebugSeparationTests
         Assert.Contains(Plugin.Callers(target => target.Type == panel && target.Name == "DrawManage"),
             caller => caller.Type == panel && caller.Name == "DrawUpload");
         Assert.DoesNotContain(calls, target => target.Name is "RenameAsync" or "UseAsync" or "Redraw");
+    }
+
+    [Fact]
+    public void OnlyTheSavePopupTakesASaveTicketAndOnlyTheRunnerReportsItsOutcome()
+    {
+        // T-1: the ticket is taken where Save as human look queues the capture step, and only the runner (its step's
+        // refusals in Run and RequestStep, and the capture's own end) reports the outcome; the UI only reads it.
+        const string controls = "RSyncStageCraft.Ui.HumanLookControls";
+        const string state = "RSyncStageCraft.Ui.AppearanceDebugState";
+        Assert.Equal(new[] { new MethodName(controls, "DrawSave") },
+            Plugin.Callers(target => target.Type == state && target.Name == "NextSaveTicket").Distinct().ToArray());
+        var reporters = Plugin.Callers(target => target.Type == state && target.Name == "SaveEnded").ToArray();
+        Assert.NotEmpty(reporters);
+        Assert.All(reporters, caller => Assert.True(caller.Type.StartsWith(Hv5RunType, StringComparison.Ordinal), caller.ToString()));
+        Assert.Contains(reporters, caller => caller.Type == Hv5RunType && caller.Name == "RequestStep");
+        Assert.Contains(reporters, caller => caller.Type.StartsWith(Hv5RunType + "+<CaptureAsync>", StringComparison.Ordinal));
+        foreach (var text in new[] { "Save a look...", "Saved looks", "Shared looks", "Move" })
+            Assert.Contains(text, Plugin.UserStrings);
+    }
+
+    [Fact]
+    public void StorageOnlyShowsAndOpensFoldersAndAFolderMoveIsTheOnlyNewServerEdit()
+    {
+        // T-1: Settings, Storage shows locations and use and opens a folder; it moves, copies, deletes, trims or writes nothing.
+        static bool InStorage(MethodName caller) => caller.Type.StartsWith("RSyncStageCraft.Ui.StorageSection", StringComparison.Ordinal);
+        Assert.True(Plugin.HasType("RSyncStageCraft.Ui.StorageSection"));
+        var calls = Plugin.CalledBy(InStorage).ToArray();
+        Assert.DoesNotContain(calls, target =>
+            target.Type is "System.IO.File" or "System.IO.FileInfo" or "System.IO.DirectoryInfo" or "System.IO.FileStream" ||
+            target.Type == "System.IO.Directory" && target.Name != "Exists" ||
+            target.Name is "RefreshAsync" or "TrimAsync" or "Trim" or "Clear" or "ClearAsync" or "Delete" or "DeleteAsync" or "RequestStep" or "List");
+        // The only process the plugin starts is the file browser on a shown folder.
+        Assert.Equal(new[] { new MethodName("RSyncStageCraft.Ui.StorageSection", "OpenFolder") },
+            Plugin.ReferenceCallers(target => target.Type == "System.Diagnostics.Process" && target.Name == "Start").Distinct().ToArray());
+        // The server quota is labelled as server storage in Appearances; the old bare label is gone.
+        Assert.DoesNotContain(Plugin.UserStrings, value => value.StartsWith("Storage: ", StringComparison.Ordinal));
+        // F0: every edit the Appearances tab sends is built in one of its own row methods (Rename, Move, Publish or Unpublish).
+        var edits = Plugin.ReferenceCallers(target => target.Name == "UpdateBundleAsync" && target.Type.EndsWith("AppearanceTransferClient", StringComparison.Ordinal))
+            .Where(caller => caller.Type.StartsWith("RSyncStageCraft.Ui.", StringComparison.Ordinal)).ToArray();
+        Assert.NotEmpty(edits);
+        Assert.All(edits, caller => Assert.True(caller.Type.StartsWith("RSyncStageCraft.Ui.AppearanceWindow", StringComparison.Ordinal) &&
+            (caller.Name.Contains("<DrawOwnEntry>", StringComparison.Ordinal) || caller.Name.Contains("<DrawMove>", StringComparison.Ordinal)), caller.ToString()));
+        Assert.Contains(edits, caller => caller.Name.Contains("<DrawMove>", StringComparison.Ordinal));
     }
 
     [Theory]

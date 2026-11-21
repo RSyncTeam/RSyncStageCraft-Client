@@ -169,6 +169,35 @@ public sealed class HumanActorsIntegrationTests : IDisposable
     }
 
     [Fact]
+    public async Task AFolderMoveSendsOnlyTheFolderAndKeepsTheNameDescriptionPublicationAndBundle()
+    {
+        // Appearances UI T-1 (F0): Move is one owner edit of the folder only; an empty folder clears it.
+        var service = new FakeAppearanceService { AcceptHumanPackages = true };
+        using var owner = NewOwner(service);
+        Assert.Equal(HumanLookUploadStatus.Uploaded, (await Upload(owner)).Status);
+        var id = owner.Package.Manifest.BundleId;
+        Assert.True((await HumanLookCatalogue.PublishAsync(owner.Transfer, id, CancellationToken.None)).Succeeded);
+        Assert.True((await owner.Transfer.UpdateBundleAsync(id, new AppearanceBundleEdit(Description: "kept"))).Succeeded);
+        var before = await Listed(owner);
+        service.ClearRequests();
+
+        Assert.True((await owner.Transfer.UpdateBundleAsync(id, new AppearanceBundleEdit(Folder: "Party Looks"))).Succeeded);
+        var moved = await Listed(owner);
+        Assert.True((await owner.Transfer.UpdateBundleAsync(id, new AppearanceBundleEdit(Folder: string.Empty))).Succeeded);
+        var cleared = await Listed(owner);
+
+        Assert.Equal(new[] { new[] { "folder=Party Looks" }, new[] { "folder=" } },
+            service.Edits.Select(edit => EditMembers(edit.Body).ToArray()).ToArray());
+        Assert.Equal("Party Looks", moved.Folder);
+        Assert.Equal(string.Empty, cleared.Folder);
+        foreach (var after in new[] { moved, cleared })
+            Assert.Equal((before.BundleId, before.Published, before.Name, before.Description),
+                (after.BundleId, after.Published, after.Name, after.Description));
+        Assert.True(cleared.Published);
+        Assert.DoesNotContain(service.RequestsOf(PlayerA.Value), IsDelete);
+    }
+
+    [Fact]
     public async Task AnOwnUnnamedIdenticalBundleIsGivenOnlyTheName()
     {
         var service = new FakeAppearanceService { AcceptHumanPackages = true };

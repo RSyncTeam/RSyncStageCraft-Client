@@ -82,11 +82,16 @@ internal sealed class HumanCatalogueRun
     private readonly object gate = new();
     private readonly CancellationTokenSource stopping = new();
     private string? pending;
+    // T-1: the UI's save ticket for the pending step (0 when it is not a save the UI started).
+    private long pendingTicket;
     private Task? running;
     private HumanCatalogueStore? store;
     private volatile bool shutDown;
 
     internal AppearanceDebugState Debug { get; } = new();
+
+    /// <summary>T-1: the saved looks' folder on this PC, for Settings, Storage (shown only; nothing is read here).</summary>
+    internal string CatalogueRoot => catalogueRoot;
 
     internal HumanCatalogueRun(
         IDalamudPluginInterface pluginInterface,
@@ -169,14 +174,17 @@ internal sealed class HumanCatalogueRun
             return;
         string? step;
         bool stepRunning;
+        long ticket;
         lock (gate)
         {
             step = pending;
             pending = null;
+            ticket = pendingTicket;
+            pendingTicket = 0;
             stepRunning = running is { IsCompleted: false };
         }
         if (step is not null)
-            Run(step, stepRunning);
+            Run(step, stepRunning, ticket);
         if (!Debug.TakeStatusRequest())
             return;
         bool pendingAction;
@@ -186,9 +194,19 @@ internal sealed class HumanCatalogueRun
             pendingAction || shared?.CommandRunning == true, shared?.Busy == true, shared is not null);
     }
 
-    /// <summary>Game thread: one step, refused while anything blocks it.</summary>
-    private void Run(string chosen, bool stepRunning)
+    /// <summary>
+    /// Game thread: one step, refused while anything blocks it. T-1: a
+    /// refusal of a save the UI started (<paramref name="ticket"/> not 0) is
+    /// also reported as that save's outcome.
+    /// </summary>
+    private void Run(string chosen, bool stepRunning, long ticket)
     {
+        void Refused(string line)
+        {
+            log(line);
+            Debug.SaveEnded(ticket, false, null, line);
+        }
+
         // HV-6: before HV-5's scene rule (its own checks are in the run).
         if (shared is not null && HumanSharedCommand.TryParse(chosen, out _, out _) != HumanSharedStep.None)
         {
@@ -197,7 +215,7 @@ internal sealed class HumanCatalogueRun
         }
         if (stepRunning)
         {
-            log("RSC HV-5 refused: a step is still running.");
+            Refused("RSC HV-5 refused: a step is still running.");
             return;
         }
         // Candidate S: the redraw runs here, on the framework thread, once, with its own gates.
@@ -211,24 +229,24 @@ internal sealed class HumanCatalogueRun
         var renaming = HumanCatalogueManageCommand.TryParseRename(chosen, out _, out _);
         if (journalRefusal is not null && chosen != "list" && !renaming)
         {
-            log($"RSC HV-5 refused: {journalRefusal}.");
+            Refused($"RSC HV-5 refused: {journalRefusal}.");
             return;
         }
         if (HumanCatalogueCaptureCommand.TryParse(chosen, out _, out HumanCatalogueProfileMode _) && shared?.Busy == true)
         {
-            log("RSC HV-5 refused: a spawn is being prepared, an actor exists, or stored files are held; capture after the removal.");
+            Refused("RSC HV-5 refused: a spawn is being prepared, an actor exists, or stored files are held; capture after the removal.");
             return;
         }
         // UI 2: capture and list are local and may run while connected.
         if (CaptureSceneExit() is { } exit)
         {
-            log($"RSC HV-5 refused: {exit}.");
+            Refused($"RSC HV-5 refused: {exit}.");
             return;
         }
         var token = stopping.Token;
         var task = chosen == "list" ? Task.Run(() => List(), token)
             : renaming || HumanCatalogueManageCommand.TryParseDelete(chosen, out _, out _) ? Task.Run(() => ManageAsync(chosen, token), token)
-            : Task.Run(() => CaptureAsync(chosen, token), token);
+            : Task.Run(() => CaptureAsync(chosen, ticket, token), token);
         lock (gate)
             running = task;
     }
@@ -270,17 +288,27 @@ internal sealed class HumanCatalogueRun
         }
     }
 
-    /// <summary>The UI queues one operation for the existing framework-thread dispatcher.</summary>
-    internal void RequestStep(string arguments)
+    /// <summary>
+    /// The UI queues one operation for the existing framework-thread
+    /// dispatcher. T-1: <paramref name="saveTicket"/> (from
+    /// <see cref="AppearanceDebugState.NextSaveTicket"/>) goes with a capture
+    /// step only, and every end of that save, a refusal here included, is
+    /// reported as its outcome.
+    /// </summary>
+    internal void RequestStep(string arguments, long saveTicket = 0)
     {
         if (shutDown)
             return;
         var text = arguments.Trim();
         string step;
+        var ticket = 0L;
         if (text is "list")
             step = text;
         else if (HumanCatalogueCaptureCommand.TryParse(text, out _, out HumanCatalogueProfileMode _))
+        {
             step = text;
+            ticket = saveTicket;
+        }
         else if (HumanCatalogueManageCommand.IsManageStep(text))
             step = text;
         else if (shared is not null && HumanSharedCommand.TryParse(text, out _, out _) != HumanSharedStep.None)
@@ -288,17 +316,21 @@ internal sealed class HumanCatalogueRun
         else
         {
             log("RSC HV-5 unknown step.");
+            Debug.SaveEnded(saveTicket, false, null, "RSC HV-5 unknown step.");
             return;
         }
         lock (gate)
         {
-            if (pending is not null)
+            if (pending is null)
             {
-                log("RSC HV-5 refused: a step is already waiting for the next update.");
+                pending = step;
+                pendingTicket = ticket;
                 return;
             }
-            pending = step;
         }
+        const string waiting = "RSC HV-5 refused: a step is already waiting for the next update.";
+        log(waiting);
+        Debug.SaveEnded(ticket, false, null, waiting);
     }
 
     private HumanCatalogueStore Store()
@@ -319,7 +351,8 @@ internal sealed class HumanCatalogueRun
         try
         {
             var list = Store().List();
-            Debug.Catalogue(list.Entries.Select(entry => new AppearanceDebugEntry(entry.Label, entry.Files, entry.ProfileBones is not null, entry.ShortId)));
+            Debug.Catalogue(list.Entries.Select(entry => new AppearanceDebugEntry(entry.Label, entry.Files, entry.ProfileBones is not null, entry.ShortId)),
+                new AppearanceCatalogueUsage(list.UsedBytes, list.LimitBytes));
             Say($"RSC HV-5 catalogue: {list.Entries.Count} entr{(list.Entries.Count == 1 ? "y" : "ies")}, {list.UnreadableEntries} unreadable, " +
                 $"{list.OrphanFiles} unreferenced file(s), {list.UsedBytes} of {list.LimitBytes} byte(s) used.");
             foreach (var entry in list.Entries)
@@ -340,30 +373,45 @@ internal sealed class HumanCatalogueRun
         }
     }
 
-    private async Task CaptureAsync(string step, CancellationToken cancellationToken)
+    /// <summary>
+    /// The capture step. T-1: after a save, the list is read again so the new
+    /// look is listed, and then the save's outcome (with the new look's short
+    /// id) is reported under <paramref name="ticket"/>; a refusal,
+    /// cancellation or failure is reported under it too.
+    /// </summary>
+    private async Task CaptureAsync(string step, long ticket, CancellationToken cancellationToken)
     {
+        string ended;
         try
         {
             HumanCatalogueCaptureCommand.TryParse(step, out var label, out HumanCatalogueProfileMode mode);
             var result = await HumanCatalogueCapture.CaptureAsync(label, Store(), token => ReadAsync(mode, token), () => DateTimeOffset.UtcNow,
                 cancellationToken, mode == HumanCatalogueProfileMode.Required, mode == HumanCatalogueProfileMode.Current).ConfigureAwait(false);
-            if (result.Entry is null)
+            if (result.Entry is not { } entry)
             {
-                Say($"RSC HV-5 capture refused: {result.Refusal}. No entry was written.");
+                ended = $"RSC HV-5 capture refused: {result.Refusal}. No entry was written.";
+                Say(ended);
+                Debug.SaveEnded(ticket, false, null, ended);
                 return;
             }
             foreach (var line in result.Lines)
                 Say(LogPrefix + line);
+            if (ticket != 0)
+                List();
+            Debug.SaveEnded(ticket, true, entry.ShortId, $"Saved \"{entry.Label}\" ({entry.ShortId}) on this PC.");
+            return;
         }
         catch (OperationCanceledException)
         {
-            Say("RSC HV-5 capture cancelled; no entry was written.");
+            ended = "RSC HV-5 capture cancelled; no entry was written.";
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
             // The type only: an exception message may name a path.
-            Say($"RSC HV-5 capture failed ({exception.GetType().Name}). No entry was written.");
+            ended = $"RSC HV-5 capture failed ({exception.GetType().Name}). No entry was written.";
         }
+        Say(ended);
+        Debug.SaveEnded(ticket, false, null, ended);
     }
 
     /// <summary>

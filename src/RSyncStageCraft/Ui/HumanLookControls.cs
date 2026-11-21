@@ -3,6 +3,7 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using RSyncStageCraft.Core.Actors.Humans;
+using RSyncStageCraft.Core.Appearance;
 using RSyncStageCraft.Core.Connection;
 
 namespace RSyncStageCraft.Ui;
@@ -29,7 +30,12 @@ namespace RSyncStageCraft.Ui;
 /// only): the explanations are in word-wrapped tooltips (an info marker
 /// beside a heading or field, or the button's own hover, which also works
 /// while it is disabled and then names why); errors, refusals and results
-/// stay visible in the panel.
+/// stay visible in the panel. T-1 (UI only, in the Saved looks subtab):
+/// Save a look... opens a popup holding the label and Save as human look;
+/// the popup's save is matched to its outcome by a ticket, so only that
+/// save's result closes the popup or chooses the new look (by its short id,
+/// clearing the search if it would hide it). The saved looks are a searchable
+/// list of bounded height, and the chosen look is kept by its short id.
 /// </summary>
 internal sealed class HumanLookControls
 {
@@ -37,7 +43,15 @@ internal sealed class HumanLookControls
     private static readonly Vector4 Bad = new(0.95f, 0.45f, 0.4f, 1f);
 
     private string lookLabel = "My human look";
-    private string entryLabel = string.Empty;
+    // T-1: the chosen saved look by its short id (its identity, kept across a rename), and the list's name search.
+    private string selectedId = string.Empty;
+    private string savedSearch = string.Empty;
+    // T-1: the save this UI's popup started (0: none), that save's refusal shown in the popup, the last save's
+    // result line (kept visible after the popup closes), and a request to close the popup on this frame.
+    private long saveTicket;
+    private string? saveRefusal;
+    private string? lastSave;
+    private bool closeSavePopup;
     // Candidate S: the rename box's text while renaming, and the short id of the saved look whose delete is armed.
     private string? renameText;
     private string? deleteArmed;
@@ -81,7 +95,12 @@ internal sealed class HumanLookControls
         "Uploads the selected saved look to My appearances and shares it with your private group (publishes it), with its stored Customize+ profile " +
         "if it has one. Your current Customize+ profile is never read. Publishing happens only after the upload is confirmed; " +
         "then the look is chosen in Actors. Placing stays a separate step.";
-    internal const string AfterSaveNote = "After saving, press Load saved looks to list it.";
+    internal const string AfterSaveNote =
+        "Saves your look on this PC. When it is saved, this popup closes and the new look is listed and chosen below.";
+    internal const string OpenSaveLabel = "Save a look...";
+    internal const string OpenSaveNote = "Opens the Save popup: choose a label, then press Save as human look.";
+    internal const string SavePopup = "Save a look##human-save";
+    internal const string SavingNote = "Saving... The result appears here. Close waits for it.";
     internal const string RenameNote =
         "Changes this saved look's name on this PC only. Its published copy in My appearances and any placed actor are not changed.";
     internal const string DeleteNote =
@@ -115,8 +134,6 @@ internal sealed class HumanLookControls
         ImGui.Spacing();
         ImGui.TextUnformatted(StepPublish);
         Info(StepPublishNote);
-        ImGui.Spacing();
-        ImGui.Separator();
     }
 
     // Useful errors kept from the removed panel: a latched stop, and the last refusal or failure the runner logged.
@@ -140,22 +157,30 @@ internal sealed class HumanLookControls
     {
         ImGui.TextUnformatted(StepSave);
         Info(LocalOnlyNote);
-        ImGui.SetNextItemWidth(240);
-        ImGui.InputText("Look label", ref lookLabel, 64);
-        var validLook = HumanCatalogueLabel.Normalize(lookLabel, out var lookRefusal) is not null;
-        // Candidate S: no Customize+ choice; the step reads the current profile and stores it when there is one.
-        Info((SaveReadsHeading, SaveReads), (SaveProfileHeading, SaveProfile), (SaveLimitsHeading, SaveLimits));
-        // The runner keeps its own checks (game state, no human shown or prepared, no held files, the player re-checked).
-        var saveBlock = view.SharedBusy ? SaveNeedsIdle
-            : !validLook ? lookRefusal ?? "Choose a valid label."
-            : null;
-        using (ImRaii.Disabled(view.ActionPending || saveBlock is not null))
+        // T-1: only the outcome of the save this popup started is acted on; any other save's result is ignored here.
+        if (saveTicket != 0 && view.LastSave is { } outcome && outcome.Ticket == saveTicket)
         {
-            if (ImGui.Button("Save as human look"))
-                run.RequestStep(HumanCatalogueCaptureCommand.Capture + lookLabel + HumanCatalogueCaptureCommand.CurrentProfile);
+            saveTicket = 0;
+            lastSave = outcome.Text;
+            if (outcome.Saved)
+            {
+                Reveal(outcome.ShortId, view);
+                closeSavePopup = true;
+            }
+            else
+            {
+                saveRefusal = outcome.Text;
+            }
         }
-        // Candidate S r4: the hover names why Save is disabled, or what to do after saving.
-        ItemTooltip(view.ActionPending ? PendingNote : saveBlock ?? AfterSaveNote);
+        using (ImRaii.Disabled(view.ActionPending || saveTicket != 0))
+        {
+            if (ImGui.Button(OpenSaveLabel))
+            {
+                saveRefusal = null;
+                ImGui.OpenPopup(SavePopup);
+            }
+        }
+        ItemTooltip(saveTicket != 0 ? SavingNote : view.ActionPending ? PendingNote : OpenSaveNote);
         // Candidate S: one explicit redraw request per press; the runner checks again and never captures after it.
         ImGui.SameLine();
         using (ImRaii.Disabled(view.ActionPending || view.SharedBusy))
@@ -165,6 +190,75 @@ internal sealed class HumanLookControls
         }
         ItemTooltip(view.ActionPending ? PendingNote
             : view.SharedBusy ? "Redraw my character waits until no human actor is shown or prepared on this client." : RedrawNote);
+        if (lastSave is { } saved)
+        {
+            ImGui.PushTextWrapPos(0f);
+            ImGui.TextUnformatted("Last save: " + saved);
+            ImGui.PopTextWrapPos();
+        }
+
+        // T-1: a modal popup with no close button of its own; Close is disabled while its save runs.
+        ImGui.SetNextWindowSize(new Vector2(ImGui.GetFontSize() * 30f, 0f), ImGuiCond.Appearing);
+        using (var popup = ImRaii.PopupModal(SavePopup))
+        {
+            if (popup.Success)
+            {
+                if (closeSavePopup)
+                {
+                    ImGui.CloseCurrentPopup();
+                }
+                else
+                {
+                    ImGui.SetNextItemWidth(240);
+                    using (ImRaii.Disabled(saveTicket != 0))
+                        ImGui.InputText("Look label", ref lookLabel, 64);
+                    var validLook = HumanCatalogueLabel.Normalize(lookLabel, out var lookRefusal) is not null;
+                    // Candidate S: no Customize+ choice; the step reads the current profile and stores it when there is one.
+                    Info((SaveReadsHeading, SaveReads), (SaveProfileHeading, SaveProfile), (SaveLimitsHeading, SaveLimits));
+                    // The runner keeps its own checks (game state, no human shown or prepared, no held files, the player re-checked).
+                    var saveBlock = saveTicket != 0 ? SavingNote
+                        : view.SharedBusy ? SaveNeedsIdle
+                        : !validLook ? lookRefusal ?? "Choose a valid label."
+                        : null;
+                    using (ImRaii.Disabled(view.ActionPending || saveBlock is not null))
+                    {
+                        if (ImGui.Button("Save as human look"))
+                        {
+                            saveRefusal = null;
+                            saveTicket = run.Debug.NextSaveTicket();
+                            run.RequestStep(HumanCatalogueCaptureCommand.Capture + lookLabel + HumanCatalogueCaptureCommand.CurrentProfile, saveTicket);
+                        }
+                    }
+                    // Candidate S r4: the hover names why Save is disabled, or what happens after saving.
+                    ItemTooltip(saveBlock ?? (view.ActionPending ? PendingNote : AfterSaveNote));
+                    ImGui.SameLine();
+                    using (ImRaii.Disabled(saveTicket != 0))
+                    {
+                        if (ImGui.Button("Close##save"))
+                            ImGui.CloseCurrentPopup();
+                    }
+                    ItemTooltip(saveTicket != 0 ? SavingNote : "Closes this popup without saving.");
+                    ImGui.PushTextWrapPos(0f);
+                    if (saveTicket != 0)
+                        ImGui.TextColored(Waiting, SavingNote);
+                    if (saveRefusal is { } refusal)
+                        ImGui.TextColored(Bad, "Not saved: " + refusal);
+                    ImGui.PopTextWrapPos();
+                }
+            }
+        }
+        closeSavePopup = false;
+    }
+
+    /// <summary>T-1: chooses the look just saved by its short id, and clears the search if it would hide it.</summary>
+    private void Reveal(string? shortId, AppearanceDebugSnapshot view)
+    {
+        selectedId = shortId ?? string.Empty;
+        renameText = null;
+        deleteArmed = null;
+        if (view.Entries.FirstOrDefault(entry => entry.ShortId.Length > 0 && entry.ShortId == selectedId) is { } saved &&
+            !AppearanceListFilter.Matches(saved.Label, savedSearch))
+            savedSearch = string.Empty;
     }
 
     private void DrawUpload(PluginConnection connection, HumanCatalogueRun run, AppearanceDebugSnapshot view,
@@ -178,21 +272,28 @@ internal sealed class HumanLookControls
         }
         ImGui.SameLine();
         ImGui.SetNextItemWidth(240);
-        if (ImGui.BeginCombo("Saved look", entryLabel.Length > 0 ? entryLabel : "Choose a saved look"))
+        ImGui.InputTextWithHint("##saved-search", "Search saved looks by name", ref savedSearch, 64);
+        // T-1: a list of bounded height (it scrolls), filtered by the search; the choice is kept by short id.
+        var shown = view.Entries.Where(entry => AppearanceListFilter.Matches(entry.Label, savedSearch)).ToArray();
+        ImGui.TextDisabled(shown.Length == view.Entries.Count ? $"{shown.Length} saved look(s)" : $"{shown.Length} of {view.Entries.Count} saved look(s)");
+        using (var list = ImRaii.Child("##saved-looks", new Vector2(-1, 150), true))
         {
-            foreach (var entry in view.Entries)
+            if (list.Success)
             {
-                if (ImGui.Selectable($"{entry.Label} ({entry.Files} files{(entry.HasProfile ? ", stored Customize+ profile" : ", no Customize+")})",
-                        entryLabel == entry.Label))
+                foreach (var entry in shown)
                 {
-                    entryLabel = entry.Label;
-                    renameText = null;
-                    deleteArmed = null;
+                    using var row = ImRaii.PushId(entry.ShortId.Length > 0 ? entry.ShortId : entry.Label);
+                    if (ImGui.Selectable($"{entry.Label} ({entry.Files} files{(entry.HasProfile ? ", stored Customize+ profile" : ", no Customize+")})",
+                            selectedId.Length > 0 && entry.ShortId == selectedId))
+                    {
+                        selectedId = entry.ShortId;
+                        renameText = null;
+                        deleteArmed = null;
+                    }
                 }
             }
-            ImGui.EndCombo();
         }
-        var chosen = view.Entries.FirstOrDefault(entry => entry.Label == entryLabel);
+        var chosen = selectedId.Length == 0 ? null : view.Entries.FirstOrDefault(entry => entry.ShortId == selectedId);
         // Candidate S: an armed delete or an open rename belongs to the look chosen when it started.
         if (chosen is null || chosen.ShortId != deleteArmed)
             deleteArmed = null;
@@ -201,13 +302,14 @@ internal sealed class HumanLookControls
         if (chosen is not null)
         {
             ImGui.PushTextWrapPos(0f);
+            ImGui.TextUnformatted($"Chosen: {chosen.Label} ({chosen.ShortId})");
             ImGui.TextDisabled(chosen.HasProfile ? StoredProfileNote : NoStoredProfile);
             ImGui.PopTextWrapPos();
             DrawManage(run, view, chosen);
         }
         var uploadBlock = HumanUploadGate.Refusal(state, connection.Service.SelfUserId) is { } refusal ? "Upload & Publish: " + refusal + "."
             : !view.SharedAvailable ? "Upload & Publish: the human host is unavailable on this client."
-            : chosen is null ? "Choose a saved look (press Load saved looks first)."
+            : chosen is null ? "Choose a saved look in the list (press Load saved looks first)."
             : null;
         using (ImRaii.Disabled(view.ActionPending || uploadBlock is not null))
         {
@@ -306,7 +408,7 @@ internal sealed class HumanLookControls
     private const float TooltipWidthInFonts = 28f;
 
     /// <summary>Candidate S r4: a small info marker on the same line, with a word-wrapped tooltip.</summary>
-    private static void Info(string text)
+    internal static void Info(string text)
     {
         ImGui.SameLine();
         InfoMarker();
@@ -341,7 +443,7 @@ internal sealed class HumanLookControls
     }
 
     /// <summary>Candidate S r4: the last item's word-wrapped tooltip, shown while it is disabled too.</summary>
-    private static void ItemTooltip(string text)
+    internal static void ItemTooltip(string text)
     {
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             Tooltip(text);

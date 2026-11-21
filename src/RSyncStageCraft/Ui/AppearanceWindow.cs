@@ -18,6 +18,15 @@ namespace RSyncStageCraft.Ui;
 /// applied to any character or puppet here, and nothing is written to
 /// Glamourer's design library.
 /// <para>
+/// T-1 (UI only): two subtabs. Saved looks holds the human-look controls;
+/// Shared looks holds the server storage line and the two server lists, each
+/// with a name search and a list of bounded height. My appearances also has a
+/// folder filter and Move (F0): Move sends only the entry's Folder (the
+/// server's existing metadata; empty clears it), so its name, description,
+/// publication and bundle stay as they are. A folder is a label: nothing is
+/// moved on disk, and there are no empty folders or folder operations.
+/// </para>
+/// <para>
 /// Threading: work runs on the thread pool one operation at a time; its
 /// completion is queued and applied by <see cref="ProcessCompletions"/>,
 /// which the main window calls every frame while it is open, so every field
@@ -46,6 +55,12 @@ internal sealed class AppearanceWindow
     private readonly ConcurrentQueue<Action> completions = new();
     private readonly Dictionary<ContentHash, int> fileCounts = [];
     private readonly Dictionary<ContentHash, string> renameDrafts = [];
+    // T-1: each own entry's folder box while it differs from the entry's folder, the lists' name searches,
+    // and My appearances' folder filter (null: all folders; empty: entries with no folder).
+    private readonly Dictionary<ContentHash, string> folderDrafts = [];
+    private string mineSearch = string.Empty;
+    private string othersSearch = string.Empty;
+    private string? folderFilter;
     private string? message;
     private AppearanceUsage? usage;
     private IReadOnlyList<AppearanceBundleSummary> bundles = [];
@@ -61,6 +76,13 @@ internal sealed class AppearanceWindow
     }
 
     private bool Busy => busyLabel is not null;
+
+    internal const string ServerStorageNote =
+        "Your space in the connected server's appearance catalogue (My appearances). Storage on this PC (saved looks and the download cache) " +
+        "is shown in Settings, under Storage.";
+    internal const string MoveNote =
+        "Sets this entry's folder on the server; an empty folder removes it from its folder. Only the folder changes: its name, description, " +
+        "publication and files stay as they are. A folder is a label: nothing is moved on disk.";
 
     /// <summary>
     /// Applies finished operations. The main window calls this every frame
@@ -104,14 +126,32 @@ internal sealed class AppearanceWindow
         if (message is { } text)
             ImGui.TextWrapped(text);
 
-        DrawUsage();
-        ImGui.Spacing();
-        ImGui.Separator();
-        // UI 1: human looks first (save, upload, then publish and choose in My appearances below).
-        // Candidate P: the older capture controls are retired in both builds; existing entries are still listed below.
-        humanLooks.Draw(connection);
+        // T-1: the busy line and the last result stay above both subtabs.
+        using (var bar = ImRaii.TabBar("##appearance-subtabs"))
+        {
+            if (bar.Success)
+            {
+                using (var saved = ImRaii.TabItem("Saved looks"))
+                {
+                    // UI 1: the human looks (save, upload, then publish and choose in My appearances).
+                    if (saved.Success)
+                        humanLooks.Draw(connection);
+                }
+                using (var shared = ImRaii.TabItem("Shared looks"))
+                {
+                    // Candidate P: the older capture controls are retired in both builds; existing entries are still listed.
+                    if (shared.Success)
+                    {
+                        DrawUsage();
+                        ImGui.Spacing();
+                        ImGui.Separator();
+                        DrawEntries(authoring, self);
+                    }
+                }
+            }
+        }
+        // Whichever subtab is shown: an ended upload still reloads the list.
         RefreshAfterHumanUpload();
-        DrawEntries(authoring, self);
     }
 
     /// <summary>
@@ -152,13 +192,14 @@ internal sealed class AppearanceWindow
         if (usage is { } current)
         {
             ImGui.TextUnformatted(
-                $"Storage: {AppearanceCaptureText.Size(current.UsedBytes)} of {AppearanceCaptureText.Size(current.QuotaBytes)} used · " +
+                $"Server storage: {AppearanceCaptureText.Size(current.UsedBytes)} of {AppearanceCaptureText.Size(current.QuotaBytes)} used · " +
                 $"{current.Entries} of {current.EntryLimit} entries");
         }
         else
         {
-            ImGui.TextDisabled("Storage: could not be read (press Refresh).");
+            ImGui.TextDisabled("Server storage: could not be read (press Refresh).");
         }
+        HumanLookControls.Info(ServerStorageNote);
     }
 
     private void DrawEntries(AppearanceAuthoring authoring, RscUserId? self)
@@ -168,25 +209,76 @@ internal sealed class AppearanceWindow
 
         ImGui.TextUnformatted($"My appearances ({mine.Count})");
         ImGui.TextDisabled(AppearanceCaptureText.UnpublishNotice);
-        foreach (var bundle in mine)
-            DrawOwnEntry(authoring, bundle);
+        // T-1: a name search and the folder filter, then a list of bounded height.
+        ImGui.SetNextItemWidth(220);
+        ImGui.InputTextWithHint("##mine-search", "Search my appearances by name", ref mineSearch, 64);
+        ImGui.SameLine();
+        DrawFolderFilter(mine);
+        var shownMine = mine.Where(bundle => AppearanceListFilter.Matches(bundle.Name, mineSearch) &&
+            AppearanceListFilter.InFolder(bundle.Folder, folderFilter)).ToList();
+        ImGui.TextDisabled($"{shownMine.Count} of {mine.Count} shown");
+        using (var list = ImRaii.Child("##mine-list", new Vector2(-1, 260), true))
+        {
+            if (list.Success)
+            {
+                foreach (var bundle in shownMine)
+                    DrawOwnEntry(authoring, bundle);
+            }
+        }
 
         ImGui.Spacing();
         ImGui.TextUnformatted($"Published by others in the group ({others.Count})");
-        foreach (var bundle in others)
+        ImGui.SetNextItemWidth(220);
+        ImGui.InputTextWithHint("##others-search", "Search by name", ref othersSearch, 64);
+        var shownOthers = others.Where(bundle => AppearanceListFilter.Matches(bundle.Name, othersSearch)).ToList();
+        ImGui.TextDisabled($"{shownOthers.Count} of {others.Count} shown");
+        using (var list = ImRaii.Child("##others-list", new Vector2(-1, 180), true))
         {
-            using var id = ImRaii.PushId("other-" + bundle.BundleId.Value);
-            ImGui.TextUnformatted(Label(bundle));
-            ImGui.SameLine();
-            ImGui.TextDisabled($"by {OwnerLabel(bundle)} · {AppearanceCaptureText.Size(bundle.TotalBytes)}");
-            // I1: another member's human look is labelled as one (it is used for human actors).
-            if (formats.ContainsKey(bundle.BundleId) && HumanRow(bundle, self).IsHumanLook)
+            if (!list.Success)
+                return;
+            foreach (var bundle in shownOthers)
             {
+                using var id = ImRaii.PushId("other-" + bundle.BundleId.Value);
+                ImGui.TextUnformatted(Label(bundle));
                 ImGui.SameLine();
-                ImGui.TextColored(Waiting, HumanLookCatalogue.Kind);
+                ImGui.TextDisabled($"by {OwnerLabel(bundle)} · {AppearanceCaptureText.Size(bundle.TotalBytes)} · {FolderText(bundle.Folder)}");
+                // I1: another member's human look is labelled as one (it is used for human actors).
+                if (formats.ContainsKey(bundle.BundleId) && HumanRow(bundle, self).IsHumanLook)
+                {
+                    ImGui.SameLine();
+                    ImGui.TextColored(Waiting, HumanLookCatalogue.Kind);
+                }
             }
         }
     }
+
+    /// <summary>
+    /// T-1: My appearances' folder filter: all folders, no folder, or one
+    /// folder in use (exactly as stored). A chosen folder that is no longer
+    /// in use falls back to all folders.
+    /// </summary>
+    private void DrawFolderFilter(IReadOnlyList<AppearanceBundleSummary> mine)
+    {
+        var folders = AppearanceListFilter.Folders(mine.Select(bundle => bundle.Folder));
+        if (folderFilter is { Length: > 0 } current && !folders.Contains(current, StringComparer.Ordinal))
+            folderFilter = null;
+        ImGui.SetNextItemWidth(200);
+        if (!ImGui.BeginCombo("Folder##mine-folder", folderFilter is null ? "All folders" : folderFilter.Length == 0 ? "No folder" : folderFilter))
+            return;
+        if (ImGui.Selectable("All folders", folderFilter is null))
+            folderFilter = null;
+        if (ImGui.Selectable("No folder", folderFilter is { Length: 0 }))
+            folderFilter = string.Empty;
+        for (var index = 0; index < folders.Count; index++)
+        {
+            using var id = ImRaii.PushId(index);
+            if (ImGui.Selectable(folders[index], folderFilter == folders[index]))
+                folderFilter = folders[index];
+        }
+        ImGui.EndCombo();
+    }
+
+    private static string FolderText(string? folder) => string.IsNullOrEmpty(folder) ? "no folder" : "folder " + folder;
 
     private void DrawOwnEntry(AppearanceAuthoring authoring, AppearanceBundleSummary bundle)
     {
@@ -204,7 +296,8 @@ internal sealed class AppearanceWindow
             ImGui.SameLine();
             ImGui.TextColored(Waiting, HumanLookCatalogue.Kind);
         }
-        ImGui.TextDisabled($"{AppearanceCaptureText.Size(bundle.TotalBytes)} · created {bundle.CreatedAt.ToLocalTime().ToString("g", CultureInfo.CurrentCulture)}");
+        ImGui.TextDisabled($"{AppearanceCaptureText.Size(bundle.TotalBytes)} · created {bundle.CreatedAt.ToLocalTime().ToString("g", CultureInfo.CurrentCulture)} · " +
+            FolderText(bundle.Folder));
 
         using var disabled = ImRaii.Disabled(Busy);
         if (!renameDrafts.TryGetValue(bundle.BundleId, out var draft))
@@ -221,7 +314,7 @@ internal sealed class AppearanceWindow
                 Edit("Renaming...", token => authoring.Client.UpdateBundleAsync(bundle.BundleId, new AppearanceBundleEdit(Name: name), token), "Renamed.");
             }
         }
-        ImGui.SameLine();
+        DrawMove(authoring, bundle);
         if (human.IsHumanLook)
         {
             DrawHumanLookOperations(authoring, human);
@@ -249,6 +342,42 @@ internal sealed class AppearanceWindow
         else if (ImGui.Button("Delete"))
         {
             confirmDelete = bundle.BundleId;
+        }
+    }
+
+    /// <summary>
+    /// T-1 (F0): the folder box and Move. Move sends only Folder (empty
+    /// clears it), checked first by the server's recorded rule; the server
+    /// checks again and its answer is shown as it is, with no retry.
+    /// </summary>
+    private void DrawMove(AppearanceAuthoring authoring, AppearanceBundleSummary bundle)
+    {
+        var stored = bundle.Folder ?? string.Empty;
+        if (!folderDrafts.TryGetValue(bundle.BundleId, out var draft))
+            draft = stored;
+        ImGui.SetNextItemWidth(240);
+        if (ImGui.InputTextWithHint("##folder", "Folder (empty: no folder)", ref draft, 256))
+            folderDrafts[bundle.BundleId] = draft;
+        ImGui.SameLine();
+        var refusal = AppearanceFolderName.Refusal(draft);
+        var unchanged = string.Equals(draft, stored, StringComparison.Ordinal);
+        using (ImRaii.Disabled(refusal is not null || unchanged))
+        {
+            if (ImGui.Button("Move") && refusal is null && !unchanged)
+            {
+                var folder = draft;
+                Edit(folder.Length == 0 ? "Removing from its folder..." : "Moving...",
+                    token => authoring.Client.UpdateBundleAsync(bundle.BundleId, new AppearanceBundleEdit(Folder: folder), token),
+                    folder.Length == 0 ? "Removed from its folder." : $"Moved to the folder \"{folder}\".");
+            }
+        }
+        HumanLookControls.ItemTooltip(refusal is { } why ? "Move: " + why + "."
+            : unchanged ? "Type a folder name (empty: no folder), then press Move. " + MoveNote
+            : MoveNote);
+        if (refusal is not null)
+        {
+            ImGui.SameLine();
+            ImGui.TextColored(Waiting, refusal);
         }
     }
 
@@ -384,6 +513,7 @@ internal sealed class AppearanceWindow
             }
             bundles = loaded.list.Bundles;
             renameDrafts.Clear();
+            folderDrafts.Clear();
             var present = bundles.Select(bundle => bundle.BundleId).ToHashSet();
             foreach (var stale in fileCounts.Keys.Where(id => !present.Contains(id)).ToList())
                 fileCounts.Remove(stale);

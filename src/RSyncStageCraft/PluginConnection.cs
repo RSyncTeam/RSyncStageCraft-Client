@@ -189,6 +189,7 @@ internal sealed class PluginConnection
         {
             appearanceCache = new AppearanceBlobCache(paths.AppearanceCacheDirectory);
             appearanceTransfer = new AppearanceTransferClient(CurrentSettings, appearanceCache);
+            AppearanceCache = appearanceCache;
             // Candidate P: the older format-1 capture is retired; the entries are listed and managed through the transfer client.
             Appearance = new AppearanceAuthoring(appearanceTransfer);
         }
@@ -197,6 +198,7 @@ internal sealed class PluginConnection
             appearanceCache = null;
             appearanceTransfer = null;
             Appearance = null;
+            AppearanceCache = null;
             log("RSC appearances are unavailable: the appearance cache folder could not be prepared.");
         }
         // The human looks: the local catalogue's capture and list, and the shared human host and its steps (HV-6),
@@ -282,6 +284,9 @@ internal sealed class PluginConnection
 
     /// <summary>The owner's appearance capture and catalogue.</summary>
     internal AppearanceAuthoring? Appearance { get; }
+
+    /// <summary>T-1: the download cache, for Settings, Storage (its root and in-memory use only); null when it could not be prepared.</summary>
+    internal AppearanceBlobCache? AppearanceCache { get; }
 
     internal bool HasStoredKey
     {

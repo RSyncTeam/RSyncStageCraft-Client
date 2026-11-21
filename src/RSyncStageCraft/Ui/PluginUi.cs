@@ -224,6 +224,8 @@ internal sealed class PluginUi : IDisposable
         private readonly FurnitureWindow furniture;
         private readonly ActorWindow actors;
         private readonly AppearanceWindow appearances;
+        // T-1: Settings, Storage (local storage only; the server's is shown in Appearances).
+        private readonly StorageSection storage = new();
         private string endpointDraft;
         private string keyDraft = string.Empty;
         private string? saveMessage;
@@ -402,6 +404,9 @@ internal sealed class PluginUi : IDisposable
                         break;
                     case SettingsSection.LocationDetails:
                         DrawLocation();
+                        break;
+                    case SettingsSection.Storage:
+                        storage.Draw(connection);
                         break;
                     case SettingsSection.About:
                         foreach (var line in AboutLines.For(typeof(PluginUi).Assembly.GetName().Version))

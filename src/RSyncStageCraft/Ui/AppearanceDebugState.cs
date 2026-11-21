@@ -9,7 +9,18 @@ internal sealed record AppearanceDebugSnapshot(
     string SharedStatus, string? SharedStop,
     bool ActionPending, bool SharedBusy, bool SharedAvailable,
     IReadOnlyList<AppearanceDebugEntry> Entries, IReadOnlyList<AppearanceDebugLine> Lines,
-    AppearanceDebugLine? FirstStop, string? LastProblem);
+    AppearanceDebugLine? FirstStop, string? LastProblem,
+    AppearanceSaveOutcome? LastSave = null, AppearanceCatalogueUsage? Usage = null);
+
+/// <summary>
+/// T-1: how one Save that the UI started ended. <see cref="Ticket"/> is the
+/// number the UI took for that save, so a result can be matched to the save
+/// it belongs to; <see cref="ShortId"/> names the new saved look on success.
+/// </summary>
+internal sealed record AppearanceSaveOutcome(long Ticket, bool Saved, string? ShortId, string Text);
+
+/// <summary>T-1: the local saved-look store's use and limit, from its last listing.</summary>
+internal sealed record AppearanceCatalogueUsage(long UsedBytes, long LimitBytes);
 
 /// <summary>
 /// The human looks' status for the Appearances tab: the shared run's status
@@ -26,6 +37,7 @@ internal sealed class AppearanceDebugState
     private AppearanceDebugLine? firstStop;
     private string? lastProblem;
     private int statusRequested;
+    private long saveTickets;
     private AppearanceDebugSnapshot state = new("Shared host unavailable.", null,
         false, false, false, [], [], null, null);
 
@@ -61,10 +73,25 @@ internal sealed class AppearanceDebugState
                 SharedBusy = sharedBusy, SharedAvailable = sharedAvailable };
     }
 
-    internal void Catalogue(IEnumerable<AppearanceDebugEntry> entries)
+    internal void Catalogue(IEnumerable<AppearanceDebugEntry> entries, AppearanceCatalogueUsage? usage = null)
     {
         lock (gate)
-            state = state with { Entries = entries.OrderBy(entry => entry.Label, StringComparer.OrdinalIgnoreCase).ToArray() };
+            state = state with { Entries = entries.OrderBy(entry => entry.Label, StringComparer.OrdinalIgnoreCase).ToArray(), Usage = usage ?? state.Usage };
+    }
+
+    /// <summary>T-1: a new number for one Save the UI starts (never 0, which means no save).</summary>
+    internal long NextSaveTicket() => Interlocked.Increment(ref saveTickets);
+
+    /// <summary>
+    /// T-1: how the save with <paramref name="ticket"/> ended. Only the last
+    /// outcome is kept; the UI acts on it only when the ticket is its own.
+    /// </summary>
+    internal void SaveEnded(long ticket, bool saved, string? shortId, string text)
+    {
+        if (ticket == 0)
+            return;
+        lock (gate)
+            state = state with { LastSave = new AppearanceSaveOutcome(ticket, saved, saved ? shortId : null, text) };
     }
 
     internal AppearanceDebugSnapshot Snapshot()

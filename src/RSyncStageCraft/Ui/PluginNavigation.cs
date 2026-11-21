@@ -6,6 +6,8 @@ internal enum SettingsSection
     Server,
     Plugins,
     LocationDetails,
+    // T-1: this PC's saved looks and download cache (location, use and limit, Open folder).
+    Storage,
     About,
 }
 
@@ -29,6 +31,7 @@ internal static class PluginNavigation
         ("Server", SettingsSection.Server),
         ("Plugins", SettingsSection.Plugins),
         ("Location details", SettingsSection.LocationDetails),
+        ("Storage", SettingsSection.Storage),
         ("About", SettingsSection.About),
     ];
 }

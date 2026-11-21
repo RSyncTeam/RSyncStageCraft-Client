@@ -85,4 +85,45 @@ public sealed class AppearanceDebugStateTests
         Assert.Equal("Rsc One", next.Entries[0].Label);
         Assert.Equal("first event", Assert.Single(next.Lines).Text);
     }
+
+    [Fact]
+    public void EachSaveGetsItsOwnNonZeroTicketAndOnlyTheLastOutcomeIsKept()
+    {
+        // T-1: the UI matches an outcome to its own save by the ticket; another save's outcome carries another ticket.
+        var state = new AppearanceDebugState();
+        var first = state.NextSaveTicket();
+        var second = state.NextSaveTicket();
+        Assert.NotEqual(0, first);
+        Assert.NotEqual(first, second);
+        Assert.Null(state.Snapshot().LastSave);
+        state.SaveEnded(first, true, "abcd1234", "Saved \"A\" (abcd1234) on this PC.");
+        Assert.Equal(new AppearanceSaveOutcome(first, true, "abcd1234", "Saved \"A\" (abcd1234) on this PC."), state.Snapshot().LastSave);
+        state.SaveEnded(second, false, "ignored", "RSC HV-5 capture refused: x. No entry was written.");
+        var last = state.Snapshot().LastSave;
+        Assert.Equal(second, last?.Ticket);
+        Assert.False(last?.Saved);
+        // A refused save names no saved look.
+        Assert.Null(last?.ShortId);
+    }
+
+    [Fact]
+    public void AStepThatIsNotAUiSaveReportsNoOutcome()
+    {
+        var state = new AppearanceDebugState();
+        state.SaveEnded(0, true, "abcd1234", "Saved.");
+        Assert.Null(state.Snapshot().LastSave);
+    }
+
+    [Fact]
+    public void TheStoreUseIsKeptFromTheLastListingThatReportedIt()
+    {
+        // T-1: Settings, Storage shows the saved looks' use from the last listing; nothing is read from disk to show it.
+        var state = new AppearanceDebugState();
+        Assert.Null(state.Snapshot().Usage);
+        state.Catalogue([new AppearanceDebugEntry("Rsc One", 8, true, "abcd1234")], new AppearanceCatalogueUsage(1000, 2000));
+        state.Catalogue([new AppearanceDebugEntry("Rsc One", 8, true, "abcd1234")]);
+        Assert.Equal(new AppearanceCatalogueUsage(1000, 2000), state.Snapshot().Usage);
+        state.Catalogue([], new AppearanceCatalogueUsage(0, 2000));
+        Assert.Equal(new AppearanceCatalogueUsage(0, 2000), state.Snapshot().Usage);
+    }
 }
