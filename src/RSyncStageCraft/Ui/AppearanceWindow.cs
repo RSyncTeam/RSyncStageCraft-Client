@@ -242,6 +242,8 @@ internal sealed class AppearanceWindow
                 }
             }
         }
+        // T-1 r2: resolved again after the rows, so a row clicked this frame is the one whose details and actions follow.
+        chosenMine = selectedMine is { } clickedMine ? mine.FirstOrDefault(bundle => bundle.BundleId == clickedMine) : null;
         if (chosenMine is not null)
             DrawOwnEntry(authoring, chosenMine);
         else
@@ -265,7 +267,8 @@ internal sealed class AppearanceWindow
                 }
             }
         }
-        // Others' entries stay read-only: details only, no action.
+        // Others' entries stay read-only: details only, no action. T-1 r2: resolved again after the rows, as above.
+        chosenOther = selectedOther is { } clickedOther ? others.FirstOrDefault(bundle => bundle.BundleId == clickedOther) : null;
         if (chosenOther is not null)
             DrawOtherDetails(chosenOther, self);
     }
@@ -329,21 +332,23 @@ internal sealed class AppearanceWindow
         var folders = AppearanceListFilter.Folders(mine.Select(bundle => bundle.Folder));
         if (folderFilter is { Length: > 0 } current && !folders.Contains(current, StringComparer.Ordinal))
             folderFilter = null;
-        var open = ImGui.BeginCombo("##mine-folder", string.Empty, ImGuiComboFlags.NoPreview);
+        // T-1 r2: a successful BeginCombo makes its popup the current window, so the options and EndCombo come
+        // first, and the caption is drawn after them, back in the parent window.
+        if (ImGui.BeginCombo("##mine-folder", string.Empty, ImGuiComboFlags.NoPreview))
+        {
+            if (Row("folder-all", folderFilter is null, "All folders"))
+                folderFilter = null;
+            if (Row("folder-none", folderFilter is { Length: 0 }, "No folder"))
+                folderFilter = string.Empty;
+            for (var index = 0; index < folders.Count; index++)
+            {
+                if (Row("folder-" + index.ToString(CultureInfo.InvariantCulture), folderFilter == folders[index], folders[index]))
+                    folderFilter = folders[index];
+            }
+            ImGui.EndCombo();
+        }
         ImGui.SameLine();
         ImGui.TextUnformatted("Folder: " + (folderFilter is null ? "All folders" : folderFilter.Length == 0 ? "No folder" : folderFilter));
-        if (!open)
-            return;
-        if (Row("folder-all", folderFilter is null, "All folders"))
-            folderFilter = null;
-        if (Row("folder-none", folderFilter is { Length: 0 }, "No folder"))
-            folderFilter = string.Empty;
-        for (var index = 0; index < folders.Count; index++)
-        {
-            if (Row("folder-" + index.ToString(CultureInfo.InvariantCulture), folderFilter == folders[index], folders[index]))
-                folderFilter = folders[index];
-        }
-        ImGui.EndCombo();
     }
 
     private static string FolderText(string? folder) => string.IsNullOrEmpty(folder) ? "no folder" : "folder " + folder;
