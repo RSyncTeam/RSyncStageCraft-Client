@@ -89,23 +89,28 @@ public sealed class HumanSharedHostTests : IDisposable
         }
     }
 
-    private HumanCatalogueFixture NewFixture()
+    /// <summary>A synthetic catalogue entry with its own files; with <paramref name="profile"/>, the synthetic stored Customize+ profile.</summary>
+    private HumanCatalogueFixture NewFixture(bool profile = false)
     {
-        var fixture = HumanCatalogueFixture.Create();
+        var fixture = HumanCatalogueFixture.Create(profile: profile ? ProfileSample.Read() : null);
         folders.Add(fixture.Folder);
         return fixture;
     }
 
     private static RscObjectId Id(int value) => new(new Guid($"00000000-0000-0000-0000-{value:D12}"));
 
-    private static string Bundle(int value) => value.ToString("x2").PadLeft(64, 'b');
+    private static string Bundle(int value, bool profile) => value.ToString("x2").PadLeft(64, profile ? 'c' : 'b');
 
-    /// <summary>A desired human: object <paramref name="id"/>, a look of bundle <paramref name="bundle"/> (its own synthetic files), here.</summary>
-    private HumanActorState Human(int id, int bundle, int revision = 1, RscUserId? owner = null)
+    /// <summary>
+    /// A desired human: object <paramref name="id"/>, a look of bundle
+    /// <paramref name="bundle"/> (its own synthetic files; with
+    /// <paramref name="profile"/>, its stored Customize+ profile), here.
+    /// </summary>
+    private HumanActorState Human(int id, int bundle, int revision = 1, RscUserId? owner = null, bool profile = false)
     {
-        var bundleId = Bundle(bundle);
+        var bundleId = Bundle(bundle, profile);
         if (!bundles.ContainsKey(bundleId))
-            bundles[bundleId] = NewFixture();
+            bundles[bundleId] = NewFixture(profile);
         return new HumanActorState(Id(id), new ObjectRevision(revision), owner ?? Me, Scene, bundleId, new Vector3State(id, 0, 0), 0f);
     }
 
@@ -152,17 +157,56 @@ public sealed class HumanSharedHostTests : IDisposable
     /// <summary>The game-object index of each visible human's actor, by its object id (the fake scene's slots, in spawn order).</summary>
     private IReadOnlyList<int> Actors() => Enumerable.Range(200, 40).Where(ports.Scene.Exists).ToArray();
 
+    /// <summary>RSC's temporary Customize+ profiles now: receipt to the identity (the actor's full name) it targets.</summary>
+    private Dictionary<Guid, string> RscProfiles() => ports.CustomizePlus.Profiles.Where(pair => pair.Key != HostPorts.ForeignReceipt)
+        .ToDictionary(pair => pair.Key, pair => pair.Value.Name);
+
+    /// <summary>
+    /// R1: before any cleanup, each actor at <paramref name="indices"/> carries
+    /// its own stored profile under its own receipt, targeting its own full
+    /// name (with <paramref name="profile"/>); otherwise none was applied
+    /// (detach only). The receipts, by actor index.
+    /// </summary>
+    private Dictionary<int, Guid> ProfilesBefore(IReadOnlyList<int> indices, bool profile)
+    {
+        var profiles = RscProfiles();
+        UnrelatedProfilesIntact();
+        if (!profile)
+        {
+            Assert.Empty(profiles);
+            Assert.DoesNotContain(ports.Scene.Calls, call => call.StartsWith("customize+ apply", StringComparison.Ordinal));
+            return new Dictionary<int, Guid>();
+        }
+        Assert.Equal(indices.Count, profiles.Count);
+        Assert.Equal(indices.Count, profiles.Keys.Distinct().Count());
+        var byIndex = indices.ToDictionary(index => index, index => Assert.Single(profiles, pair => pair.Value == ports.Scene.At(index).Name).Key);
+        Assert.Equal(indices.Count, byIndex.Values.Distinct().Count());
+        Assert.All(indices, index => Assert.Contains($"customize+ apply {index}", ports.Scene.Calls));
+        Assert.All(ports.CustomizePlus.Profiles.Where(pair => pair.Key != HostPorts.ForeignReceipt),
+            pair => Assert.False(string.IsNullOrEmpty(pair.Value.Json)));
+        return byIndex;
+    }
+
+    /// <summary>R1: another plugin's temporary profile and the owner's normal profiles are never touched.</summary>
+    private void UnrelatedProfilesIntact()
+    {
+        Assert.Equal((HostPorts.ForeignTarget, "{}"), ports.CustomizePlus.Profiles[HostPorts.ForeignReceipt]);
+        Assert.Equal(HostPorts.OwnerProfiles, ports.CustomizePlus.OwnerFingerprint);
+    }
+
     private IEnumerable<HumanCatalogueHold> HoldsOf(RscObjectId id) => ports.Pending.Where(pending => pending.Id == id && pending.Ready is not null)
         .SelectMany(pending => pending.Ready!.Holds);
 
     // ---------------- F1: bounded preparation concurrency ----------------
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void TwentyDesiredHumansArePreparedTwoAtATimeInAdmissionOrderAndAllBecomeVisible(bool sharedBundle)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void TwentyDesiredHumansArePreparedTwoAtATimeInAdmissionOrderAndAllBecomeVisible(bool sharedBundle, bool profile)
     {
-        var humans = Enumerable.Range(1, 20).Select(id => Human(id, sharedBundle ? 1 : id)).Reverse().ToArray();
+        var humans = Enumerable.Range(1, 20).Select(id => Human(id, sharedBundle ? 1 : id, profile: profile)).Reverse().ToArray();
 
         // The first tick admits all twenty in object-id order and starts exactly two preparations.
         Tick(humans, complete: false);
@@ -186,6 +230,8 @@ public sealed class HumanSharedHostTests : IDisposable
         Assert.Equal(20, Actors().Select(index => ports.Penumbra.AssignedTo(index)).Distinct().Count());
         Assert.Equal(20, Actors().Select(index => ports.Scene.At(index).Name).Distinct(StringComparer.OrdinalIgnoreCase).Count());
         Assert.Equal(20, ports.Glamourer.States.Count);
+        // R1: with a stored profile, twenty independent receipts, each targeting its own actor.
+        ProfilesBefore(Actors(), profile);
         Assert.Equal(20 * HoldsOf(Id(1)).Count(), retention.Active);
         Assert.All(ports.Pending, pending => Assert.All(pending.Ready!.Holds, hold => Assert.True(hold.Stream.CanRead)));
         Assert.Equal(sharedBundle ? 1 : 20, ports.Pending.Select(pending => string.Join(",", pending.Ready!.Holds.Select(hold => hold.Hash))).Distinct().Count());
@@ -304,19 +350,27 @@ public sealed class HumanSharedHostTests : IDisposable
     // ---------------- F2: lifecycle ----------------
 
     [Theory]
-    [InlineData(1, false)]
-    [InlineData(2, false)]
-    [InlineData(20, false)]
-    [InlineData(1, true)]
-    [InlineData(2, true)]
-    [InlineData(20, true)]
-    public void ADisconnectOrASceneExitReleasesEveryHumanAndEveryHold(int count, bool sceneExit)
+    [InlineData(1, false, false)]
+    [InlineData(2, false, false)]
+    [InlineData(20, false, false)]
+    [InlineData(1, true, false)]
+    [InlineData(2, true, false)]
+    [InlineData(20, true, false)]
+    [InlineData(1, false, true)]
+    [InlineData(2, false, true)]
+    [InlineData(20, false, true)]
+    [InlineData(1, true, true)]
+    [InlineData(2, true, true)]
+    [InlineData(20, true, true)]
+    public void ADisconnectOrASceneExitReleasesEveryHumanAndEveryHold(int count, bool sceneExit, bool profile)
     {
-        var humans = Enumerable.Range(1, count).Select(id => Human(id, id)).ToArray();
+        var humans = Enumerable.Range(1, count).Select(id => Human(id, id, profile: profile)).ToArray();
         UntilVisible(humans);
         var indices = Actors();
         Assert.Equal(count, indices.Count);
         var holds = ports.Pending.SelectMany(pending => pending.Ready!.Holds).ToArray();
+        Assert.All(holds, hold => Assert.True(hold.Stream.CanRead));
+        var receipts = ProfilesBefore(indices, profile);
 
         if (sceneExit)
             exit = "GPose is active";
@@ -326,7 +380,10 @@ public sealed class HumanSharedHostTests : IDisposable
 
         Assert.All(indices, index => Assert.Contains($"delete {index}", ports.Scene.Calls));
         Assert.Empty(ports.Penumbra.Live);
-        Assert.Empty(ports.CustomizePlus.Profiles);
+        // R1: every receipt RSC applied was deleted; the unrelated profiles are untouched.
+        Assert.All(receipts.Values, receipt => Assert.False(ports.CustomizePlus.Profiles.ContainsKey(receipt)));
+        Assert.Empty(RscProfiles());
+        UnrelatedProfilesIntact();
         Assert.All(ports.Glamourer.States.Values, state => Assert.True(state.Reverted));
         Assert.All(holds, hold => Assert.False(hold.Stream.CanRead));
         Assert.Equal((0, 0, 0), (retention.Active, retention.Retained, retention.Registered));
@@ -348,12 +405,16 @@ public sealed class HumanSharedHostTests : IDisposable
         }
     }
 
-    [Fact]
-    public void AnUnloadThatRunsOutOfTimeOnASlowProviderCallLeavesThePipelinesNotReachedAsResidueWithTheirHoldsRetained()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnUnloadThatRunsOutOfTimeOnASlowProviderCallLeavesThePipelinesNotReachedAsResidueWithTheirHoldsRetained(bool profile)
     {
-        var humans = Enumerable.Range(1, 3).Select(id => Human(id, id)).ToArray();
+        var humans = Enumerable.Range(1, 3).Select(id => Human(id, id, profile: profile)).ToArray();
         UntilVisible(humans);
         var indices = Actors();
+        var receipts = ProfilesBefore(indices, profile);
+        var before = ports.CustomizePlus.Profiles.ToDictionary(pair => pair.Key, pair => pair.Value);
         var elapsed = TimeSpan.Zero;
         var reverts = 0;
         // The first revert is a synchronous provider call that takes six seconds: it is not interrupted.
@@ -370,6 +431,22 @@ public sealed class HumanSharedHostTests : IDisposable
         Assert.All(HoldsOf(Id(1)), hold => Assert.False(hold.Stream.CanRead));
         // The other two were not reached: their actors are residue, their holds retained, listed and left open.
         Assert.True(ports.Scene.Exists(indices[1]) && ports.Scene.Exists(indices[2]));
+        // R1: the reached actor's receipt was deleted; the unreached actors' profiles stay exactly as applied.
+        if (profile)
+        {
+            Assert.False(ports.CustomizePlus.Profiles.ContainsKey(receipts[indices[0]]));
+            foreach (var index in indices.Skip(1))
+            {
+                Assert.Equal(before[receipts[index]], ports.CustomizePlus.Profiles[receipts[index]]);
+                Assert.Equal(ports.Scene.At(index).Name, ports.CustomizePlus.Profiles[receipts[index]].Name);
+            }
+            Assert.Equal(2, RscProfiles().Count);
+        }
+        else
+        {
+            Assert.Empty(RscProfiles());
+        }
+        UnrelatedProfilesIntact();
         Assert.Contains(lines, line => line.Contains("unload: 2 of 3 shared human(s) not reached within the bound", StringComparison.Ordinal));
         Assert.Contains(lines, line => line.Contains("CLEANUP FAILURE", StringComparison.Ordinal));
         var kept = HoldsOf(Id(2)).Concat(HoldsOf(Id(3))).ToArray();
@@ -385,26 +462,58 @@ public sealed class HumanSharedHostTests : IDisposable
         Assert.Equal(calls, ports.Scene.Calls.Count);
     }
 
-    [Fact]
-    public void AnUnloadWithinTheBoundReleasesEveryPipelineAndKeepsNoRecord()
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(2, false)]
+    [InlineData(20, false)]
+    [InlineData(1, true)]
+    [InlineData(2, true)]
+    [InlineData(20, true)]
+    public void AnUnloadWithinTheBoundReleasesEveryPipelineAndKeepsNoRecord(int count, bool profile)
     {
-        var humans = Enumerable.Range(1, 3).Select(id => Human(id, id)).ToArray();
-        UntilVisible(humans);
-        var holds = ports.Pending.SelectMany(pending => pending.Ready!.Holds).ToArray();
-        host.Shutdown(() => TimeSpan.FromSeconds(5));
-        Assert.Empty(Actors());
-        Assert.Empty(ports.Penumbra.Live);
-        Assert.All(holds, hold => Assert.False(hold.Stream.CanRead));
-        Assert.Empty(records);
-        Assert.DoesNotContain(lines, line => line.Contains("CLEANUP FAILURE", StringComparison.Ordinal));
-    }
-
-    [Fact]
-    public void AnUncertainCleanupBesideASuccessfulOneRetainsOnlyItsOwnHoldsKeepsItsPlaceAndBlocksNewHumans()
-    {
-        var humans = new[] { Human(1, 1), Human(2, 2) };
+        // R2: the production Shutdown path, separate from a disconnect or a scene exit.
+        var humans = Enumerable.Range(1, count).Select(id => Human(id, id, profile: profile)).ToArray();
         UntilVisible(humans);
         var indices = Actors();
+        var holds = ports.Pending.SelectMany(pending => pending.Ready!.Holds).ToArray();
+        var collections = indices.Select(index => ports.Penumbra.AssignedTo(index)).ToArray();
+        // Before: every actor, its own collection, its own receipt and its holds exist.
+        Assert.Equal(count, indices.Count);
+        Assert.Equal(count, ports.Penumbra.Live.Count);
+        Assert.All(collections, collection => Assert.Contains(collection!.Value, ports.Penumbra.Live));
+        Assert.Equal(count, collections.Distinct().Count());
+        var receipts = ProfilesBefore(indices, profile);
+        Assert.NotEmpty(holds);
+        Assert.All(holds, hold => Assert.True(hold.Stream.CanRead));
+        Assert.Equal(holds.Length, retention.Active);
+        Assert.Equal(count, retention.Registered);
+
+        host.Shutdown(() => TimeSpan.FromSeconds(5));
+
+        // After: no actor, collection, receipt or hold is left, and no retention record was written.
+        Assert.Empty(Actors());
+        Assert.All(indices, index => Assert.Contains($"delete {index}", ports.Scene.Calls));
+        Assert.Empty(ports.Penumbra.Live);
+        Assert.All(receipts.Values, receipt => Assert.False(ports.CustomizePlus.Profiles.ContainsKey(receipt)));
+        Assert.Empty(RscProfiles());
+        UnrelatedProfilesIntact();
+        Assert.All(ports.Glamourer.States.Values, state => Assert.True(state.Reverted));
+        Assert.All(holds, hold => Assert.False(hold.Stream.CanRead));
+        Assert.Equal((0, 0, 0), (retention.Active, retention.Retained, retention.Registered));
+        Assert.Empty(records);
+        Assert.DoesNotContain(lines, line => line.Contains("CLEANUP FAILURE", StringComparison.Ordinal) ||
+            line.Contains("not reached within the bound", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnUncertainCleanupBesideASuccessfulOneRetainsOnlyItsOwnHoldsKeepsItsPlaceAndBlocksNewHumans(bool profile)
+    {
+        var humans = new[] { Human(1, 1, profile: profile), Human(2, 2, profile: profile) };
+        UntilVisible(humans);
+        var indices = Actors();
+        var receipts = ProfilesBefore(indices, profile);
         var holdsA = HoldsOf(Id(1)).ToArray();
         var holdsB = HoldsOf(Id(2)).ToArray();
 
@@ -419,6 +528,11 @@ public sealed class HumanSharedHostTests : IDisposable
         Assert.Equal(2, host.Occupied);
         Assert.Equal(HumanHostStatusKind.Visible, host.HostStatus.Find(Id(2))!.Kind);
         Assert.All(holdsB, hold => Assert.True(hold.Stream.CanRead));
+        // R1: human 2's profile is untouched by human 1's loss.
+        if (profile)
+            Assert.Equal(ports.Scene.At(indices[1]).Name, ports.CustomizePlus.Profiles[receipts[indices[1]]].Name);
+        UnrelatedProfilesIntact();
+        var profilesBeforeRemoval = RscProfiles();
 
         // A third human is not admitted: no preparation is started for it.
         var three = humans.Append(Human(3, 3)).ToArray();
@@ -433,6 +547,12 @@ public sealed class HumanSharedHostTests : IDisposable
         Until([humans[0], three[2]], () => !ports.Scene.Exists(indices[1]));
         Assert.All(holdsB, hold => Assert.False(hold.Stream.CanRead));
         Assert.All(holdsA, hold => Assert.True(hold.Stream.CanRead));
+        // R1: exactly human 2's receipt was deleted; whatever else RSC held is unchanged, and the unrelated profiles too.
+        var expected = profilesBeforeRemoval.Where(pair => !profile || pair.Key != receipts[indices[1]]).ToDictionary(pair => pair.Key, pair => pair.Value);
+        Assert.Equal(expected, RscProfiles());
+        if (profile)
+            Assert.False(ports.CustomizePlus.Profiles.ContainsKey(receipts[indices[1]]));
+        UnrelatedProfilesIntact();
         Assert.Equal(listed, retention.Listed);
         Assert.Equal(1, host.Occupied);
         Assert.Equal(1, retention.Registered);
@@ -516,13 +636,22 @@ public sealed class HumanSharedHostTests : IDisposable
             Scene.Player.World = 9000;
             Penumbra = new FakeHumanActorPenumbra(Scene);
             Glamourer = new FakeHumanActorGlamourer(Scene) { StateJson = Reference };
-            CustomizePlus = new FakeHumanActorCustomizePlus(Scene);
+            CustomizePlus = new FakeHumanActorCustomizePlus(Scene) { OwnerFingerprint = OwnerProfiles };
+            // R1: another plugin's temporary profile on another identity, which RSC must never touch.
+            CustomizePlus.Profiles[ForeignReceipt] = (ForeignTarget, "{}");
             for (var index = 200; index < 260; index++)
             {
                 Penumbra.Parents[index] = index;
                 CustomizePlus.Parents[index] = index;
             }
         }
+
+        /// <summary>R1: another plugin's temporary profile, by its receipt and target.</summary>
+        public static readonly Guid ForeignReceipt = new("33333333-3333-3333-3333-333333333333");
+        public const string ForeignTarget = "Another Plugins Target";
+
+        /// <summary>R1: the owner's normal Customize+ profiles, as the fake's fingerprint of them.</summary>
+        public const string OwnerProfiles = "active 3:none; list 1:abc";
 
         public FakeHumanActorScene Scene { get; }
         public FakeHumanActorPenumbra Penumbra { get; }
