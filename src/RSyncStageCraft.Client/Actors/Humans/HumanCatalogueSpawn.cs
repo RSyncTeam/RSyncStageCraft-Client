@@ -233,25 +233,51 @@ public static class HumanCatalogueJournal
 /// unprotected" with the 8-character hash.</item>
 /// </list>
 /// There is never a journal-only fallback chosen here (D13: that is the owner's).
+/// <para>C20: a set opened by a <see cref="HumanRetentionCoordinator"/> is one
+/// human pipeline's own holds. It shares the coordinator's lock, closes only
+/// its own handles, and never writes the journal or the marker itself: its
+/// <see cref="Retain"/> and <see cref="DetachAll"/> go through the
+/// coordinator, which writes the union of every pipeline's retained holds.
+/// Its <see cref="Take"/> is also refused while any pipeline's hold is
+/// retained (the owner's conservative rule: no new human until unload).</para>
 /// </summary>
 public sealed class HumanCatalogueHoldSet
 {
-    private readonly object gate = new();
+    private readonly object gate;
     private readonly List<HumanCatalogueHold> active = [];
     private readonly List<HumanCatalogueHold> retained = [];
     private readonly string root;
     private readonly HumanCatalogueProcess process;
     private readonly Action<string> log;
     private readonly string prefix;
+    private readonly HumanRetentionCoordinator? coordinator;
 
     public HumanCatalogueHoldSet(string root, HumanCatalogueProcess process, Action<string> log, string prefix)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(root);
+        gate = new object();
         this.root = root;
         this.process = process;
         this.log = log ?? throw new ArgumentNullException(nameof(log));
         this.prefix = prefix ?? throw new ArgumentNullException(nameof(prefix));
     }
+
+    /// <summary>C20: one pipeline's set, opened by <paramref name="coordinator"/> (see <see cref="HumanRetentionCoordinator.Open"/>).</summary>
+    internal HumanCatalogueHoldSet(HumanRetentionCoordinator coordinator, string prefix)
+    {
+        this.coordinator = coordinator ?? throw new ArgumentNullException(nameof(coordinator));
+        gate = coordinator.Gate;
+        root = coordinator.Root;
+        process = coordinator.Process;
+        log = coordinator.Log;
+        this.prefix = prefix ?? throw new ArgumentNullException(nameof(prefix));
+    }
+
+    /// <summary>C20, under the coordinator's lock: this pipeline's active holds.</summary>
+    internal List<HumanCatalogueHold> ActiveUnsafe => active;
+
+    /// <summary>C20, under the coordinator's lock: this pipeline's retained holds.</summary>
+    internal List<HumanCatalogueHold> RetainedUnsafe => retained;
 
     /// <summary>Test seam: detaches one handle so that disposal no longer closes it (production: <see cref="DetachHandle"/>).</summary>
     internal Func<FileStream, bool> Detacher { get; set; } = DetachHandle;
@@ -282,13 +308,19 @@ public sealed class HumanCatalogueHoldSet
         }
     }
 
-    /// <summary>Takes the holds of a new spawn. Refused (false) while any hold is active or retained.</summary>
+    /// <summary>
+    /// Takes the holds of a new spawn. Refused (false) while any hold is active
+    /// or retained; C20, for a coordinated set, also while any pipeline's hold
+    /// is retained or after the coordinator detached everything at unload.
+    /// </summary>
     public bool Take(IReadOnlyList<HumanCatalogueHold> holds)
     {
         ArgumentNullException.ThrowIfNull(holds);
         lock (gate)
         {
             if (active.Count > 0 || retained.Count > 0)
+                return false;
+            if (coordinator is not null && (coordinator.RetainedUnsafe() > 0 || coordinator.DetachedUnsafe))
                 return false;
             active.AddRange(holds);
             return true;
@@ -314,6 +346,11 @@ public sealed class HumanCatalogueHoldSet
     public void Retain(string why)
     {
         ArgumentNullException.ThrowIfNull(why);
+        if (coordinator is not null)
+        {
+            coordinator.Retain(this, why);
+            return;
+        }
         lock (gate)
         {
             if (active.Count == 0)
@@ -328,9 +365,19 @@ public sealed class HumanCatalogueHoldSet
         }
     }
 
-    /// <summary>Unload with holds still held: the journal again, then every handle detached and left open until the game exits.</summary>
+    /// <summary>
+    /// Unload with holds still held: the journal again, then every handle
+    /// detached and left open until the game exits. C20: for a coordinated set,
+    /// the coordinator's one <see cref="HumanRetentionCoordinator.DetachAll"/>,
+    /// which covers every pipeline.
+    /// </summary>
     public void DetachAll()
     {
+        if (coordinator is not null)
+        {
+            coordinator.DetachAll();
+            return;
+        }
         lock (gate)
         {
             var all = retained.Concat(active).ToList();
@@ -409,7 +456,7 @@ public sealed class HumanCatalogueHoldSet
         }
     }
 
-    private static void Close(HumanCatalogueHold hold)
+    internal static void Close(HumanCatalogueHold hold)
     {
         try
         {

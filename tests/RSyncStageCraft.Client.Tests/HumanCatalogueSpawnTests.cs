@@ -2221,7 +2221,7 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         }
     }
 
-    /// <summary>A human followed through fetching and preparing, then spawned, beside seven creatures; one creature waits.</summary>
+    /// <summary>A human followed through fetching and preparing, then spawned, beside one creature fewer than the limit; one creature waits.</summary>
     private (HumanFrames Frames, ActorLocalObjectHost Creatures, ActorLocalObjectHostTests.FakeBackend CreatureScene, RSyncStageCraft.Core.Protocol.ActorState Waiting, Func<int> Freed)
         FollowedThroughSpawn(HumanCatalogueSpawnSession spawn, HumanCatalogueSpawnReady ready, HumanActorBaseline baseline)
     {
@@ -2232,7 +2232,7 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         var freed = 0;
         creatures.CapacityFreed += () => freed++;
         Assert.Equal(1, frames.Frame()); // fetching: its allocation is pending
-        for (var index = 0; index < 7; index++)
+        for (var index = 0; index < RSyncStageCraft.Core.Protocol.ActorCapacityPolicy.ActiveMaximumActorsPerScene - 1; index++)
             ActorLocalObjectHostTests.Draw(creatures, creatureScene, ActorLocalObjectHostTests.Actor());
         var waiting = ActorLocalObjectHostTests.Actor();
         Assert.Equal(ActorLocalObjectHost.LimitReason, creatures.SpawnOwned(ActorLocalObjectHostTests.Request(waiting)).Error);
@@ -2296,7 +2296,7 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         Assert.Equal((0, 0), (frames.Notices, freed()));
         Assert.Equal(ActorLocalObjectHost.LimitReason, creatures.SpawnOwned(ActorLocalObjectHostTests.Request(waiting)).Error);
         Assert.Equal(creates, creatureScene.Calls.Count(call => call.StartsWith("Create", StringComparison.Ordinal)));
-        Assert.Equal(7, creatures.OwnedCount);
+        Assert.Equal(RSyncStageCraft.Core.Protocol.ActorCapacityPolicy.ActiveMaximumActorsPerScene - 1, creatures.OwnedCount);
         // The uncertain human object is never written or deleted again (the baseline holds no actor, so this guards
         // against a regression rather than exercising a new path).
         Assert.Equal(humanCalls, scene.Calls.Count);
@@ -2318,7 +2318,7 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         Assert.Equal(0, frames.Frame());
         Assert.Equal((1, 1), (frames.Notices, freed()));
         Assert.Equal(ApplyPortStatus.AwaitingPayload, creatures.SpawnOwned(ActorLocalObjectHostTests.Request(waiting)).Status);
-        Assert.Equal(8, creatures.OwnedCount);
+        Assert.Equal(RSyncStageCraft.Core.Protocol.ActorCapacityPolicy.ActiveMaximumActorsPerScene, creatures.OwnedCount);
     }
 
     [Theory]
@@ -2332,10 +2332,10 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         Tick(baseline, spawn, 100);
         Assert.Equal(HumanActorPhase.Visible, baseline.Phase);
 
-        // Human first: it and seven creatures fill the eight places; the next creature is refused before any allocation.
+        // Human first: it and the limit's other creatures fill every place; the next creature is refused before any allocation.
         var creatureScene = new ActorLocalObjectHostTests.FakeBackend();
         var creatures = ActorLocalObjectHostTests.Host(creatureScene, otherActors: () => HumanPlaces(baseline));
-        for (var index = 0; index < 7; index++)
+        for (var index = 0; index < RSyncStageCraft.Core.Protocol.ActorCapacityPolicy.ActiveMaximumActorsPerScene - 1; index++)
             ActorLocalObjectHostTests.Draw(creatures, creatureScene, ActorLocalObjectHostTests.Actor());
         var waiting = ActorLocalObjectHostTests.Actor();
         Assert.Equal(ActorLocalObjectHost.LimitReason, creatures.SpawnOwned(ActorLocalObjectHostTests.Request(waiting)).Error);
@@ -2368,17 +2368,17 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         Assert.Equal(0, freed);
         Assert.Equal(ActorLocalObjectHost.LimitReason, creatures.SpawnOwned(ActorLocalObjectHostTests.Request(waiting)).Error);
         Assert.Equal(creates, creatureScene.Calls.Count(call => call.StartsWith("Create", StringComparison.Ordinal)));
-        Assert.Equal(7, creatures.OwnedCount);
+        Assert.Equal(RSyncStageCraft.Core.Protocol.ActorCapacityPolicy.ActiveMaximumActorsPerScene - 1, creatures.OwnedCount);
 
-        // Seven creatures and the unresolved human object leave no place for a new human either.
+        // The creatures and the unresolved human object leave no place for a new human either.
         Assert.Equal(HumanCoexistence.SceneFull,
             HumanCoexistence.HumanAdmissionRefusal(creatures.OwnedCount + creatures.UnresolvedPlaces, baseline.UnconfirmedDeletions + baseline.Residue));
-        Assert.Null(HumanCoexistence.HumanAdmissionRefusal(6, baseline.UnconfirmedDeletions + baseline.Residue));
+        Assert.Null(HumanCoexistence.HumanAdmissionRefusal(RSyncStageCraft.Core.Protocol.ActorCapacityPolicy.ActiveMaximumActorsPerScene - 2, baseline.UnconfirmedDeletions + baseline.Residue));
 
-        // Creatures arriving after the unresolved human object: a fresh creature host admits seven, never eight.
+        // Creatures arriving after the unresolved human object: a fresh creature host admits one fewer than the limit, never the limit.
         var laterScene = new ActorLocalObjectHostTests.FakeBackend();
         var later = ActorLocalObjectHostTests.Host(laterScene, otherActors: () => HumanPlaces(baseline));
-        for (var index = 0; index < 7; index++)
+        for (var index = 0; index < RSyncStageCraft.Core.Protocol.ActorCapacityPolicy.ActiveMaximumActorsPerScene - 1; index++)
             ActorLocalObjectHostTests.Draw(later, laterScene, ActorLocalObjectHostTests.Actor());
         var laterCreates = laterScene.Calls.Count(call => call.StartsWith("Create", StringComparison.Ordinal));
         Assert.Equal(ActorLocalObjectHost.LimitReason, later.SpawnOwned(ActorLocalObjectHostTests.Request(ActorLocalObjectHostTests.Actor())).Error);
@@ -2398,7 +2398,7 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         Tick(baseline, spawn, 100);
         var creatureScene = new ActorLocalObjectHostTests.FakeBackend();
         var creatures = ActorLocalObjectHostTests.Host(creatureScene, otherActors: () => HumanPlaces(baseline));
-        for (var index = 0; index < 7; index++)
+        for (var index = 0; index < RSyncStageCraft.Core.Protocol.ActorCapacityPolicy.ActiveMaximumActorsPerScene - 1; index++)
             ActorLocalObjectHostTests.Draw(creatures, creatureScene, ActorLocalObjectHostTests.Actor());
         var waiting = ActorLocalObjectHostTests.Actor();
         Assert.Equal(ActorLocalObjectHost.LimitReason, creatures.SpawnOwned(ActorLocalObjectHostTests.Request(waiting)).Error);
@@ -2415,7 +2415,7 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
             creatures.OtherActorReleased();
         Assert.Equal(1, freed);
         Assert.Equal(ApplyPortStatus.AwaitingPayload, creatures.SpawnOwned(ActorLocalObjectHostTests.Request(waiting)).Status);
-        Assert.Equal(8, creatures.OwnedCount);
+        Assert.Equal(RSyncStageCraft.Core.Protocol.ActorCapacityPolicy.ActiveMaximumActorsPerScene, creatures.OwnedCount);
     }
 
     [Theory]

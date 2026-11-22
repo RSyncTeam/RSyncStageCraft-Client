@@ -1083,7 +1083,7 @@ public sealed class ActorLocalObjectHostTests
             .Select(_ => { var actor = Actor(); return (Actor: actor, Handle: Draw(host, backend, actor)); }).ToArray();
         var creates = backend.Calls.Count(call => call.StartsWith("Create", StringComparison.Ordinal));
 
-        // A human and seven creatures fill the eight places: the next creature is refused before any allocation.
+        // A human and the limit's other creatures fill every place: the next creature is refused before any allocation.
         var refused = Actor();
         var result = host.SpawnOwned(Request(refused));
         Assert.Equal(ApplyPortStatus.PermanentFailure, result.Status);

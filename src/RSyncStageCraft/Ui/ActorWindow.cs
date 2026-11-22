@@ -635,12 +635,13 @@ internal sealed class ActorWindow
 
 /// <summary>
 /// UI 1: the Actors here count line. The scene's desired actors only (humans
-/// and creatures share the actor limit); this client's drawing, pending or
+/// and creatures share the actor limit, in any mix: C20 has no separate human
+/// cap); this client's drawing, pending or
 /// unresolved places are reported separately and never change these numbers.
 /// </summary>
 internal static class ActorsHereCounts
 {
     internal static string Text(int humans, int nonHumans) =>
         $"{humans + nonHumans} of at most {ActorCapacityPolicy.ActiveMaximumActorsPerScene} actors · " +
-        $"Human {humans} of {HumanActorLimits.MaximumHumansPerScene} · {ActorWindow.NonHumanKind} {nonHumans}";
+        $"Human {humans} · {ActorWindow.NonHumanKind} {nonHumans}";
 }

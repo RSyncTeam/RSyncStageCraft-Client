@@ -118,7 +118,8 @@ public sealed class ActorLocalObjectHost :
     public const string AbandonedNotice =
         "RSC could no longer prove this client-only object was its own, so it stopped writing to it and did not delete it";
     /// <summary>The fixed maximum of abandoned records kept (current orphans only; see <see cref="PruneAbandoned"/>).</summary>
-    public const int MaximumAbandoned = 16;
+    /// <remarks>C20: 30, the absolute actor maximum, so a scene of 20 drawn actors can keep a record of each loss.</remarks>
+    public const int MaximumAbandoned = ActorCapacityPolicy.AbsoluteMaximumActorsPerScene;
 
     /// <summary>How many creation attempts are kept for diagnostics (newest last).</summary>
     public const int MaximumCreationAttempts = 8;

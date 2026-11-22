@@ -6,13 +6,9 @@ namespace RSyncStageCraft.Core.Protocol;
 /// </summary>
 public static class HumanActorLimits
 {
-    /// <summary>
-    /// Candidate capacity rule: at most this many human actors in one scene.
-    /// A human may share its scene with base-game (BNpc) actors, furniture and
-    /// lights; humans and BNpc actors together count towards
-    /// <see cref="ActorCapacityPolicy.ActiveMaximumActorsPerScene"/>.
-    /// </summary>
-    public const int MaximumHumansPerScene = 1;
+    // C20: there is no separate human cap. Humans share their scene with
+    // base-game (BNpc) actors, furniture and lights, and humans and BNpc actors
+    // together count towards ActorCapacityPolicy.ActiveMaximumActorsPerScene.
 
     /// <summary>
     /// The bundle id is the bundle's content hash: exactly 64 lowercase

@@ -335,24 +335,31 @@ public sealed class HumanActorsIntegrationTests : IDisposable
     [Theory]
     [InlineData(0, 0, null)]
     [InlineData(0, 1, null)]
-    [InlineData(0, 7, null)]
-    [InlineData(0, 8, HumanCoexistence.SceneFull)]
-    [InlineData(0, 9, HumanCoexistence.SceneFull)]
-    [InlineData(1, 0, HumanCoexistence.HumanAlreadyHere)]
-    [InlineData(1, 3, HumanCoexistence.HumanAlreadyHere)]
-    [InlineData(1, 7, HumanCoexistence.HumanAlreadyHere)]
-    public void AHumanPlaceIsRefusedOnlyForASecondHumanOrAFullScene(int humans, int creatures, string? expected)
+    [InlineData(0, 19, null)]
+    [InlineData(0, 20, HumanCoexistence.SceneFull)]
+    [InlineData(0, 21, HumanCoexistence.SceneFull)]
+    [InlineData(1, 0, null)] // C20: a second human is no longer refused
+    [InlineData(1, 18, null)]
+    [InlineData(19, 0, null)] // the 20th actor may be a human
+    [InlineData(10, 9, null)]
+    [InlineData(1, 19, HumanCoexistence.SceneFull)]
+    [InlineData(20, 0, HumanCoexistence.SceneFull)] // the 21st place is refused, whatever the mix
+    [InlineData(10, 10, HumanCoexistence.SceneFull)]
+    public void AHumanPlaceIsRefusedOnlyForAFullSceneInAnyMix(int humans, int creatures, string? expected)
     {
         Assert.Equal(expected, HumanCoexistence.HumanPlaceRefusal(humans, creatures));
     }
 
     [Theory]
     [InlineData(0, 0, null)]
-    [InlineData(0, 8, null)] // no human here: the existing rules decide, as before
+    [InlineData(0, 20, null)] // no human here: the existing rules decide, as before
     [InlineData(1, 0, null)]
-    [InlineData(1, 6, null)]
-    [InlineData(1, 7, HumanCoexistence.SceneFull)]
-    [InlineData(1, 8, HumanCoexistence.SceneFull)]
+    [InlineData(1, 18, null)]
+    [InlineData(1, 19, HumanCoexistence.SceneFull)]
+    [InlineData(1, 20, HumanCoexistence.SceneFull)]
+    [InlineData(19, 0, null)]
+    [InlineData(20, 0, HumanCoexistence.SceneFull)]
+    [InlineData(5, 15, HumanCoexistence.SceneFull)]
     public void ACreaturePlaceBesideAHumanIsRefusedOnlyWhenTheSharedLimitIsFull(int humans, int creatures, string? expected)
     {
         Assert.Equal(expected, HumanCoexistence.CreaturePlaceRefusal(humans, creatures));
@@ -370,7 +377,7 @@ public sealed class HumanActorsIntegrationTests : IDisposable
     [InlineData(HumanCoexistence.HumanTracking.Started, false, 0, 0, 0)] // spawned, then confirmed deleted before the record clears
     [InlineData(HumanCoexistence.HumanTracking.Pending, false, 0, 1, 2)] // a new human pending beside an unresolved object
     [InlineData(HumanCoexistence.HumanTracking.None, false, 0, -1, 0)]
-    [InlineData(HumanCoexistence.HumanTracking.None, false, 0, int.MaxValue, 8)]
+    [InlineData(HumanCoexistence.HumanTracking.None, false, 0, int.MaxValue, 20)]
     public void AHumanHoldsOnePlaceFromTheMomentItIsFollowedAndUnresolvedObjectsKeepTheirs(
         HumanCoexistence.HumanTracking tracking, bool prepared, int baselineLive, int unresolved, int expected)
     {
@@ -410,9 +417,9 @@ public sealed class HumanActorsIntegrationTests : IDisposable
 
     [Theory]
     [InlineData(0, null)]
-    [InlineData(7, null)] // seven creatures: the human takes the eighth place
-    [InlineData(8, HumanCoexistence.SceneFull)]
-    [InlineData(9, HumanCoexistence.SceneFull)]
+    [InlineData(19, null)] // nineteen creatures: the human takes the twentieth place
+    [InlineData(20, HumanCoexistence.SceneFull)]
+    [InlineData(21, HumanCoexistence.SceneFull)]
     [InlineData(-1, HumanCoexistence.SceneFull)]
     public void ANewHumanWaitsOnlyWhileCreaturesHoldEveryPlace(int creaturePlaces, string? expected)
     {
@@ -420,22 +427,44 @@ public sealed class HumanActorsIntegrationTests : IDisposable
     }
 
     [Theory]
-    [InlineData(7, 0, null)]
-    [InlineData(7, 1, HumanCoexistence.SceneFull)] // the human host's own unresolved object holds the eighth place
-    [InlineData(6, 1, null)]
-    [InlineData(0, 8, HumanCoexistence.SceneFull)]
+    [InlineData(19, 0, null)]
+    [InlineData(19, 1, HumanCoexistence.SceneFull)] // the human host's own place or unresolved object holds the twentieth place
+    [InlineData(18, 1, null)]
+    [InlineData(0, 19, null)] // C20: nineteen humans admitted, the twentieth may follow
+    [InlineData(0, 20, HumanCoexistence.SceneFull)] // twenty humans: the 21st waits
+    [InlineData(10, 10, HumanCoexistence.SceneFull)]
     [InlineData(0, -1, HumanCoexistence.SceneFull)]
     [InlineData(int.MaxValue, int.MaxValue, HumanCoexistence.SceneFull)]
-    public void ANewHumanCountsItsHostsUnresolvedObjects(int creaturePlaces, int humanUnresolved, string? expected)
+    public void ANewHumanCountsEveryHumanPlaceOfItsHost(int creaturePlaces, int humanPlaces, string? expected)
     {
-        Assert.Equal(expected, HumanCoexistence.HumanAdmissionRefusal(creaturePlaces, humanUnresolved));
+        Assert.Equal(expected, HumanCoexistence.HumanAdmissionRefusal(creaturePlaces, humanPlaces));
+    }
+
+    [Fact]
+    public void TheLedgerSumsEachPipelinesOwnPlacesUpToTheLimit()
+    {
+        // C20: each pipeline counts one place from admission (pending, prepared or held) plus its own unresolved objects.
+        var pipelines = new[]
+        {
+            new HumanPipelinePlaces(HumanCoexistence.HumanTracking.Pending, false, 0, 0), // fetching
+            new HumanPipelinePlaces(HumanCoexistence.HumanTracking.Pending, true, 0, 0), // prepared
+            new HumanPipelinePlaces(HumanCoexistence.HumanTracking.Started, false, 1, 0), // drawn
+            new HumanPipelinePlaces(HumanCoexistence.HumanTracking.None, false, 0, 1), // gone, deletion unconfirmed: still reserved
+            new HumanPipelinePlaces(HumanCoexistence.HumanTracking.Started, false, 0, 0), // confirmed deletion: freed
+        };
+        Assert.Equal(4, HumanCoexistence.HumanPlaces(pipelines));
+        Assert.Equal(0, HumanCoexistence.HumanPlaces([]));
+        var twenty = Enumerable.Repeat(new HumanPipelinePlaces(HumanCoexistence.HumanTracking.Started, false, 1, 0), 20).ToArray();
+        Assert.Equal(20, HumanCoexistence.HumanPlaces(twenty));
+        Assert.Equal(HumanCoexistence.SceneFull, HumanCoexistence.HumanAdmissionRefusal(0, HumanCoexistence.HumanPlaces(twenty)));
+        Assert.Equal(20, HumanCoexistence.HumanPlaces(twenty.Append(new(HumanCoexistence.HumanTracking.None, false, 0, int.MaxValue))));
     }
 
     [Fact]
     public void TheFullSceneTextIsTheExistingActorLimitText()
     {
         Assert.Equal(ActorLocalObjectHost.LimitReason, HumanCoexistence.SceneFull);
-        Assert.Equal(8, ActorCapacityPolicy.ActiveMaximumActorsPerScene);
+        Assert.Equal(20, ActorCapacityPolicy.ActiveMaximumActorsPerScene);
     }
 
     private static HumanActorState Human(RscUserId owner, RscSceneId? scene, float yaw = 0f, int revision = 1, Guid? id = null) =>
@@ -489,7 +518,7 @@ public sealed class HumanActorsIntegrationTests : IDisposable
         var visible = HumanHostStatus.Build(Inputs(target: First, followed: First, started: true, phase: HumanActorPhase.Visible));
         Assert.Equal(HumanHostStatusKind.Visible, visible.Find(First)!.Kind);
         Assert.Equal("Visible on this client.", HumanHostStatus.Notice(visible.Find(First)));
-        // Only one human is drawn per scene: the other waits, with the host's reason.
+        // The single-pipeline inputs (no pipeline map) keep their report: the other waits, with the host's reason.
         Assert.Equal(new HumanHostObjectStatus(Second, HumanHostStatusKind.Waiting, HumanHostStatus.AnotherFirst), visible.Find(Second));
 
         // A STOP latched on the drawn human is reported at once (before the next tick ends it).

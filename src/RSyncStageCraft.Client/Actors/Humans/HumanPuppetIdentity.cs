@@ -25,7 +25,7 @@ public static class HumanPuppetName
 
     /// <summary>
     /// A fresh name whose surname initial is not in <paramref name="initialsInUse"/>.
-    /// Throws when all 26 initials are in use (never within the eight-actor total).
+    /// Throws when all 26 initials are in use (never within the 20-actor total, C20).
     /// </summary>
     public static string Create(IReadOnlySet<char> initialsInUse)
     {

@@ -13,24 +13,19 @@ namespace RSyncStageCraft.Core.Actors.Humans;
 /// <summary>
 /// I1: the client-side coexistence checks. They only save a request and
 /// show a reason; the server's serialized refusals are authoritative.
-/// Coexistence: one human may share a scene with creatures, furniture and
-/// lights; humans and creatures together hold at most
+/// Coexistence (C20): humans share a scene with creatures, furniture and
+/// lights, in any mix and with no separate human cap; humans and creatures
+/// together hold at most
 /// <see cref="ActorCapacityPolicy.ActiveMaximumActorsPerScene"/> places.
 /// </summary>
 public static class HumanCoexistence
 {
-    public const string HumanAlreadyHere = "A human actor is already in this scene (at most 1 per scene).";
-
     /// <summary>The existing actor-limit text, for a scene whose actor places are all taken.</summary>
     public const string SceneFull = ActorLocalObjectHost.LimitReason;
 
-    /// <summary>Why a human place is refused here before anything is sent; null when it may be sent.</summary>
-    public static string? HumanPlaceRefusal(int humansHere, int creaturesHere)
-    {
-        if (humansHere >= HumanActorLimits.MaximumHumansPerScene)
-            return HumanAlreadyHere;
-        return Full(humansHere, creaturesHere) ? SceneFull : null;
-    }
+    /// <summary>Why a human place is refused here before anything is sent; null when it may be sent. C20: only a full scene is.</summary>
+    public static string? HumanPlaceRefusal(int humansHere, int creaturesHere) =>
+        Full(humansHere, creaturesHere) ? SceneFull : null;
 
     /// <summary>
     /// Why a creature place is refused here before anything is sent; null when
@@ -41,7 +36,8 @@ public static class HumanCoexistence
         humansHere > 0 && Full(humansHere, creaturesHere) ? SceneFull : null;
 
     /// <summary>
-    /// Coexistence (C1 r2): how the shared human host tracks its one human.
+    /// Coexistence (C1 r2): how the shared human host tracks one human (C20:
+    /// each human pipeline has its own tracking state).
     /// <see cref="Pending"/>: followed but not yet spawned (fetching or
     /// preparing, its allocation pending). <see cref="Started"/>: spawned; after
     /// a successful spawn its actor is represented only by the baseline, live or
@@ -76,6 +72,23 @@ public static class HumanCoexistence
         Math.Clamp(unresolved, 0, ActorCapacityPolicy.ActiveMaximumActorsPerScene);
 
     /// <summary>
+    /// C20, the client admission ledger's human side: the sum of each human
+    /// pipeline's places by <see cref="HumanPlaces"/> (one from admission while
+    /// pending, prepared or held by its baseline, plus its own unresolved
+    /// objects), bounded by the actor limit. Each pipeline counts only its own
+    /// baseline's evidence, so no failure is attributed to another human or
+    /// counted twice.
+    /// </summary>
+    public static int HumanPlaces(IEnumerable<HumanPipelinePlaces> pipelines)
+    {
+        ArgumentNullException.ThrowIfNull(pipelines);
+        long total = 0;
+        foreach (var pipeline in pipelines)
+            total += HumanPlaces(pipeline.Tracking, pipeline.Prepared, pipeline.BaselineLive, pipeline.Unresolved);
+        return (int)Math.Min(total, ActorCapacityPolicy.ActiveMaximumActorsPerScene);
+    }
+
+    /// <summary>
     /// Coexistence: whether the human host's places dropped, so a creature
     /// refused for the limit may be tried again. Only an actual drop is: an
     /// unconfirmed deletion keeps its place and announces nothing.
@@ -92,16 +105,22 @@ public static class HumanCoexistence
     /// <summary>
     /// Coexistence: why a new human waits, given the creature host's current
     /// places (its owned actors plus its unresolved objects, the same count it
-    /// admits against) and the human host's own unresolved objects; null when
-    /// a place is free. An unusable count waits.
+    /// admits against) and the human host's places (C20: every pipeline's
+    /// places by <see cref="HumanPlaces(IEnumerable{HumanPipelinePlaces})"/>,
+    /// which include its unresolved objects); null when a place is free. An
+    /// unusable count waits. Admission is checked once: an admitted human keeps
+    /// its place and is never evicted.
     /// </summary>
-    public static string? HumanAdmissionRefusal(int creaturePlaces, int humanUnresolved = 0) =>
-        creaturePlaces < 0 || humanUnresolved < 0 ||
-        (long)creaturePlaces + humanUnresolved >= ActorCapacityPolicy.ActiveMaximumActorsPerScene ? SceneFull : null;
+    public static string? HumanAdmissionRefusal(int creaturePlaces, int humanPlaces = 0) =>
+        creaturePlaces < 0 || humanPlaces < 0 ||
+        (long)creaturePlaces + humanPlaces >= ActorCapacityPolicy.ActiveMaximumActorsPerScene ? SceneFull : null;
 
     private static bool Full(int humansHere, int creaturesHere) =>
         (long)Math.Max(0, humansHere) + Math.Max(0, creaturesHere) >= ActorCapacityPolicy.ActiveMaximumActorsPerScene;
 }
+
+/// <summary>C20: one human pipeline's tracking state, as the admission ledger counts it.</summary>
+public readonly record struct HumanPipelinePlaces(HumanCoexistence.HumanTracking Tracking, bool Prepared, int BaselineLive, int Unresolved);
 
 /// <summary>I1: the shared humans of one scene, and who may edit them.</summary>
 public static class HumanActorsHere
@@ -188,7 +207,15 @@ public sealed record HumanHostStatusInputs(
     bool CleanupPending,
     string? LoadRefusal = null,
     int RetainedHolds = 0,
-    IReadOnlyList<string>? BundlesHere = null);
+    IReadOnlyList<string>? BundlesHere = null,
+    IReadOnlyDictionary<RscObjectId, HumanPipelineStatus>? Pipelines = null,
+    IReadOnlyDictionary<RscObjectId, string>? Waiting = null);
+
+/// <summary>
+/// C20: one human pipeline's own state at the end of a tick: whether its
+/// actor was spawned, its baseline's phase and that baseline's latched STOP.
+/// </summary>
+public readonly record struct HumanPipelineStatus(bool Started, HumanActorPhase Phase, string? Stop);
 
 /// <summary>
 /// I1 r1: the host's lasting conditions under which no human can be drawn on
@@ -246,6 +273,9 @@ public static class HumanHostStatus
     public const string AnotherFirst = "another shared human in this scene is drawn first";
     public const string CleanupFinishing = "the previous shared human's cleanup is finishing";
     public const string AboutToPrepare = "it is about to be prepared";
+
+    /// <summary>C20: a desired human not yet admitted, while every actor place is taken or an earlier human is admitted first.</summary>
+    public const string WaitingForPlace = "it waits for a free actor place, in object-id order";
     public const string NoStatus = "Waiting for this client's human host status.";
     public const string HostUnavailable = "Human actors are not drawn on this client: the human host is unavailable.";
 
@@ -261,6 +291,8 @@ public static class HumanHostStatus
 
     private static HumanHostObjectStatus Of(HumanHostStatusInputs inputs, RscObjectId id)
     {
+        if (inputs.Pipelines is { } pipelines)
+            return OfPipeline(inputs, pipelines, id);
         if (inputs.Followed == id)
         {
             // A STOP latched on the drawn human is reported at once, before the host's next tick ends it.
@@ -281,6 +313,34 @@ public static class HumanHostStatus
         if (inputs.Target != id)
             return new(id, HumanHostStatusKind.Waiting, AnotherFirst);
         return new(id, HumanHostStatusKind.Waiting, inputs.CleanupPending ? CleanupFinishing : AboutToPrepare);
+    }
+
+    /// <summary>
+    /// C20: the multi-human host's status of one desired human, from its own
+    /// pipeline only: a pipeline's STOP is reported for that human alone.
+    /// </summary>
+    private static HumanHostObjectStatus OfPipeline(HumanHostStatusInputs inputs, IReadOnlyDictionary<RscObjectId, HumanPipelineStatus> pipelines,
+        RscObjectId id)
+    {
+        if (pipelines.TryGetValue(id, out var pipeline))
+        {
+            if (pipeline.Started && pipeline.Stop is { } latched)
+                return new(id, HumanHostStatusKind.Stopped, latched);
+            if (!pipeline.Started)
+                return new(id, HumanHostStatusKind.Preparing, null);
+            return new(id, pipeline.Phase == HumanActorPhase.Visible ? HumanHostStatusKind.Visible : HumanHostStatusKind.Confirming, null);
+        }
+        if (inputs.Refused.TryGetValue(id, out var refusal))
+            return refusal.StartsWith(StoppedPrefix, StringComparison.Ordinal)
+                ? new(id, HumanHostStatusKind.Stopped, refusal[StoppedPrefix.Length..])
+                : new(id, HumanHostStatusKind.Waiting, refusal);
+        if (inputs.SceneExit is { } exit)
+            return inputs.Removed.TryGetValue(id, out var removed)
+                ? new(id, HumanHostStatusKind.Removed, removed)
+                : new(id, HumanHostStatusKind.Waiting, exit);
+        if (inputs.Waiting?.TryGetValue(id, out var waiting) == true)
+            return new(id, HumanHostStatusKind.Waiting, waiting);
+        return new(id, HumanHostStatusKind.Waiting, AboutToPrepare);
     }
 
     /// <summary>

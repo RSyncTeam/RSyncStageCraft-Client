@@ -434,6 +434,44 @@ public sealed class HumanActorBaseline
     /// <summary>Test seam: where names come from (production: <see cref="HumanPuppetName.Create"/>).</summary>
     internal Func<IReadOnlySet<char>, string> NameSource { get; set; } = HumanPuppetName.Create;
 
+    /// <summary>
+    /// C20: the surname initials other live puppets of the same host already
+    /// carry, passed to <see cref="NameSource"/> so that puppets sharing a run
+    /// stay distinguishable in Glamourer's shortened log form. Null: none (HV-1
+    /// to HV-6 before C20). Every guarantee of a distinct identity still comes
+    /// from the collision scan and the checks, never from the name.
+    /// </summary>
+    public Func<IReadOnlySet<char>>? InitialsInUse { get; set; }
+
+    /// <summary>
+    /// C20 (design r2, 4.3): the shared token. When set, each scheduled
+    /// progress step (the Penumbra apply and each of its split steps, the first
+    /// draw, the first-draw probe and rebuild, the redraw, the Glamourer apply,
+    /// the Customize+ apply and the show) runs only when the gate grants it.
+    /// While a step is queued the actor's update count does not advance, so no
+    /// phase deadline counts queued updates; the ownership checks and every
+    /// read-only wait still run on every update, and a check that fails acts
+    /// within that update, never waiting for a token. Null: every step at once,
+    /// exactly as before C20.
+    /// </summary>
+    public IHumanActorStepGate? StepGate { get; set; }
+
+    /// <summary>
+    /// C20 (owner, 2026-11-22, from Codex's Penumbra identity review): before
+    /// each split Penumbra step (the collection, the mod and the non-forced
+    /// assignment) HV-3's identity checks are made again (ownership, the name
+    /// and the player's kind read back, the W-3 home world, Penumbra parent −1,
+    /// and no other object carrying the actor's name, ignoring case), and
+    /// ownership is checked again after the provider call. Penumbra derives a
+    /// player's identity from its full name and home world, so a duplicate is
+    /// refused before the assignment as well as by Penumbra's own non-forced
+    /// refusal. False: the split steps as before C20.
+    /// </summary>
+    public bool RecheckIdentityAroundAssignment { get; set; }
+
+    /// <summary>C20: updates on which a scheduled step waited for the token (the clock did not advance).</summary>
+    public int QueuedUpdates { get; private set; }
+
     public const string Prefix = "RSC HV-1 ";
 
     public HumanActorPhase Phase => actor?.Phase ?? HumanActorPhase.None;
@@ -744,6 +782,8 @@ public sealed class HumanActorBaseline
                 }
                 if (!current.ApplyStarted)
                 {
+                    if (!Granted(current))
+                        break;
                     current.ApplyStarted = true;
                     current.ApplyUpdate = current.Updates;
                     if (!ApplyPenumbra(current, beforeFirstDraw: true))
@@ -752,7 +792,21 @@ public sealed class HumanActorBaseline
                         AssignedBeforeDraw(current);
                     break;
                 }
-                if (penumbra!.Advance(out var assignedFirst) is { } refusedFirst)
+                if (!Granted(current))
+                    break;
+                // C20: the identity again before each split step, and ownership again after its provider call.
+                if (RecheckIdentityAroundAssignment && GlamourerChecks(current) is { } unproven)
+                {
+                    Halt("penumbra", "before the split step: " + unproven, current);
+                    break;
+                }
+                var advanced = penumbra!.Advance(out var assignedFirst);
+                if (RecheckIdentityAroundAssignment && OwnershipMismatch(current) is { } lostAtStep)
+                {
+                    Lost("after the split Penumbra step: " + lostAtStep);
+                    break;
+                }
+                if (advanced is { } refusedFirst)
                 {
                     Halt("penumbra", refusedFirst, current);
                     break;
@@ -767,6 +821,8 @@ public sealed class HumanActorBaseline
                 var readyFrom = current.AssignedBeforeDraw ? current.AssignedUpdate : 0;
                 if (current.Updates >= FirstReadyCheck && backend.IsReadyToDraw(current.Address))
                 {
+                    if (!Granted(current))
+                        break;
                     if (current.AssignedBeforeDraw && !ReadyForFirstDraw(current))
                         break;
                     backend.SetAlpha(current.Address, 0f);
@@ -790,6 +846,8 @@ public sealed class HumanActorBaseline
                         // G8 r1: the explicit already-assigned path. Penumbra is never applied a second time.
                         if (current.AssignedBeforeDraw)
                         {
+                            if (!Granted(current))
+                                break;
                             AfterFirstDraw(current);
                             break;
                         }
@@ -823,6 +881,8 @@ public sealed class HumanActorBaseline
                     current.Released = true;
                 if (current.Released && current.Updates - current.UndrawUpdate >= FirstReadyCheck && backend.IsReadyToDraw(current.Address))
                 {
+                    if (!Granted(current))
+                        break;
                     backend.SetAlpha(current.Address, 0f);
                     backend.EnableDraw(current.Address);
                     current.RebuildUpdate = current.Updates;
@@ -881,6 +941,8 @@ public sealed class HumanActorBaseline
                 }
                 break;
             case HumanActorPhase.Dressing:
+                if (!Granted(current))
+                    break;
                 // HV-5: the entry's state, once, still at alpha 0.
                 current.GlamourerTried = true;
                 // The lock and its confirmation: the checks are made again before each provider call after the apply.
@@ -1226,6 +1288,8 @@ public sealed class HumanActorBaseline
         }
         if (!current.CustomizePlusTried)
         {
+            if (!Granted(current))
+                return;
             // D14: HV-4's fixed profile, a regression check only; or M3: the entry's own profile. Still at alpha 0.
             current.CustomizePlusTried = true;
             if (customizePlus!.Apply(current.GlobalIndex, CustomizePlusChecks(current), current.Plan?.Profile, () => CustomizePlusChecks(current)) is { } refusedProfile)
@@ -1233,6 +1297,8 @@ public sealed class HumanActorBaseline
                     ? refusedProfile[CustomizePlusPrefix.Length..] : refusedProfile, current);
             return;
         }
+        if (!Granted(current))
+            return;
         Show(current);
     }
 
@@ -1505,7 +1571,7 @@ public sealed class HumanActorBaseline
     {
         for (var attempt = 0; attempt < NameAttempts; attempt++)
         {
-            var name = NameSource(new HashSet<char>());
+            var name = NameSource(Initials());
             if (!HumanPuppetName.IsWellFormed(name))
                 throw new InvalidOperationException("the name source returned a name outside P2");
             if (!Carried(name))
@@ -1513,6 +1579,38 @@ public sealed class HumanActorBaseline
         }
         return null;
     }
+
+    /// <summary>C20: the other live puppets' surname initials, when every initial is not yet taken; otherwise none.</summary>
+    private IReadOnlySet<char> Initials()
+    {
+        try
+        {
+            if (InitialsInUse?.Invoke() is { Count: < 26 } used)
+                return used;
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+        }
+        return new HashSet<char>();
+    }
+
+    /// <summary>
+    /// C20, one scheduled progress step: true when there is no gate or the
+    /// gate grants it now. Otherwise this update's count is taken back, so
+    /// every clock of the actor stays frozen while it waits; the checks of
+    /// this update have already run.
+    /// </summary>
+    private bool Granted(Actor current)
+    {
+        if (StepGate is not { } gate || gate.Request(HumanStepClass.Progress))
+            return true;
+        current.Updates--;
+        QueuedUpdates++;
+        return false;
+    }
+
+    /// <summary>C20: the surname initial of the live actor, or null (no actor, or a name outside P2).</summary>
+    public char? SurnameInitial => actor is { } live && HumanPuppetName.IsWellFormed(live.Name) ? HumanPuppetName.SurnameInitial(live.Name) : null;
 
     /// <summary>The collision scan: any object in the table with the name, ignoring case and world.</summary>
     private bool Carried(string name)

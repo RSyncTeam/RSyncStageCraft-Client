@@ -125,7 +125,7 @@ internal sealed class HumanActorsSection
         if (blocked is not null)
             ImGui.TextColored(Waiting, blocked);
         else if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip($"Where you stand, facing your way. At most one human actor per scene; with creatures, at most {ActorCapacityPolicy.ActiveMaximumActorsPerScene} actors in all.");
+            ImGui.SetTooltip($"Where you stand, facing your way. Humans and creatures share at most {ActorCapacityPolicy.ActiveMaximumActorsPerScene} actors per scene, in any mix.");
     }
 
     /// <summary>

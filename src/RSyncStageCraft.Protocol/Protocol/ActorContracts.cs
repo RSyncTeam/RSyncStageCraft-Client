@@ -43,8 +43,12 @@ public static class ActorLimits
 /// limit and the UI all read it; nothing duplicates the numbers. It is not a
 /// setting: server and plugin ship from the same commit, so they always agree.
 /// Raising <see cref="ActiveMaximumActorsPerScene"/> needs no protocol-format
-/// change; whether to raise it is a post-release decision, and it
-/// stays 8 for the initial release.
+/// change. C20: 20 actors per scene for the initial release, shared by
+/// humans, monsters and demihumans in any mix, with no separate human cap.
+/// Protocol 7 is kept: a protocol-7 build from before C20 is behaviourally
+/// incompatible with this limit (it draws at most 8 actors and one human),
+/// so both clients and the server are updated together and older builds
+/// are retired.
 /// </summary>
 public static class ActorCapacityPolicy
 {
@@ -52,10 +56,11 @@ public static class ActorCapacityPolicy
     public const int AbsoluteMaximumActorsPerScene = 30;
 
     /// <summary>
-    /// Operational limit: the server refuses more actors
-    /// in one scene, and a client draws at most this many RSC actors at once.
+    /// Operational limit (C20): the server refuses more actors in one scene,
+    /// humans and base-game actors together, and a client draws at most this
+    /// many RSC actors at once.
     /// </summary>
-    public const int ActiveMaximumActorsPerScene = 8;
+    public const int ActiveMaximumActorsPerScene = 20;
 }
 
 /// <summary>
