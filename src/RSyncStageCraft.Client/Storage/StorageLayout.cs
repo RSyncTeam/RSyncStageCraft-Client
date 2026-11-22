@@ -1,0 +1,172 @@
+using RSyncStageCraft.Core.Actors.Humans;
+
+namespace RSyncStageCraft.Core.Storage;
+
+/// <summary>
+/// S1: where the appearance data lives. The default is the plugin's settings
+/// folder, as before S1: <c>hv5-catalogue</c> (saved looks) and
+/// <c>appearance-cache</c> (download cache). A chosen root holds
+/// <c>saved-looks</c> and <c>download-cache</c>. The settings, the access
+/// key, the storage records and the shared humans' journal
+/// (<c>hv6-shared</c>) always stay in the settings folder.
+/// </summary>
+public sealed class StorageLayout
+{
+    public const string DefaultCatalogueFolder = "hv5-catalogue";
+    public const string DefaultCacheFolder = "appearance-cache";
+    public const string CatalogueFolder = "saved-looks";
+    public const string CacheFolder = "download-cache";
+    public const string CommitFile = "storage-location.json";
+    public const string JournalFile = "storage-move.json";
+    public const string PendingFile = "storage-pending.json";
+    public const string CatalogueIdFile = "catalogue-id";
+    public const string TombstoneFile = "moved-away.json";
+    public const string MoveMarkerPrefix = "rsc-move-";
+    public const string ParkMarkerPrefix = "rsc-park-";
+
+    public StorageLayout(string configDirectory)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(configDirectory);
+        ConfigDirectory = Path.GetFullPath(configDirectory);
+    }
+
+    public string ConfigDirectory { get; }
+
+    public string DefaultCatalogue => Path.Combine(ConfigDirectory, DefaultCatalogueFolder);
+
+    public string DefaultCache => Path.Combine(ConfigDirectory, DefaultCacheFolder);
+
+    public string CommitPath => Path.Combine(ConfigDirectory, CommitFile);
+
+    public string JournalPath => Path.Combine(ConfigDirectory, JournalFile);
+
+    public string PendingPath => Path.Combine(ConfigDirectory, PendingFile);
+
+    /// <summary>The saved looks' folder for a root (null: the default).</summary>
+    public string Catalogue(string? root) => root is null ? DefaultCatalogue : Path.Combine(root, CatalogueFolder);
+
+    /// <summary>The download cache's folder for a root (null: the default).</summary>
+    public string Cache(string? root) => root is null ? DefaultCache : Path.Combine(root, CacheFolder);
+
+    /// <summary>The copy being built: <c>&lt;parent of destination&gt;/.rsc-move-&lt;id&gt;/&lt;destination name&gt;</c>.</summary>
+    public static string Staging(string destination, string moveId) =>
+        Path.Combine(StagingParent(destination, moveId), Path.GetFileName(destination));
+
+    public static string StagingParent(string destination, string moveId) =>
+        Path.Combine(Parent(destination), ".rsc-move-" + moveId);
+
+    /// <summary>Where an uncommitted copy found at the destination is set aside.</summary>
+    public static string Abandoned(string destination, string moveId) =>
+        Path.Combine(Parent(destination), ".rsc-abandoned-" + moveId);
+
+    /// <summary>Where an old, tombstoned default copy is parked when returning to the default.</summary>
+    public string Parked(string moveId) => Path.Combine(ConfigDirectory, DefaultCatalogueFolder + ".previous-" + moveId);
+
+    public static string MoveMarker(string catalogue, string moveId) => Path.Combine(catalogue, MoveMarkerPrefix + moveId);
+
+    public static string ParkMarker(string catalogue, string moveId) => Path.Combine(catalogue, ParkMarkerPrefix + moveId);
+
+    /// <summary>The shared humans' retention journal folder (never moved).</summary>
+    public string SharedRoot(string holdFolder) => Path.Combine(ConfigDirectory, holdFolder);
+
+    /// <summary>Two roots are the same location (null is the default). Windows paths: case is ignored.</summary>
+    public static bool SameRoot(string? left, string? right) =>
+        left is null || right is null
+            ? left is null && right is null
+            : string.Equals(Normalize(left), Normalize(right), StringComparison.OrdinalIgnoreCase);
+
+    internal static string Normalize(string path) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+
+    private static string Parent(string folder) =>
+        Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(folder)) ?? throw new IOException("A storage folder has no parent.");
+}
+
+/// <summary>
+/// S1: the copy worker's lease, held from before any parking or copying until
+/// the whole worker has exited, so a reload in the same game process never
+/// overlaps it. The value is <c>rsc-move-1 &lt;move id&gt; &lt;process id&gt; &lt;start&gt; running</c>.
+/// </summary>
+public interface IStorageMoveLease
+{
+    string? Read();
+
+    void Write(string? value);
+}
+
+/// <summary>
+/// S1: the lease as an environment variable of the game process only (like
+/// <c>RSC_HV5_RETAINED</c>); it is never written to the user or system
+/// environment, outlives a plugin unload and reload in that process, and ends with it.
+/// </summary>
+public sealed class ProcessStorageMoveLease : IStorageMoveLease
+{
+    public const string Variable = "RSC_STORAGE_MOVE";
+
+    public string? Read() => Environment.GetEnvironmentVariable(Variable, EnvironmentVariableTarget.Process);
+
+    public void Write(string? value) => Environment.SetEnvironmentVariable(Variable, value, EnvironmentVariableTarget.Process);
+}
+
+/// <summary>S1: reading and holding the lease.</summary>
+public static class StorageMoveLease
+{
+    private const string Format = "rsc-move-1";
+
+    public static string Value(string moveId, HumanCatalogueProcess process) =>
+        $"{Format} {moveId} {process.Id} {process.StartTicksUtc} running";
+
+    /// <summary>
+    /// True when a worker of this game process may still be running: the
+    /// lease names this process, or it cannot be read (fail closed).
+    /// <paramref name="moveId"/> is the move it names, when it can be read.
+    /// </summary>
+    public static bool HeldByThisProcess(IStorageMoveLease lease, HumanCatalogueProcess process, out string? moveId)
+    {
+        ArgumentNullException.ThrowIfNull(lease);
+        moveId = null;
+        string? value;
+        try
+        {
+            value = lease.Read();
+        }
+        catch (Exception exception) when (exception is ArgumentException or System.Security.SecurityException)
+        {
+            return true;
+        }
+        if (value is null)
+            return false;
+        var parts = value.Split(' ');
+        if (parts.Length != 5 || parts[0] != Format || !StorageFiles.IsId(parts[1]) || !int.TryParse(parts[2], out var id) ||
+            !long.TryParse(parts[3], out var start) || parts[4] != "running")
+            return true;
+        moveId = parts[1];
+        return id == process.Id && start == process.StartTicksUtc;
+    }
+
+    /// <summary>Sets the lease; true only when it now reads back as set.</summary>
+    internal static bool TryTake(IStorageMoveLease lease, string value)
+    {
+        try
+        {
+            lease.Write(value);
+            return lease.Read() == value;
+        }
+        catch (Exception exception) when (exception is ArgumentException or System.Security.SecurityException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Clears the lease only if it is still this worker's.</summary>
+    internal static void Release(IStorageMoveLease lease, string value)
+    {
+        try
+        {
+            if (lease.Read() == value)
+                lease.Write(null);
+        }
+        catch (Exception exception) when (exception is ArgumentException or System.Security.SecurityException)
+        {
+        }
+    }
+}

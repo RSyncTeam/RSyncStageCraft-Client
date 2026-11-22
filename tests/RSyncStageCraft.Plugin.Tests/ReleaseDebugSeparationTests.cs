@@ -1252,6 +1252,7 @@ public sealed class ReleaseDebugSeparationTests
     public void StorageOnlyShowsAndOpensFoldersAndAFolderMoveIsTheOnlyNewServerEdit()
     {
         // T-1: Settings, Storage shows locations and use and opens a folder; it moves, copies, deletes, trims or writes nothing.
+        // S1: its one write is the pending choice, through StorageLocationRun's Choose and Withdraw (checked below).
         static bool InStorage(MethodName caller) => caller.Type.StartsWith("RSyncStageCraft.Ui.StorageSection", StringComparison.Ordinal);
         Assert.True(Plugin.HasType("RSyncStageCraft.Ui.StorageSection"));
         var calls = Plugin.CalledBy(InStorage).ToArray();
@@ -1271,6 +1272,28 @@ public sealed class ReleaseDebugSeparationTests
         Assert.All(edits, caller => Assert.True(caller.Type.StartsWith("RSyncStageCraft.Ui.AppearanceWindow", StringComparison.Ordinal) &&
             (caller.Name.Contains("<DrawOwnEntry>", StringComparison.Ordinal) || caller.Name.Contains("<DrawMove>", StringComparison.Ordinal)), caller.ToString()));
         Assert.Contains(edits, caller => caller.Name.Contains("<DrawMove>", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void AStorageMoveStartsOnlyAtLoadAndSettingsOnlyRecordsAPendingChoice()
+    {
+        // S1: the location is resolved, and a move's worker begun, only while the connection is composed at load.
+        var load = new[] { new MethodName("RSyncStageCraft.StorageLocationRun", ".ctor") };
+        Assert.Equal(load, Plugin.ReferenceCallers(target =>
+            target.Type == "RSyncStageCraft.Core.Storage.StorageStartupResolver" && target.Name == "Resolve").Distinct().ToArray());
+        Assert.Equal(load, Plugin.ReferenceCallers(target =>
+            target.Type == "RSyncStageCraft.Core.Storage.StorageMoveWorker" && target.Name == "Begin").Distinct().ToArray());
+        Assert.Equal(new[] { new MethodName("RSyncStageCraft.PluginConnection", ".ctor") }, Plugin.ReferenceCallers(target =>
+            target.Type == "RSyncStageCraft.StorageLocationRun" && target.Name == ".ctor").Distinct().ToArray());
+        // The pending choice is written and withdrawn only through StorageLocationRun, which Settings, Storage calls.
+        Assert.Equal(new[] { new MethodName("RSyncStageCraft.StorageLocationRun", "Choose") }, Plugin.ReferenceCallers(target =>
+            target.Type == "RSyncStageCraft.Core.Storage.StoragePending" && target.Name == "Choose").Distinct().ToArray());
+        Assert.Equal(new[] { new MethodName("RSyncStageCraft.StorageLocationRun", "Withdraw") }, Plugin.ReferenceCallers(target =>
+            target.Type == "RSyncStageCraft.Core.Storage.StoragePending" && target.Name == "Withdraw").Distinct().ToArray());
+        var fromStorage = Plugin.CalledBy(caller => caller.Type.StartsWith("RSyncStageCraft.Ui.StorageSection", StringComparison.Ordinal))
+            .Where(target => target.Type == "RSyncStageCraft.StorageLocationRun").Select(target => target.Name).Distinct().ToArray();
+        Assert.Contains("Choose", fromStorage);
+        Assert.All(fromStorage, name => Assert.True(name is "Choose" or "Withdraw" || name.StartsWith("get_", StringComparison.Ordinal), name));
     }
 
     [Theory]

@@ -55,7 +55,8 @@ internal sealed class HumanCatalogueRun
 {
     internal const string LogPrefix = "RSC HV-5 ";
 
-    internal const string CatalogueFolder = "hv5-catalogue";
+    // S1: the default location's folder; the location in use is chosen at load (StorageLocationRun) and passed in.
+    internal const string CatalogueFolder = Core.Storage.StorageLayout.DefaultCatalogueFolder;
 
     private static readonly TimeSpan UnloadWait = TimeSpan.FromSeconds(5);
 
@@ -90,7 +91,7 @@ internal sealed class HumanCatalogueRun
 
     internal AppearanceDebugState Debug { get; } = new();
 
-    /// <summary>T-1: the saved looks' folder on this PC, for Settings, Storage (shown only; nothing is read here).</summary>
+    /// <summary>T-1: the saved looks' folder on this PC, for Settings, Storage (shown only; nothing is read here). S1: the location this load resolved.</summary>
     internal string CatalogueRoot => catalogueRoot;
 
     internal HumanCatalogueRun(
@@ -102,6 +103,7 @@ internal sealed class HumanCatalogueRun
         IDataManager data,
         IPlayerState playerState,
         string configDirectory,
+        string catalogueRoot,
         Func<int> creaturePlaces,
         Action<string> log,
         HumanSharedServices? sharedServices = null)
@@ -115,7 +117,9 @@ internal sealed class HumanCatalogueRun
         ArgumentNullException.ThrowIfNull(log);
         this.log = line => { Debug.Record(line); log(line); };
         ArgumentException.ThrowIfNullOrWhiteSpace(configDirectory);
-        catalogueRoot = Path.Combine(configDirectory, CatalogueFolder);
+        // S1: the saved looks' folder this load resolved; the shared humans' journal stays in the settings folder.
+        ArgumentException.ThrowIfNullOrWhiteSpace(catalogueRoot);
+        this.catalogueRoot = Path.GetFullPath(catalogueRoot);
         var process = CurrentProcess();
         // Amendment 1 §3: holds kept by an earlier load of this game process refuse spawn and capture until the game restarts.
         // Item 7: the same-process marker refuses on its own, so a reload is refused even when both journal writes failed.
@@ -598,8 +602,8 @@ internal sealed class HumanCatalogueRun
     private HumanCatalogueVersions CurrentVersions() =>
         new(DalamudGameVersion.Read(), LoadedVersion("Penumbra"), LoadedVersion("Glamourer"), LoadedVersion("CustomizePlus"));
 
-    /// <summary>The game process: its id and start time, for the retention journal.</summary>
-    private static HumanCatalogueProcess CurrentProcess()
+    /// <summary>The game process: its id and start time, for the retention journal (and S1's storage move lease).</summary>
+    internal static HumanCatalogueProcess CurrentProcess()
     {
         using var process = Process.GetCurrentProcess();
         return new HumanCatalogueProcess(process.Id, process.StartTime.ToUniversalTime().Ticks);

@@ -13,6 +13,7 @@ using RSyncStageCraft.Core.Location;
 using RSyncStageCraft.Core.Protocol;
 using RSyncStageCraft.Core.Receiver.Ports;
 using RSyncStageCraft.Core.Actors.Humans;
+using RSyncStageCraft.Core.Storage;
 
 namespace RSyncStageCraft;
 
@@ -183,59 +184,76 @@ internal sealed class PluginConnection
         // If the disposable cache folder cannot be prepared, only appearances
         // are unavailable; the rest of the plugin loads.
         humanHost = new UnavailableHumanActorHost(log);
+        // S1: the appearance-data location first, before the cache, the saved looks' store or the human runner is built.
+        // Only Ready composes appearances; a move starting or an unavailable location leaves them unavailable for this load.
+        Storage = new StorageLocationRun(new StorageLayout(paths.ConfigDirectory), HumanCatalogueRun.CurrentProcess(),
+            StorageLocationRun.ForbiddenRoots(pluginInterface, paths.ConfigDirectory), log);
+        var storage = Storage.Startup;
         AppearanceBlobCache? appearanceCache = null;
         AppearanceTransferClient? appearanceTransfer = null;
-        try
+        if (storage is not { Kind: StorageStartupKind.Ready, CatalogueRoot: not null, CacheRoot: not null })
         {
-            appearanceCache = new AppearanceBlobCache(paths.AppearanceCacheDirectory);
-            appearanceTransfer = new AppearanceTransferClient(CurrentSettings, appearanceCache);
-            AppearanceCache = appearanceCache;
-            // Candidate P: the older format-1 capture is retired; the entries are listed and managed through the transfer client.
-            Appearance = new AppearanceAuthoring(appearanceTransfer);
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            appearanceCache = null;
-            appearanceTransfer = null;
             Appearance = null;
             AppearanceCache = null;
-            log("RSC appearances are unavailable: the appearance cache folder could not be prepared.");
-        }
-        // The human looks: the local catalogue's capture and list, and the shared human host and its steps (HV-6),
-        // composed inside the catalogue's run (it needs the appearance transfer and cache). Both builds; no dev-plugin condition.
-        try
-        {
-            var sharedServices = appearanceCache is not null && appearanceTransfer is not null
-                ? new HumanSharedServices(appearanceTransfer, appearanceCache, Editor, () => Service.SelfUserId, () => location.Current?.Scene,
-                    () => Service.Status.State, HumanLooks, () => Service.SessionSerial)
-                : null;
-            hv5 = new HumanCatalogueRun(pluginInterface, framework, clientState, condition, objects, data, playerState,
-                paths.ConfigDirectory,
-                // Coexistence: the shared human shares the actor limit with creatures, counted exactly as the creature host admits
-                // against it: its owned actors plus its unresolved objects (current and dropped abandoned records; never the
-                // lifetime AbandonedCount).
-                () => actors.OwnedCount + actors.UnresolvedPlaces,
-                log,
-                sharedServices);
-            if (hv5.SharedHost is { } sharedHost)
-                humanHost = sharedHost;
-            else
-                log("RSC HV-6 not composed: appearances are unavailable.");
-            // I1: the human gizmo sends only through HV-6's run.
-            if (hv5.Shared is { } sharedRun)
-            {
-                HumanGizmo = new HumanGizmoController(sharedRun.SendTransformAsync,
-                    objectId => Runtime.HumanActors.Read().Humans.FirstOrDefault(human => human.ObjectId == objectId),
-                    () => Service.SessionSerial,
-                    () => History.Generation);
-                HumanGizmo.SetMode(Ui.GizmoModes.ComposedMode);
-                HumanGizmo.Confirmed = receipt => History.Record(receipt);
-            }
-        }
-        catch (Exception exception)
-        {
             hv5 = null;
-            log($"RSC HV-5 runner not loaded ({exception.GetType().Name}).");
+            log(storage.Kind == StorageStartupKind.MoveStarting
+                ? "RSC appearances are unavailable for this load: saved looks are being moved; reload the plugin when the move has finished."
+                : "RSC appearances are unavailable for this load: the storage location is unavailable (see Settings, Storage).");
+        }
+        else
+        {
+            try
+            {
+                appearanceCache = new AppearanceBlobCache(storage.CacheRoot!);
+                appearanceTransfer = new AppearanceTransferClient(CurrentSettings, appearanceCache);
+                AppearanceCache = appearanceCache;
+                // Candidate P: the older format-1 capture is retired; the entries are listed and managed through the transfer client.
+                Appearance = new AppearanceAuthoring(appearanceTransfer);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                appearanceCache = null;
+                appearanceTransfer = null;
+                Appearance = null;
+                AppearanceCache = null;
+                log("RSC appearances are unavailable: the appearance cache folder could not be prepared.");
+            }
+            // The human looks: the local catalogue's capture and list, and the shared human host and its steps (HV-6),
+            // composed inside the catalogue's run (it needs the appearance transfer and cache). Both builds; no dev-plugin condition.
+            try
+            {
+                var sharedServices = appearanceCache is not null && appearanceTransfer is not null
+                    ? new HumanSharedServices(appearanceTransfer, appearanceCache, Editor, () => Service.SelfUserId, () => location.Current?.Scene,
+                        () => Service.Status.State, HumanLooks, () => Service.SessionSerial)
+                    : null;
+                hv5 = new HumanCatalogueRun(pluginInterface, framework, clientState, condition, objects, data, playerState,
+                    paths.ConfigDirectory, storage.CatalogueRoot!,
+                    // Coexistence: the shared human shares the actor limit with creatures, counted exactly as the creature host admits
+                    // against it: its owned actors plus its unresolved objects (current and dropped abandoned records; never the
+                    // lifetime AbandonedCount).
+                    () => actors.OwnedCount + actors.UnresolvedPlaces,
+                    log,
+                    sharedServices);
+                if (hv5.SharedHost is { } sharedHost)
+                    humanHost = sharedHost;
+                else
+                    log("RSC HV-6 not composed: appearances are unavailable.");
+                // I1: the human gizmo sends only through HV-6's run.
+                if (hv5.Shared is { } sharedRun)
+                {
+                    HumanGizmo = new HumanGizmoController(sharedRun.SendTransformAsync,
+                        objectId => Runtime.HumanActors.Read().Humans.FirstOrDefault(human => human.ObjectId == objectId),
+                        () => Service.SessionSerial,
+                        () => History.Generation);
+                    HumanGizmo.SetMode(Ui.GizmoModes.ComposedMode);
+                    HumanGizmo.Confirmed = receipt => History.Record(receipt);
+                }
+            }
+            catch (Exception exception)
+            {
+                hv5 = null;
+                log($"RSC HV-5 runner not loaded ({exception.GetType().Name}).");
+            }
         }
         framework.Update += OnFrameworkUpdate;
         location.Changed += OnLocationChanged;
@@ -284,6 +302,9 @@ internal sealed class PluginConnection
 
     /// <summary>The owner's appearance capture and catalogue.</summary>
     internal AppearanceAuthoring? Appearance { get; }
+
+    /// <summary>S1: this load's appearance-data location, its pending choice and any move worker, for Settings, Storage.</summary>
+    internal StorageLocationRun Storage { get; }
 
     /// <summary>T-1: the download cache, for Settings, Storage (its root and in-memory use only); null when it could not be prepared.</summary>
     internal AppearanceBlobCache? AppearanceCache { get; }
@@ -372,6 +393,8 @@ internal sealed class PluginConnection
     {
         // UI 3 r1: unload drops the history first; a late completion carries an older generation and is ignored.
         History.Clear();
+        // S1: a storage move worker is cancelled and waited for within its 5 s bound (appearances are not composed while one runs).
+        Storage.Shutdown();
         // The human looks' run first (its shared humans), before the framework update and the actor host stop.
         hv5?.Shutdown();
         // Protocol 7: idempotent (HV-6's host was already unloaded by HV-5's runner above); bounded like every other unload step.

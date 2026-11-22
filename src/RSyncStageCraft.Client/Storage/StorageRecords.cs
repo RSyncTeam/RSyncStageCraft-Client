@@ -1,0 +1,225 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace RSyncStageCraft.Core.Storage;
+
+/// <summary>
+/// S1: the commit record, <c>storage-location.json</c> in the plugin's
+/// settings folder. Its rename is the only commit of a storage move.
+/// <see cref="Root"/> null is the default location.
+/// </summary>
+public sealed record StorageCommitRecord(string Format, long Generation, string? Root, string CatalogueId)
+{
+    public const string CurrentFormat = "rsc-storage-1";
+}
+
+/// <summary>S1: a move's journal states, in order.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<StorageMoveState>))]
+public enum StorageMoveState
+{
+    /// <summary>Returning to the default: the old default copy is being parked.</summary>
+    Parking,
+
+    /// <summary>The old default copy was parked; copying has not started.</summary>
+    Parked,
+
+    /// <summary>The copy is being built at its staging folder.</summary>
+    Copying,
+
+    /// <summary>The copy matches the source, file by file and as the store lists it.</summary>
+    Verified,
+
+    /// <summary>The copy was renamed to the destination; not committed yet.</summary>
+    Renamed,
+
+    /// <summary>The commit record names the destination; finishing remains.</summary>
+    Committed,
+}
+
+/// <summary>S1: the folder rename a journal says is about to happen.</summary>
+public sealed record StorageMoveIntent(string From, string To);
+
+/// <summary>
+/// S1: the move journal, <c>storage-move.json</c> in the plugin's settings
+/// folder. Recovery never infers from it alone whether a rename happened: it
+/// inspects the folders the move owns.
+/// </summary>
+public sealed record StorageMoveJournal(
+    string Format,
+    string MoveId,
+    string Source,
+    string Destination,
+    string? DestinationRoot,
+    bool Park,
+    long BaseGeneration,
+    string CatalogueId,
+    int OwnerProcessId,
+    long OwnerStartTicksUtc,
+    string LoadId,
+    StorageMoveState State,
+    StorageMoveIntent? Intent)
+{
+    public const string CurrentFormat = "rsc-storage-move-1";
+}
+
+/// <summary>S1: <c>moved-away.json</c>, written into a source catalogue after its move committed. That copy is never used again.</summary>
+public sealed record StorageTombstone(string Format, string MoveId, long Generation, string? Root)
+{
+    public const string CurrentFormat = "rsc-moved-away-1";
+}
+
+/// <summary>S1: <c>storage-pending.json</c>, the owner's choice for the next load. <see cref="Root"/> null returns to the default.</summary>
+public sealed record StoragePendingChoice(string Format, string? Root)
+{
+    public const string CurrentFormat = "rsc-storage-pending-1";
+}
+
+/// <summary>How reading one record ended.</summary>
+public enum StorageReadStatus
+{
+    Absent,
+    Read,
+    Unreadable,
+}
+
+/// <summary>
+/// S1: atomic writes and fail-closed reads of the small storage records.
+/// Every write is a temporary file in the same folder, flushed, then renamed
+/// over the target. A record that is a link, too large, of another format or
+/// with an unknown field is unreadable.
+/// </summary>
+internal static class StorageFiles
+{
+    internal const int MaximumRecordBytes = 64 * 1024;
+
+    private static readonly JsonSerializerOptions Options = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
+        MaxDepth = 8,
+    };
+
+    internal static void Write<T>(string file, T value)
+    {
+        var folder = Path.GetDirectoryName(file) ?? throw new IOException("A storage record has no folder.");
+        var temporary = Path.Combine(folder, $"{Path.GetFileName(file)}.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(value, Options);
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(bytes);
+                stream.Flush(flushToDisk: true);
+            }
+            File.Move(temporary, file, overwrite: true);
+        }
+        catch
+        {
+            TryDeleteFile(temporary);
+            throw;
+        }
+    }
+
+    internal static StorageReadStatus Read<T>(string file, out T? value) where T : class
+    {
+        value = null;
+        try
+        {
+            var info = new FileInfo(file);
+            if (!info.Exists)
+                return Directory.Exists(file) ? StorageReadStatus.Unreadable : StorageReadStatus.Absent;
+            if (IsLink(info) || info.Length is 0 or > MaximumRecordBytes)
+                return StorageReadStatus.Unreadable;
+            value = JsonSerializer.Deserialize<T>(File.ReadAllBytes(file), Options);
+            return value is null ? StorageReadStatus.Unreadable : StorageReadStatus.Read;
+        }
+        catch (Exception exception) when (exception is JsonException or IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            value = null;
+            return StorageReadStatus.Unreadable;
+        }
+    }
+
+    /// <summary>The catalogue's id file: 32 lowercase hexadecimal characters.</summary>
+    internal static StorageReadStatus ReadCatalogueId(string catalogue, out string? id)
+    {
+        id = null;
+        var file = Path.Combine(catalogue, StorageLayout.CatalogueIdFile);
+        try
+        {
+            var info = new FileInfo(file);
+            if (!info.Exists)
+                return Directory.Exists(file) ? StorageReadStatus.Unreadable : StorageReadStatus.Absent;
+            if (IsLink(info) || info.Length is 0 or > 64)
+                return StorageReadStatus.Unreadable;
+            var text = File.ReadAllText(file).Trim();
+            if (!IsId(text))
+                return StorageReadStatus.Unreadable;
+            id = text;
+            return StorageReadStatus.Read;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return StorageReadStatus.Unreadable;
+        }
+    }
+
+    internal static void WriteText(string file, string text)
+    {
+        var folder = Path.GetDirectoryName(file) ?? throw new IOException("A storage file has no folder.");
+        var temporary = Path.Combine(folder, $"{Path.GetFileName(file)}.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(System.Text.Encoding.ASCII.GetBytes(text));
+                stream.Flush(flushToDisk: true);
+            }
+            File.Move(temporary, file, overwrite: true);
+        }
+        catch
+        {
+            TryDeleteFile(temporary);
+            throw;
+        }
+    }
+
+    internal static bool IsId(string? text) =>
+        text is { Length: 32 } && text.All(character => character is >= '0' and <= '9' or >= 'a' and <= 'f');
+
+    internal static string NewId() => Guid.NewGuid().ToString("N");
+
+    internal static bool IsLink(FileSystemInfo info) =>
+        info.LinkTarget is not null || (info.Attributes & FileAttributes.ReparsePoint) != 0;
+
+    /// <summary>True when the folder exists, is a real folder and is not a link.</summary>
+    internal static bool IsPlainFolder(string folder)
+    {
+        var info = new DirectoryInfo(folder);
+        return info.Exists && !IsLink(info);
+    }
+
+    internal static void TryDeleteFile(string file)
+    {
+        try
+        {
+            File.Delete(file);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    /// <summary>Removes a folder only if it is empty; anything in it keeps it.</summary>
+    internal static void TryRemoveEmptyFolder(string folder)
+    {
+        try
+        {
+            if (Directory.Exists(folder) && !Directory.EnumerateFileSystemEntries(folder).Any())
+                Directory.Delete(folder, recursive: false);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+}

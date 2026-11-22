@@ -80,6 +80,20 @@ public sealed class HumanCatalogueStore
     /// <summary>Creates the folders if needed and removes this store's leftover temporary files.</summary>
     /// <exception cref="IOException">The folder or a subfolder is a link, or cannot be prepared.</exception>
     public HumanCatalogueStore(string root, long limitBytes = DefaultLimitBytes)
+        : this(root, limitBytes, readOnly: false)
+    {
+    }
+
+    /// <summary>
+    /// S1: lists a catalogue without preparing it, for a storage move's
+    /// verification: nothing is created, cleaned or written, and a missing
+    /// subfolder lists as empty.
+    /// </summary>
+    /// <exception cref="IOException">The folder does not exist, or it or a subfolder is a link.</exception>
+    public static HumanCatalogueList ListReadOnly(string root, long limitBytes = DefaultLimitBytes) =>
+        new HumanCatalogueStore(root, limitBytes, readOnly: true).List();
+
+    private HumanCatalogueStore(string root, long limitBytes, bool readOnly)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(root);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limitBytes);
@@ -87,6 +101,14 @@ public sealed class HumanCatalogueStore
         LimitBytes = limitBytes;
         blobs = Path.Combine(Root, "blobs");
         entries = Path.Combine(Root, "entries");
+        if (readOnly)
+        {
+            if (!Directory.Exists(Root))
+                throw new IOException("The catalogue folder does not exist.");
+            foreach (var folder in new[] { Root, blobs, entries }.Where(Directory.Exists))
+                RefuseLink(folder);
+            return;
+        }
         foreach (var folder in new[] { Root, blobs, entries })
         {
             Directory.CreateDirectory(folder);
@@ -105,8 +127,12 @@ public sealed class HumanCatalogueStore
 
     /// <summary>Every stored file and entry file, in bytes (temporary files excluded).</summary>
     public long UsedBytes() =>
-        Directory.EnumerateFiles(blobs, "*" + BlobExtension).Concat(Directory.EnumerateFiles(entries, "*" + EntryExtension))
+        Files(blobs, "*" + BlobExtension).Concat(Files(entries, "*" + EntryExtension))
             .Sum(file => new FileInfo(file).Length);
+
+    // S1: a read-only listing may find a subfolder missing; it lists as empty (a prepared store always has both).
+    private static IEnumerable<string> Files(string folder, string pattern) =>
+        Directory.Exists(folder) ? Directory.EnumerateFiles(folder, pattern) : Enumerable.Empty<string>();
 
     /// <summary>
     /// The bytes still to be copied for <paramref name="files"/> (those not
@@ -541,7 +567,7 @@ public sealed class HumanCatalogueStore
     {
         var (found, unreadable) = ReadEntries();
         var stored = new Dictionary<string, long>(StringComparer.Ordinal);
-        foreach (var file in Directory.EnumerateFiles(blobs, "*" + BlobExtension))
+        foreach (var file in Files(blobs, "*" + BlobExtension))
             stored[Path.GetFileNameWithoutExtension(file)] = new FileInfo(file).Length;
         var named = new HashSet<string>(StringComparer.Ordinal);
         var listings = new List<HumanCatalogueListing>(found.Count);
@@ -563,7 +589,7 @@ public sealed class HumanCatalogueStore
     {
         var found = new List<HumanCatalogueEntry>();
         var unreadable = 0;
-        foreach (var file in Directory.EnumerateFiles(entries, "*" + EntryExtension))
+        foreach (var file in Files(entries, "*" + EntryExtension))
         {
             HumanCatalogueEntry? entry = null;
             try

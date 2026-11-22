@@ -1,0 +1,468 @@
+using RSyncStageCraft.Core.Actors.Humans;
+
+namespace RSyncStageCraft.Core.Storage;
+
+/// <summary>What the load does with the appearance data.</summary>
+public enum StorageStartupKind
+{
+    /// <summary>Use <see cref="StorageStartup.CatalogueRoot"/> and <see cref="StorageStartup.CacheRoot"/>.</summary>
+    Ready,
+
+    /// <summary>A pending move passed its checks: start the worker. Appearances stay unavailable for this load.</summary>
+    MoveStarting,
+
+    /// <summary>Saved looks and downloads are unavailable for this load; nothing was opened, renamed or deleted.</summary>
+    Unavailable,
+}
+
+/// <summary>S1: a move that passed every check, for <see cref="StorageMoveWorker.Begin"/>.</summary>
+public sealed record StorageMovePlan(
+    string MoveId,
+    string Source,
+    string? SourceRoot,
+    string Destination,
+    string? DestinationRoot,
+    bool Park,
+    long BaseGeneration,
+    string CatalogueId,
+    long LogicalBytes,
+    int Files);
+
+/// <summary>
+/// S1: the load's storage decision. <see cref="Notes"/> are for the log and
+/// the UI and name no path; <see cref="Folders"/> are the folders involved,
+/// for Settings, Storage only.
+/// </summary>
+public sealed record StorageStartup(
+    StorageStartupKind Kind,
+    string? ActiveRoot,
+    string? CatalogueRoot,
+    string? CacheRoot,
+    StorageMovePlan? Plan,
+    string? PendingRoot,
+    bool HasPending,
+    IReadOnlyList<string> Notes,
+    IReadOnlyList<string> Folders);
+
+/// <summary>The checks the load needs from outside the storage records.</summary>
+public sealed record StorageStartupContext(
+    StorageLayout Layout,
+    HumanCatalogueProcess Process,
+    IStorageMoveLease Lease,
+    IReadOnlyList<string> Forbidden,
+    string SharedHoldFolder,
+    Func<bool> RetentionMarkerSet,
+    Func<string, bool> IsLocalFixed,
+    Func<string, long?> FreeBytes);
+
+/// <summary>
+/// S1: decides, at each load and before the download cache, the store or the
+/// human runner is built, where the appearance data is, recovering an
+/// interrupted move first.
+/// <list type="number">
+/// <item>The worker lease of this game process is honoured before anything
+/// else, even with no journal: while it is held, nothing is created,
+/// recovered, renamed, deleted or opened.</item>
+/// <item>A move journal is recovered by inspecting the folders the move owns
+/// (<see cref="Recover"/>); a committed move is finished idempotently,
+/// whether or not its marker is still there.</item>
+/// <item>The commit record is read, or created for an existing or first
+/// install (the catalogue id first, the record second).</item>
+/// <item>The active catalogue must exist, be a plain folder, and carry the
+/// record's catalogue id, with no tombstone and no move marker.</item>
+/// <item>A pending choice that differs from the active location is checked;
+/// if every check passes, the move starts.</item>
+/// </list>
+/// Anything ambiguous is unavailable, with nothing changed.
+/// </summary>
+public static class StorageStartupResolver
+{
+    /// <summary>A move must leave at least this much free space beyond the copy.</summary>
+    public const long MinimumMarginBytes = 64L * 1024 * 1024;
+
+    internal const string LeaseBlocked =
+        "a storage move from an earlier load is still finishing; reload later or restart the game";
+
+    public static StorageStartup Resolve(StorageStartupContext context)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        var layout = context.Layout;
+        var notes = new List<string>();
+        var folders = new List<string>();
+
+        // 0. The lease first: a worker of this game process may still be reading or renaming.
+        if (StorageMoveLease.HeldByThisProcess(context.Lease, context.Process, out _))
+            return Unavailable(LeaseBlocked, notes, folders);
+
+        // 1. An interrupted move.
+        var journalStatus = StorageFiles.Read(layout.JournalPath, out StorageMoveJournal? journal);
+        if (journalStatus == StorageReadStatus.Unreadable || journalStatus == StorageReadStatus.Read && !Valid(layout, journal!))
+            return Unavailable("the storage move journal could not be read; nothing was changed", notes, folders);
+        if (journalStatus == StorageReadStatus.Read)
+        {
+            var recovered = Recover(layout, journal!, notes, folders, checkpoint: null);
+            if (recovered is not null)
+                return Unavailable(recovered, notes, folders);
+        }
+
+        // 2. The commit record, created once for an existing or first install.
+        var commitStatus = StorageFiles.Read(layout.CommitPath, out StorageCommitRecord? commit);
+        if (commitStatus == StorageReadStatus.Absent)
+        {
+            var created = CreateFirstRecord(layout, notes, out commit);
+            if (created is not null)
+                return Unavailable(created, notes, folders);
+        }
+        else if (commitStatus == StorageReadStatus.Unreadable || !Valid(commit!))
+        {
+            return Unavailable("the storage location record could not be read; no location was opened", notes, folders);
+        }
+
+        // 3. The active location.
+        var record = commit!;
+        var active = record.Root;
+        var catalogue = layout.Catalogue(active);
+        var activeProblem = ActiveProblem(layout, record, catalogue);
+        if (activeProblem is not null)
+        {
+            folders.Add(catalogue);
+            return Unavailable(activeProblem, notes, folders);
+        }
+
+        // 4. A pending choice.
+        var pendingStatus = StoragePending.Read(layout, out var pending);
+        if (pendingStatus == StorageReadStatus.Unreadable)
+        {
+            notes.Add("The pending storage choice could not be read; it was ignored. Choose again in Settings, Storage.");
+            return Ready(active, layout, notes, folders, null, hasPending: false);
+        }
+        if (pendingStatus == StorageReadStatus.Absent)
+            return Ready(active, layout, notes, folders, null, hasPending: false);
+        if (StorageLayout.SameRoot(pending!.Root, active))
+        {
+            StorageFiles.TryDeleteFile(layout.PendingPath);
+            return Ready(active, layout, notes, folders, null, hasPending: false);
+        }
+        var refusal = MoveRefusal(context, record, pending.Root, out var plan);
+        if (refusal is not null)
+        {
+            notes.Add($"The storage move was not started: {refusal}. The choice stays pending; cancel it in Settings, Storage.");
+            return Ready(active, layout, notes, folders, pending.Root, hasPending: true);
+        }
+        notes.Add($"Moving saved looks: {plan!.Files} file(s), {plan.LogicalBytes} byte(s). Appearances are unavailable until the move ends and the plugin is reloaded.");
+        return new StorageStartup(StorageStartupKind.MoveStarting, active, null, null, plan, pending.Root, true, notes, folders);
+    }
+
+    /// <summary>
+    /// Recovers a journal by inspecting the folders the move owns. Returns
+    /// null when the journal is closed (finished or abandoned) and the commit
+    /// record can be used; otherwise why saved looks are unavailable, with
+    /// nothing changed.
+    /// </summary>
+    internal static string? Recover(StorageLayout layout, StorageMoveJournal journal, List<string> notes, List<string> folders,
+        Action<string>? checkpoint)
+    {
+        var destination = journal.Destination;
+        var staging = StorageLayout.Staging(destination, journal.MoveId);
+        folders.Add(journal.Source);
+        folders.Add(destination);
+        var commitStatus = StorageFiles.Read(layout.CommitPath, out StorageCommitRecord? commit);
+        if (commitStatus != StorageReadStatus.Read || !Valid(commit!))
+            return "a storage move was interrupted and the location record could not be read; nothing was changed";
+
+        // Committed: the record names this move's destination at the next generation. The marker may already be gone.
+        if (commit!.Generation == journal.BaseGeneration + 1 && StorageLayout.SameRoot(commit.Root, journal.DestinationRoot) &&
+            commit.CatalogueId == journal.CatalogueId)
+        {
+            if (!CarriesId(destination, journal.CatalogueId) || File.Exists(Path.Combine(destination, StorageLayout.TombstoneFile)))
+                return "a committed storage move's destination is missing or does not match; nothing was changed";
+            if (CarriesMarker(staging, journal.MoveId))
+                return "a committed storage move's copy is at both its staging folder and its destination; nothing was changed";
+            try
+            {
+                StorageMoveWorker.Finish(layout, journal, commit.Generation, checkpoint);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or StorageMoveException)
+            {
+                return $"a committed storage move could not be finished ({exception.GetType().Name}); it is tried again at the next load";
+            }
+            notes.Add("An interrupted storage move had committed; it was finished.");
+            return null;
+        }
+        if (commit.Generation != journal.BaseGeneration || commit.CatalogueId != journal.CatalogueId ||
+            !string.Equals(StorageLayout.Normalize(layout.Catalogue(commit.Root)), StorageLayout.Normalize(journal.Source), StringComparison.OrdinalIgnoreCase))
+            return "a storage move was interrupted and the location record does not match its journal; nothing was changed";
+
+        var atStaging = CarriesMarker(staging, journal.MoveId);
+        var atDestination = CarriesMarker(destination, journal.MoveId);
+        switch (journal.State)
+        {
+            case StorageMoveState.Parking:
+            case StorageMoveState.Parked:
+            {
+                var parked = layout.Parked(journal.MoveId);
+                var defaultThere = Directory.Exists(layout.DefaultCatalogue);
+                var parkedThere = Directory.Exists(parked);
+                folders.Add(parked);
+                if (atStaging || atDestination)
+                    return "an interrupted return to the default has a copy it should not have yet; nothing was changed";
+                if (journal.State == StorageMoveState.Parking && defaultThere && !parkedThere)
+                {
+                    if (File.Exists(StorageLayout.ParkMarker(layout.DefaultCatalogue, journal.MoveId)))
+                        notes.Add("A park marker was left in the old default copy; it is harmless, and that copy stays marked as moved.");
+                    return Abandon(layout, journal, notes, "the old default copy was not parked");
+                }
+                if (!defaultThere && parkedThere && File.Exists(StorageLayout.ParkMarker(parked, journal.MoveId)))
+                    return Abandon(layout, journal, notes, "the old default copy was parked and is kept, still marked as moved");
+                return "an interrupted return to the default left the old default copy in an unclear place; nothing was changed";
+            }
+            case StorageMoveState.Copying:
+                if (atDestination)
+                    return "an interrupted storage move has a copy at its destination before it was verified; nothing was changed";
+                if (Directory.Exists(StorageLayout.StagingParent(destination, journal.MoveId)))
+                    folders.Add(StorageLayout.StagingParent(destination, journal.MoveId));
+                return Abandon(layout, journal, notes,
+                    atStaging ? "a partial copy was left at its staging folder and is never used" : "no copy was made");
+            case StorageMoveState.Verified:
+                if (atStaging && !atDestination)
+                {
+                    folders.Add(StorageLayout.StagingParent(destination, journal.MoveId));
+                    return Abandon(layout, journal, notes, "a verified copy was not used and is left at its staging folder");
+                }
+                if (atDestination && !atStaging && journal.Intent is not null)
+                    return SetAside(layout, journal, notes, folders);
+                return "an interrupted storage move's copy could not be located unambiguously; nothing was changed";
+            case StorageMoveState.Renamed:
+                if (atDestination && !atStaging)
+                    return SetAside(layout, journal, notes, folders);
+                return "an interrupted storage move's copy could not be located unambiguously; nothing was changed";
+            default:
+                // Committed with the record still at its base generation cannot happen in order.
+                return "an interrupted storage move's journal and location record disagree; nothing was changed";
+        }
+    }
+
+    /// <summary>The renamed but uncommitted copy is moved aside, after checking its marker and id, so the destination is free again.</summary>
+    private static string? SetAside(StorageLayout layout, StorageMoveJournal journal, List<string> notes, List<string> folders)
+    {
+        var aside = StorageLayout.Abandoned(journal.Destination, journal.MoveId);
+        folders.Add(aside);
+        if (Directory.Exists(aside) || File.Exists(aside) || !CarriesId(journal.Destination, journal.CatalogueId))
+            return "an uncommitted copy at the destination could not be set aside; nothing was changed";
+        try
+        {
+            Directory.Move(journal.Destination, aside);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return $"an uncommitted copy at the destination could not be set aside ({exception.GetType().Name}); nothing else was changed";
+        }
+        return Abandon(layout, journal, notes, "the uncommitted copy at the destination was set aside and is never used");
+    }
+
+    private static string? Abandon(StorageLayout layout, StorageMoveJournal journal, List<string> notes, string what)
+    {
+        try
+        {
+            File.Delete(layout.JournalPath);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return $"an interrupted storage move could not be closed ({exception.GetType().Name}); nothing else was changed";
+        }
+        // The choice is withdrawn too, so an interrupted move is never retried without the owner choosing it again.
+        StorageFiles.TryDeleteFile(layout.PendingPath);
+        notes.Add($"An interrupted storage move was abandoned: {what}. Saved looks stay at their previous location; choose the move again to retry it.");
+        return null;
+    }
+
+    private static string? CreateFirstRecord(StorageLayout layout, List<string> notes, out StorageCommitRecord? commit)
+    {
+        commit = null;
+        var catalogue = layout.DefaultCatalogue;
+        try
+        {
+            // A move happened (its tombstone is here) but the record is gone: the default may be stale.
+            if (File.Exists(Path.Combine(catalogue, StorageLayout.TombstoneFile)))
+                return "the storage location record is missing, but the default saved looks folder is marked as moved; no location was opened";
+            if (File.Exists(catalogue))
+                return "the default saved looks location is a file; no location was opened";
+            string id;
+            if (Directory.Exists(catalogue))
+            {
+                if (!StorageFiles.IsPlainFolder(catalogue))
+                    return "the default saved looks folder is a link; no location was opened";
+                switch (StorageFiles.ReadCatalogueId(catalogue, out var found))
+                {
+                    case StorageReadStatus.Read:
+                        id = found!;
+                        notes.Add("The storage location record was written for the existing saved looks (catalogue id adopted).");
+                        break;
+                    case StorageReadStatus.Absent:
+                        id = StorageFiles.NewId();
+                        StorageFiles.WriteText(Path.Combine(catalogue, StorageLayout.CatalogueIdFile), id);
+                        notes.Add("The storage location record was written for the existing saved looks.");
+                        break;
+                    default:
+                        return "the saved looks' catalogue id could not be read; no location was opened";
+                }
+            }
+            else
+            {
+                Directory.CreateDirectory(catalogue);
+                id = StorageFiles.NewId();
+                StorageFiles.WriteText(Path.Combine(catalogue, StorageLayout.CatalogueIdFile), id);
+                notes.Add("The storage location record was written for a new saved looks folder.");
+            }
+            // The id first, then the record: a crash between them is adopted at the next load.
+            commit = new StorageCommitRecord(StorageCommitRecord.CurrentFormat, 1, null, id);
+            StorageFiles.Write(layout.CommitPath, commit);
+            return null;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            commit = null;
+            return $"the storage location record could not be written ({exception.GetType().Name})";
+        }
+    }
+
+    private static string? ActiveProblem(StorageLayout layout, StorageCommitRecord commit, string catalogue)
+    {
+        try
+        {
+            if (commit.Root is not null)
+            {
+                for (var folder = StorageLayout.Normalize(commit.Root); folder is not null; folder = Path.GetDirectoryName(folder))
+                {
+                    var info = new DirectoryInfo(folder);
+                    if (info.Exists && StorageFiles.IsLink(info))
+                        return "the saved looks location is reached through a link; it was not opened";
+                }
+            }
+            if (!Directory.Exists(catalogue))
+                return "the saved looks folder is missing (is its drive connected?); it was not opened or recreated";
+            if (!StorageFiles.IsPlainFolder(catalogue))
+                return "the saved looks folder is a link; it was not opened";
+            if (StorageFiles.ReadCatalogueId(catalogue, out var id) != StorageReadStatus.Read || id != commit.CatalogueId)
+                return "the saved looks folder's catalogue id does not match the location record; it was not opened";
+            if (File.Exists(Path.Combine(catalogue, StorageLayout.TombstoneFile)))
+                return "the saved looks folder is marked as moved away; it was not opened";
+            if (Directory.EnumerateFiles(catalogue, StorageLayout.MoveMarkerPrefix + "*").Any())
+                return "the saved looks folder still carries a storage move's marker without its journal; it was not opened";
+            return null;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return $"the saved looks folder could not be checked ({exception.GetType().Name})";
+        }
+    }
+
+    private static string? MoveRefusal(StorageStartupContext context, StorageCommitRecord commit, string? target, out StorageMovePlan? plan)
+    {
+        plan = null;
+        var layout = context.Layout;
+        var source = layout.Catalogue(commit.Root);
+        // Nothing may hold or have kept a stored file: both retention journals, and this process's marker.
+        if (HumanCatalogueJournal.AtLoad(source, context.Process, out _) is not (HumanCatalogueJournalState.None or HumanCatalogueJournalState.Cleared))
+            return "saved-look files are still held from an earlier load of this game process (restart the game first)";
+        if (HumanCatalogueJournal.AtLoad(layout.SharedRoot(context.SharedHoldFolder), context.Process, out _) is
+            not (HumanCatalogueJournalState.None or HumanCatalogueJournalState.Cleared))
+            return "shared-look files are still held from an earlier load of this game process (restart the game first)";
+        if (context.RetentionMarkerSet())
+            return "saved-look files are still held in this game process (restart the game first)";
+        var destination = layout.Catalogue(target);
+        var park = false;
+        if (target is not null)
+        {
+            var refusal = StorageDestination.Refusal(target, layout, commit.Root, context.Forbidden, context.IsLocalFixed);
+            if (refusal is not null)
+                return refusal.TrimEnd('.');
+        }
+        else
+        {
+            var refusal = DefaultRefusal(layout, commit, out park);
+            if (refusal is not null)
+                return refusal;
+        }
+        long bytes;
+        int files;
+        try
+        {
+            (bytes, files) = StorageMoveWorker.Measure(source);
+        }
+        catch (StorageMoveException exception)
+        {
+            return exception.Message;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return $"the saved looks could not be measured ({exception.GetType().Name})";
+        }
+        var margin = Math.Max(MinimumMarginBytes, bytes / 20);
+        var free = context.FreeBytes(target ?? layout.ConfigDirectory);
+        if (free is null || free.Value < bytes + margin)
+            return "there is not enough free space at the destination for the copy and a margin";
+        plan = new StorageMovePlan(StorageFiles.NewId(), source, commit.Root, destination, target, park, commit.Generation, commit.CatalogueId, bytes, files);
+        return null;
+    }
+
+    /// <summary>Returning to the default: the default folder is absent or empty, or a tombstoned earlier copy of this catalogue (parked first).</summary>
+    private static string? DefaultRefusal(StorageLayout layout, StorageCommitRecord commit, out bool park)
+    {
+        park = false;
+        var catalogue = layout.DefaultCatalogue;
+        try
+        {
+            if (File.Exists(catalogue))
+                return "the default saved looks location is a file";
+            if (!Directory.Exists(catalogue) || !Directory.EnumerateFileSystemEntries(catalogue).Any())
+                return null;
+            if (!StorageFiles.IsPlainFolder(catalogue))
+                return "the default saved looks folder is a link";
+            if (StorageFiles.Read(Path.Combine(catalogue, StorageLayout.TombstoneFile), out StorageTombstone? tombstone) != StorageReadStatus.Read ||
+                tombstone!.Format != StorageTombstone.CurrentFormat || tombstone.Generation > commit.Generation ||
+                StorageFiles.ReadCatalogueId(catalogue, out var id) != StorageReadStatus.Read || id != commit.CatalogueId)
+                return "the default saved looks folder holds something that is not an earlier, moved-away copy of these saved looks";
+            park = true;
+            return null;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return $"the default saved looks folder could not be checked ({exception.GetType().Name})";
+        }
+    }
+
+    /// <summary>The folder exists, is plain, and carries this move's marker.</summary>
+    internal static bool CarriesMarker(string folder, string moveId) =>
+        StorageFiles.IsPlainFolder(folder) && File.Exists(StorageLayout.MoveMarker(folder, moveId));
+
+    /// <summary>The folder exists, is plain, and carries this catalogue id.</summary>
+    internal static bool CarriesId(string folder, string catalogueId) =>
+        StorageFiles.IsPlainFolder(folder) && StorageFiles.ReadCatalogueId(folder, out var id) == StorageReadStatus.Read && id == catalogueId;
+
+    private static bool Valid(StorageCommitRecord commit) =>
+        commit.Format == StorageCommitRecord.CurrentFormat && commit.Generation >= 1 && StorageFiles.IsId(commit.CatalogueId) &&
+        (commit.Root is null || StorageDestination.Normalize(commit.Root, out _) is not null);
+
+    private static bool Valid(StorageLayout layout, StorageMoveJournal journal)
+    {
+        if (journal.Format != StorageMoveJournal.CurrentFormat || journal.Source is null || journal.Destination is null || journal.LoadId is null ||
+            !StorageFiles.IsId(journal.MoveId) || !StorageFiles.IsId(journal.CatalogueId) ||
+            journal.BaseGeneration < 1 || !Enum.IsDefined(journal.State) ||
+            !Path.IsPathFullyQualified(journal.Source) || !Path.IsPathFullyQualified(journal.Destination))
+            return false;
+        if (journal.DestinationRoot is not null && StorageDestination.Normalize(journal.DestinationRoot, out _) is null)
+            return false;
+        return string.Equals(StorageLayout.Normalize(layout.Catalogue(journal.DestinationRoot)), StorageLayout.Normalize(journal.Destination),
+            StringComparison.OrdinalIgnoreCase) && (!journal.Park || journal.DestinationRoot is null);
+    }
+
+    private static StorageStartup Ready(string? active, StorageLayout layout, List<string> notes, List<string> folders, string? pendingRoot, bool hasPending) =>
+        new(StorageStartupKind.Ready, active, layout.Catalogue(active), layout.Cache(active), null, pendingRoot, hasPending, notes, folders);
+
+    private static StorageStartup Unavailable(string why, List<string> notes, List<string> folders)
+    {
+        notes.Add($"Saved looks and downloads are unavailable for this load: {why}.");
+        return new StorageStartup(StorageStartupKind.Unavailable, null, null, null, null, null, false, notes, folders);
+    }
+}
