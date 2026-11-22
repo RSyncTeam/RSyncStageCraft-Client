@@ -214,8 +214,11 @@ public sealed record HumanHostStatusInputs(
 /// <summary>
 /// C20: one human pipeline's own state at the end of a tick: whether its
 /// actor was spawned, its baseline's phase and that baseline's latched STOP.
+/// C20 r1: <paramref name="AwaitingPreparation"/> while it is admitted (its
+/// place held) and waits for one of the client's preparation slots; that wait
+/// is never a failure.
 /// </summary>
-public readonly record struct HumanPipelineStatus(bool Started, HumanActorPhase Phase, string? Stop);
+public readonly record struct HumanPipelineStatus(bool Started, HumanActorPhase Phase, string? Stop, bool AwaitingPreparation = false);
 
 /// <summary>
 /// I1 r1: the host's lasting conditions under which no human can be drawn on
@@ -276,6 +279,9 @@ public static class HumanHostStatus
 
     /// <summary>C20: a desired human not yet admitted, while every actor place is taken or an earlier human is admitted first.</summary>
     public const string WaitingForPlace = "it waits for a free actor place, in object-id order";
+
+    /// <summary>C20 r1: admitted, with its place held; its download and preparation wait for a free slot, in admission order.</summary>
+    public const string WaitingForPreparation = "it is admitted and waits for a download slot, in admission order";
     public const string NoStatus = "Waiting for this client's human host status.";
     public const string HostUnavailable = "Human actors are not drawn on this client: the human host is unavailable.";
 
@@ -327,7 +333,9 @@ public static class HumanHostStatus
             if (pipeline.Started && pipeline.Stop is { } latched)
                 return new(id, HumanHostStatusKind.Stopped, latched);
             if (!pipeline.Started)
-                return new(id, HumanHostStatusKind.Preparing, null);
+                return pipeline.AwaitingPreparation
+                    ? new(id, HumanHostStatusKind.Waiting, WaitingForPreparation)
+                    : new(id, HumanHostStatusKind.Preparing, null);
             return new(id, pipeline.Phase == HumanActorPhase.Visible ? HumanHostStatusKind.Visible : HumanHostStatusKind.Confirming, null);
         }
         if (inputs.Refused.TryGetValue(id, out var refusal))

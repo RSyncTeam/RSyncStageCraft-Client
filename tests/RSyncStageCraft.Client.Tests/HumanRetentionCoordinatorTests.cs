@@ -266,4 +266,73 @@ public sealed class HumanRetentionCoordinatorTests : IDisposable
         Assert.Equal(HumanCatalogueJournalState.None, HumanCatalogueJournal.AtLoad(root, Game, out _));
         ready.Abandon();
     }
+
+    [Fact]
+    public void ARetiredEmptySetIsUnregisteredAndRefusesALateTake()
+    {
+        var (coordinator, fixture) = Coordinator();
+        var a = Open(coordinator, "a");
+        var b = Open(coordinator, "b");
+        Assert.Equal(2, coordinator.Registered);
+        var ready = Prepare(fixture);
+        Assert.True(a.Take(ready.Holds));
+        a.ReleaseConfirmed();
+        coordinator.Retire(a);
+        coordinator.Retire(b);
+        Assert.Equal(0, coordinator.Registered);
+        // A late take (a completion after the pipeline left) is refused, and nothing is held.
+        var late = Prepare(fixture);
+        Assert.False(a.Take(late.Holds));
+        Assert.Equal(0, coordinator.Active);
+        late.Abandon();
+        Assert.Empty(order);
+    }
+
+    [Fact]
+    public void ARetiredSetWithRetainedHoldsStaysRegisteredUntilUnloadAndTheJournalNeverShrinks()
+    {
+        var (coordinator, fixture) = Coordinator();
+        var a = Open(coordinator, "a");
+        var ready = Prepare(fixture);
+        Assert.True(a.Take(ready.Holds));
+        a.Retain("the actor's deletion was not confirmed");
+        var listed = coordinator.Listed;
+        coordinator.Retire(a);
+        coordinator.Retire(a);
+        Assert.Equal(1, coordinator.Registered);
+        Assert.Equal(3, coordinator.Retained);
+        Assert.Equal(listed, coordinator.Listed);
+        Assert.All(ready.Holds, hold => Assert.True(hold.Stream.CanRead));
+        // Unload still covers it: the union again, then its handles detached.
+        coordinator.DetachAll();
+        Assert.Equal(["marker 3", "journal " + Hashes(ready), "marker 3", "journal " + Hashes(ready)], order);
+        Assert.Contains("unload: 3 held file(s) of 1 human pipeline(s) detached", lines[^1], StringComparison.Ordinal);
+        ready.Abandon();
+    }
+
+    [Fact]
+    public void AThousandPipelinesInTurnKeepTheBookkeepingBounded()
+    {
+        var (coordinator, fixture) = Coordinator();
+        var ready = Prepare(fixture);
+        var holds = ready.Holds;
+        for (var round = 0; round < 1000; round++)
+        {
+            var set = Open(coordinator, "p" + round);
+            // Each takes and releases the same held files' handles in turn, as a pipeline whose cleanup was confirmed.
+            Assert.True(set.Take([]));
+            set.ReleaseConfirmed();
+            coordinator.Retire(set);
+            Assert.Equal(0, coordinator.Registered);
+        }
+        // One pipeline with holds at a time, retired once its release is confirmed: never more than one registered.
+        var last = Open(coordinator, "last");
+        Assert.True(last.Take(holds));
+        Assert.Equal(1, coordinator.Registered);
+        last.ReleaseConfirmed();
+        coordinator.Retire(last);
+        Assert.Equal(0, coordinator.Registered);
+        Assert.Empty(coordinator.Listed);
+        Assert.Empty(order);
+    }
 }

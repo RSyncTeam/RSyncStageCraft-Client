@@ -25,6 +25,13 @@ namespace RSyncStageCraft.Core.Actors.Humans;
 /// </list>
 /// Retained holds block every pipeline's new <see cref="HumanCatalogueHoldSet.Take"/>
 /// for the rest of the load (the owner's conservative rule, 2026-11-22).
+/// <para>C20 r1: a pipeline that leaves the host retires its set
+/// (<see cref="Retire"/>). A retired set refuses every later take. One with no
+/// hold left is unregistered at once, so bookkeeping is bounded by the live
+/// pipelines plus the sets that still hold something, not by the admissions
+/// of the load. A set that still holds a retained (or active) hold stays
+/// registered until <see cref="DetachAll"/>; the journal's hashes are never
+/// removed.</para>
 /// </summary>
 public sealed class HumanRetentionCoordinator
 {
@@ -71,6 +78,43 @@ public sealed class HumanRetentionCoordinator
             sets.Add(set);
             return set;
         }
+    }
+
+    /// <summary>
+    /// C20 r1: <paramref name="set"/>'s pipeline has left the host. The set
+    /// refuses every later take; with no hold left it is unregistered,
+    /// otherwise it stays registered with its holds (retained holds stay open
+    /// and listed until <see cref="DetachAll"/>). Idempotent.
+    /// </summary>
+    public void Retire(HumanCatalogueHoldSet set)
+    {
+        ArgumentNullException.ThrowIfNull(set);
+        lock (Gate)
+        {
+            set.RetiredUnsafe = true;
+            if (set.ActiveUnsafe.Count == 0 && set.RetainedUnsafe.Count == 0)
+                sets.Remove(set);
+        }
+    }
+
+    /// <summary>C20 r1: the sets registered now (live pipelines and sets that still hold something).</summary>
+    public int Registered
+    {
+        get
+        {
+            lock (Gate)
+                return sets.Count;
+        }
+    }
+
+    /// <summary>
+    /// C20 r1, under the lock: a retired set whose last hold was just closed by
+    /// a confirmed release is unregistered.
+    /// </summary>
+    internal void Released(HumanCatalogueHoldSet set)
+    {
+        if (set.RetiredUnsafe && set.ActiveUnsafe.Count == 0 && set.RetainedUnsafe.Count == 0)
+            sets.Remove(set);
     }
 
     /// <summary>Every pipeline's active holds.</summary>
@@ -192,6 +236,7 @@ public sealed class HumanRetentionCoordinator
             foreach (var hold in all)
                 listed.Add(hold.Hash);
             var written = Write();
+            var holding = sets.Count(set => set.RetainedUnsafe.Count + set.ActiveUnsafe.Count > 0);
             var kept = 0;
             var lost = new List<string>();
             foreach (var hold in all)
@@ -218,7 +263,7 @@ public sealed class HumanRetentionCoordinator
                 set.RetainedUnsafe.Clear();
                 set.ActiveUnsafe.Clear();
             }
-            Log(prefix + $"unload: {kept} held file(s) of {sets.Count} human pipeline(s) detached and left open until the game exits; " +
+            Log(prefix + $"unload: {kept} held file(s) of {holding} human pipeline(s) detached and left open until the game exits; " +
                 $"{listed.Count} hash(es) listed; retention journal {(written ? "written" : "NOT WRITTEN")}; same-process marker " +
                 $"{(marked ? "set" : "NOT SET")}; " +
                 (written || marked ? "the next load in this game process refuses HV-5 spawn and capture."

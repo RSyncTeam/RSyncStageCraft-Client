@@ -279,6 +279,9 @@ public sealed class HumanCatalogueHoldSet
     /// <summary>C20, under the coordinator's lock: this pipeline's retained holds.</summary>
     internal List<HumanCatalogueHold> RetainedUnsafe => retained;
 
+    /// <summary>C20 r1, under the coordinator's lock: the pipeline left the host (<see cref="HumanRetentionCoordinator.Retire"/>); no later take.</summary>
+    internal bool RetiredUnsafe { get; set; }
+
     /// <summary>Test seam: detaches one handle so that disposal no longer closes it (production: <see cref="DetachHandle"/>).</summary>
     internal Func<FileStream, bool> Detacher { get; set; } = DetachHandle;
 
@@ -311,7 +314,8 @@ public sealed class HumanCatalogueHoldSet
     /// <summary>
     /// Takes the holds of a new spawn. Refused (false) while any hold is active
     /// or retained; C20, for a coordinated set, also while any pipeline's hold
-    /// is retained or after the coordinator detached everything at unload.
+    /// is retained, after the coordinator detached everything at unload, or
+    /// (C20 r1) once this set was retired.
     /// </summary>
     public bool Take(IReadOnlyList<HumanCatalogueHold> holds)
     {
@@ -320,7 +324,7 @@ public sealed class HumanCatalogueHoldSet
         {
             if (active.Count > 0 || retained.Count > 0)
                 return false;
-            if (coordinator is not null && (coordinator.RetainedUnsafe() > 0 || coordinator.DetachedUnsafe))
+            if (coordinator is not null && (RetiredUnsafe || coordinator.RetainedUnsafe() > 0 || coordinator.DetachedUnsafe))
                 return false;
             active.AddRange(holds);
             return true;
@@ -338,6 +342,7 @@ public sealed class HumanCatalogueHoldSet
             foreach (var hold in active)
                 Close(hold);
             active.Clear();
+            coordinator?.Released(this);
             log(prefix + $"holds released last: {count} file(s), after the actor's deletion and the collection's removal were confirmed.");
         }
     }

@@ -343,7 +343,8 @@ public sealed class ReleaseDebugSeparationTests
         Assert.True(Plugin.HasType(SkeletonNativeType));
         Assert.Equal(new[] { new MethodName(Hv6RunType, ".ctor") },
             Plugin.Callers(target => target.Type == Hv1NativeType && target.Name == ".ctor").Distinct().ToArray());
-        Assert.Equal(new[] { new MethodName(Hv6RunType, ".ctor") },
+        // C20: one baseline per human pipeline, composed only by the shared run's Compose.
+        Assert.Equal(new[] { new MethodName(Hv6RunType, "Compose") },
             Plugin.ReferenceCallers(target => target.Type == Hv1BaselineType && target.Name == ".ctor").Distinct().ToArray());
         foreach (var reader in new[] { "HumanDrawObject", "SkeletonSummary", "SkeletonFiles", "SkeletonBoneNames", "Hash" })
             Assert.True(Plugin.HasMethod(SkeletonNativeType, reader), reader);
@@ -379,7 +380,8 @@ public sealed class ReleaseDebugSeparationTests
         Assert.Equal(new[] { new MethodName(Hv5RunType, ".ctor"), new MethodName(Hv6RunType, ".ctor") },
             Plugin.Callers(target => target.Type == Hv2PenumbraType && target.Name == ".ctor").Distinct()
                 .OrderBy(caller => caller.Type, StringComparer.Ordinal).ToArray());
-        Assert.Equal(new[] { new MethodName(Hv6RunType, ".ctor") },
+        // C20: each pipeline's own stage, composed only by the shared run's Compose.
+        Assert.Equal(new[] { new MethodName(Hv6RunType, "Compose") },
             Plugin.ReferenceCallers(target => target.Type == Hv2StageType && target.Name == ".ctor").Distinct().ToArray());
         var metaCallers = Plugin.ReferenceCallers(target => target.Type == "Penumbra.Api.IpcSubscribers.GetMetaManipulations").ToArray();
         Assert.NotEmpty(metaCallers);
@@ -504,7 +506,8 @@ public sealed class ReleaseDebugSeparationTests
         Assert.Equal(new[] { new MethodName(Hv5RunType, ".ctor"), new MethodName(Hv6RunType, ".ctor") },
             Plugin.Callers(target => target.Type == Hv3GlamourerType && target.Name == ".ctor").Distinct()
                 .OrderBy(caller => caller.Type, StringComparer.Ordinal).ToArray());
-        Assert.Equal(new[] { new MethodName(Hv6RunType, ".ctor") },
+        // C20: each pipeline's own stage, composed only by the shared run's Compose.
+        Assert.Equal(new[] { new MethodName(Hv6RunType, "Compose") },
             Plugin.ReferenceCallers(target => target.Type == Hv3StageType && target.Name == ".ctor").Distinct().ToArray());
         Assert.DoesNotContain(Plugin.ReferenceCallers(target => target.Type.StartsWith("Glamourer.", StringComparison.Ordinal) &&
             (target.Type.Contains("Base64", StringComparison.Ordinal) || target.Type.Contains("Design", StringComparison.Ordinal))), InHv3Adapter);
@@ -533,7 +536,8 @@ public sealed class ReleaseDebugSeparationTests
         Assert.Equal(new[] { new MethodName(Hv5RunType, ".ctor"), new MethodName(Hv6RunType, ".ctor") },
             Plugin.Callers(target => target.Type == Hv4CustomizePlusType && target.Name == ".ctor").Distinct()
                 .OrderBy(caller => caller.Type, StringComparer.Ordinal).ToArray());
-        Assert.Equal(new[] { new MethodName(Hv6RunType, ".ctor") },
+        // C20: each pipeline's own stage, composed only by the shared run's Compose.
+        Assert.Equal(new[] { new MethodName(Hv6RunType, "Compose") },
             Plugin.ReferenceCallers(target => target.Type == Hv4StageType && target.Name == ".ctor").Distinct().ToArray());
     }
 
