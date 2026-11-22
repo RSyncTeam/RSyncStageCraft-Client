@@ -144,9 +144,22 @@ public sealed class HumanMultiPipelineTests
         Assert.Equal(0x1111_0001u, glamourer.States[(nameA, FakeHumanActorGlamourer.World)].LockKey);
         Assert.Equal(0x2222_0002u, glamourer.States[(nameB, FakeHumanActorGlamourer.World)].LockKey);
         Assert.Equal(2, customizePlus.Profiles.Count);
-        // Only index-based Glamourer calls, each with its own pipeline's key at its own index.
-        Assert.All(glamourer.Log.Where(entry => entry.Index == 200), entry => Assert.Equal(0x1111_0001u, entry.Key));
-        Assert.All(glamourer.Log.Where(entry => entry.Index == 201), entry => Assert.Equal(0x2222_0002u, entry.Key));
+        // Only index-based Glamourer calls, each at its own index. Every call other than the lock read uses its own
+        // pipeline's key. The lock read (ConfirmLocked) deliberately reads CanUnlock twice at its own index: under its
+        // own key (locked, unlockable) and under key 0 (locked, not unlockable). No call at either index uses the other
+        // pipeline's key.
+        foreach (var (index, own, other) in new[] { (200, 0x1111_0001u, 0x2222_0002u), (201, 0x2222_0002u, 0x1111_0001u) })
+        {
+            var atIndex = glamourer.Log.Where(entry => entry.Index == index).ToArray();
+            Assert.Contains(atIndex, entry => entry.Call != "canunlock");
+            Assert.All(atIndex.Where(entry => entry.Call != "canunlock"), entry => Assert.Equal(own, entry.Key));
+            var probes = atIndex.Where(entry => entry.Call == "canunlock").ToArray();
+            Assert.All(probes, entry => Assert.True(entry.Key == own || entry.Key == 0u, $"canunlock at {index} with key {entry.Key:X8}"));
+            Assert.Contains(probes, entry => entry.Key == own);
+            Assert.Contains(probes, entry => entry.Key == 0u);
+            Assert.Equal(probes.Count(entry => entry.Key == own), probes.Count(entry => entry.Key == 0u));
+            Assert.DoesNotContain(atIndex, entry => entry.Key == other);
+        }
 
         // Removing one leaves the other exactly as it was.
         var collectionB = penumbra.AssignedTo(201);

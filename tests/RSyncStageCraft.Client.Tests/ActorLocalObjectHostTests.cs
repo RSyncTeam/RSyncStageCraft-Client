@@ -1078,7 +1078,7 @@ public sealed class ActorLocalObjectHostTests
     {
         var backend = new FakeBackend();
         var others = 1;
-        var host = Host(backend, otherActors: () => others);
+        var host = Host(backend, activeLimit: ActorCapacityPolicy.ActiveMaximumActorsPerScene, otherActors: () => others);
         var drawn = Enumerable.Range(0, ActorCapacityPolicy.ActiveMaximumActorsPerScene - 1)
             .Select(_ => { var actor = Actor(); return (Actor: actor, Handle: Draw(host, backend, actor)); }).ToArray();
         var creates = backend.Calls.Count(call => call.StartsWith("Create", StringComparison.Ordinal));
@@ -1131,7 +1131,7 @@ public sealed class ActorLocalObjectHostTests
         // No extra allocation is made while blocked, the object is never written or deleted, and the place
         // returns only when the existing prune observes the object gone, which retries the refused actor.
         var backend = new FakeBackend();
-        var host = Host(backend, otherActors: () => 1);
+        var host = Host(backend, activeLimit: ActorCapacityPolicy.ActiveMaximumActorsPerScene, otherActors: () => 1);
         var lost = Abandon(host, backend);
         Assert.Equal(1, host.UnresolvedPlaces);
         Assert.Equal(0, host.OwnedCount);
@@ -1162,10 +1162,10 @@ public sealed class ActorLocalObjectHostTests
     [Fact]
     public void EitherArrivalOrderReachesTheSameEightWithAnUnresolvedCreature()
     {
-        // Creatures first: one unresolved and seven owned fill the places the human is admitted against.
+        // Creatures first: one unresolved and the rest owned fill the C20 places the human is admitted against.
         var first = new FakeBackend();
         var others = 0;
-        var creaturesFirst = Host(first, otherActors: () => others);
+        var creaturesFirst = Host(first, activeLimit: ActorCapacityPolicy.ActiveMaximumActorsPerScene, otherActors: () => others);
         Abandon(creaturesFirst, first);
         for (var index = 0; index < ActorCapacityPolicy.ActiveMaximumActorsPerScene - 1; index++)
             Draw(creaturesFirst, first, Actor());
@@ -1175,9 +1175,9 @@ public sealed class ActorLocalObjectHostTests
             RSyncStageCraft.Core.Actors.Humans.HumanCoexistence.HumanAdmissionRefusal(
                 creaturesFirst.OwnedCount + creaturesFirst.UnresolvedPlaces));
 
-        // Human first: its place and the unresolved one leave six for creatures.
+        // Human first: its place and the unresolved one leave the rest for creatures.
         var second = new FakeBackend();
-        var humanFirst = Host(second, otherActors: () => 1);
+        var humanFirst = Host(second, activeLimit: ActorCapacityPolicy.ActiveMaximumActorsPerScene, otherActors: () => 1);
         Abandon(humanFirst, second);
         for (var index = 0; index < ActorCapacityPolicy.ActiveMaximumActorsPerScene - 2; index++)
             Draw(humanFirst, second, Actor());
@@ -1194,7 +1194,10 @@ public sealed class ActorLocalObjectHostTests
         var lost = Enumerable.Range(0, ActorLocalObjectHost.MaximumAbandoned + 1).Select(_ => Abandon(host, backend)).ToArray();
         Assert.Equal(ActorLocalObjectHost.MaximumAbandoned, host.Abandoned.Count);
         Assert.Equal(1, host.DroppedAbandonedRecords);
-        Assert.Equal(ActorLocalObjectHost.MaximumAbandoned + 1, host.UnresolvedPlaces);
+        // The raw evidence counts every abandoned and dropped record; the places it holds saturate at the
+        // absolute bound (UnresolvedPlacesUnsafe), which is never raised.
+        Assert.Equal(ActorLocalObjectHost.MaximumAbandoned + 1, host.Abandoned.Count + host.DroppedAbandonedRecords);
+        Assert.Equal(ActorCapacityPolicy.AbsoluteMaximumActorsPerScene, host.UnresolvedPlaces);
         foreach (var live in lost)
             backend.DeleteExternally(live);
         Assert.Equal(ActorLocalObjectHost.MaximumAbandoned, host.PruneAbandoned());
@@ -1206,7 +1209,7 @@ public sealed class ActorLocalObjectHostTests
     {
         // The Release composition passes no count: admission and the prune behave exactly as before.
         var backend = new FakeBackend();
-        var host = Host(backend);
+        var host = Host(backend, activeLimit: ActorCapacityPolicy.ActiveMaximumActorsPerScene);
         var lost = Abandon(host, backend);
         for (var index = 0; index < ActorCapacityPolicy.ActiveMaximumActorsPerScene; index++)
             Draw(host, backend, Actor());
@@ -1447,7 +1450,10 @@ public sealed class ActorLocalObjectHostTests
 
     internal static LocalObjectInstanceHandle Draw(ActorLocalObjectHost host, FakeBackend backend, ActorState actor)
     {
-        var handle = host.SpawnOwned(Request(actor)).Value;
+        var spawned = host.SpawnOwned(Request(actor));
+        if (spawned.Status != ApplyPortStatus.AwaitingPayload)
+            throw new InvalidOperationException($"The actor was not allocated: {spawned.Status} ({spawned.Error}).");
+        var handle = spawned.Value;
         var live = backend.Objects.Values.Single(item => item.ObjectHandle == Guid.Empty && !item.Foreign);
         live.ObjectHandle = handle.OwnershipId;
         live.ReadyToDraw = true;

@@ -2227,7 +2227,7 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
     {
         var frames = new HumanFrames(baseline) { Tracking = HumanCoexistence.HumanTracking.Pending };
         var creatureScene = new ActorLocalObjectHostTests.FakeBackend();
-        var creatures = ActorLocalObjectHostTests.Host(creatureScene, otherActors: () => frames.Places);
+        var creatures = ActorLocalObjectHostTests.Host(creatureScene, activeLimit: RSyncStageCraft.Core.Protocol.ActorCapacityPolicy.ActiveMaximumActorsPerScene, otherActors: () => frames.Places);
         frames.Creatures = creatures;
         var freed = 0;
         creatures.CapacityFreed += () => freed++;
@@ -2334,7 +2334,7 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
 
         // Human first: it and the limit's other creatures fill every place; the next creature is refused before any allocation.
         var creatureScene = new ActorLocalObjectHostTests.FakeBackend();
-        var creatures = ActorLocalObjectHostTests.Host(creatureScene, otherActors: () => HumanPlaces(baseline));
+        var creatures = ActorLocalObjectHostTests.Host(creatureScene, activeLimit: RSyncStageCraft.Core.Protocol.ActorCapacityPolicy.ActiveMaximumActorsPerScene, otherActors: () => HumanPlaces(baseline));
         for (var index = 0; index < RSyncStageCraft.Core.Protocol.ActorCapacityPolicy.ActiveMaximumActorsPerScene - 1; index++)
             ActorLocalObjectHostTests.Draw(creatures, creatureScene, ActorLocalObjectHostTests.Actor());
         var waiting = ActorLocalObjectHostTests.Actor();
@@ -2377,7 +2377,7 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
 
         // Creatures arriving after the unresolved human object: a fresh creature host admits one fewer than the limit, never the limit.
         var laterScene = new ActorLocalObjectHostTests.FakeBackend();
-        var later = ActorLocalObjectHostTests.Host(laterScene, otherActors: () => HumanPlaces(baseline));
+        var later = ActorLocalObjectHostTests.Host(laterScene, activeLimit: RSyncStageCraft.Core.Protocol.ActorCapacityPolicy.ActiveMaximumActorsPerScene, otherActors: () => HumanPlaces(baseline));
         for (var index = 0; index < RSyncStageCraft.Core.Protocol.ActorCapacityPolicy.ActiveMaximumActorsPerScene - 1; index++)
             ActorLocalObjectHostTests.Draw(later, laterScene, ActorLocalObjectHostTests.Actor());
         var laterCreates = laterScene.Calls.Count(call => call.StartsWith("Create", StringComparison.Ordinal));
@@ -2397,7 +2397,7 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         Assert.True(spawn.Start(ready, Plan()));
         Tick(baseline, spawn, 100);
         var creatureScene = new ActorLocalObjectHostTests.FakeBackend();
-        var creatures = ActorLocalObjectHostTests.Host(creatureScene, otherActors: () => HumanPlaces(baseline));
+        var creatures = ActorLocalObjectHostTests.Host(creatureScene, activeLimit: RSyncStageCraft.Core.Protocol.ActorCapacityPolicy.ActiveMaximumActorsPerScene, otherActors: () => HumanPlaces(baseline));
         for (var index = 0; index < RSyncStageCraft.Core.Protocol.ActorCapacityPolicy.ActiveMaximumActorsPerScene - 1; index++)
             ActorLocalObjectHostTests.Draw(creatures, creatureScene, ActorLocalObjectHostTests.Actor());
         var waiting = ActorLocalObjectHostTests.Actor();
