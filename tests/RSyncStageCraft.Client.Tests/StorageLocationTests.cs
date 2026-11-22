@@ -6,7 +6,7 @@ namespace RSyncStageCraft.Tests;
 
 /// <summary>
 /// S1: the appearance-data location, its first record, the worker lease, the
-/// move, and recovery at every interruption point. Synthetic folders and a
+/// move, and recovery at selected checkpoints (not every possible interruption). Synthetic folders and a
 /// synthetic capture only: no game, no IPC, no real catalogue, and nothing
 /// outside a temporary folder.
 /// </summary>
@@ -267,7 +267,7 @@ public sealed class StorageLocationTests : IDisposable
 
     [Theory]
     [MemberData(nameof(MovePoints))]
-    public async Task AMoveInterruptedAtEachPointRecoversToExactlyOneLocation(string point, bool committed)
+    public async Task AMoveInterruptedAtASelectedCheckpointRecoversToExactlyOneLocation(string point, bool committed)
     {
         SeedExistingInstall();
         Resolve(GameA);
@@ -278,9 +278,10 @@ public sealed class StorageLocationTests : IDisposable
         await Assert.ThrowsAsync<Crash>(() => worker.RunAsync(CancellationToken.None));
         Assert.Null(lease.Value);
 
-        // The same game process after the worker exited: the lease is clear, so recovery runs.
+        // The same game process after the worker exited: the lease is clear, so recovery runs, and the move is not started again.
         var startup = Resolve(GameA);
         Assert.Equal(StorageStartupKind.Ready, startup.Kind);
+        Assert.Null(startup.Plan);
         Assert.False(File.Exists(layout.JournalPath));
         var destination = layout.Catalogue(StorageLayout.Normalize(custom));
         if (committed)
@@ -402,7 +403,7 @@ public sealed class StorageLocationTests : IDisposable
 
     [Theory]
     [MemberData(nameof(ReturnPoints))]
-    public async Task AReturnToTheDefaultParksTheOldCopyAndRecoversAtEachPoint(string point, bool committed)
+    public async Task AReturnToTheDefaultParksTheOldCopyAndRecoversAtSelectedCheckpoints(string point, bool committed)
     {
         SeedExistingInstall();
         Resolve(GameA);
@@ -455,7 +456,7 @@ public sealed class StorageLocationTests : IDisposable
         Resolve(GameA);
         // The tombstone no longer matches: this is not an earlier copy of these saved looks.
         File.WriteAllText(Path.Combine(layout.DefaultCatalogue, StorageLayout.CatalogueIdFile), new string('d', 32));
-        Assert.Null(StoragePending.Choose(layout, null, StorageLayout.Normalize(custom), [], _ => true));
+        Assert.Null(StoragePending.Choose(layout, null, StorageLayout.Normalize(custom), [], Mods, _ => true));
 
         var startup = Resolve(GameA);
 
@@ -470,8 +471,8 @@ public sealed class StorageLocationTests : IDisposable
     [Fact]
     public void ADestinationMustBeAbsoluteLocalFixedFreeOfLinksAndOutsideTheGuardedFolders()
     {
-        string? Refusal(string text, Func<string, bool>? fixedDrive = null, IReadOnlyList<string>? forbidden = null) =>
-            StoragePending.Choose(layout, text, null, forbidden ?? Array.Empty<string>(), fixedDrive ?? (static _ => true));
+        string? Refusal(string text, Func<string, bool>? fixedDrive = null, IReadOnlyList<string>? forbidden = null, Func<string?>? mods = null) =>
+            StoragePending.Choose(layout, text, null, forbidden ?? Array.Empty<string>(), mods ?? Mods, fixedDrive ?? (static _ => true));
 
         Assert.NotNull(Refusal("relative/folder"));
         Assert.NotNull(Refusal(@"\\server\share\looks"));
@@ -495,7 +496,7 @@ public sealed class StorageLocationTests : IDisposable
         SeedExistingInstall();
         Resolve(GameA);
         Assert.True(HumanCatalogueJournal.TryWrite(layout.DefaultCatalogue, GameA, [new string('e', 64)]));
-        Assert.Null(StoragePending.Choose(layout, custom, null, [], _ => true));
+        Assert.Null(StoragePending.Choose(layout, custom, null, [], Mods, _ => true));
 
         var startup = Resolve(GameA);
 
@@ -510,13 +511,325 @@ public sealed class StorageLocationTests : IDisposable
     {
         SeedExistingInstall();
         Resolve(GameA);
-        Assert.Null(StoragePending.Choose(layout, custom, null, [], _ => true));
+        Assert.Null(StoragePending.Choose(layout, custom, null, [], Mods, _ => true));
 
         var startup = StorageStartupResolver.Resolve(Context(GameA) with { FreeBytes = _ => 1024 });
 
         Assert.Equal(StorageStartupKind.Ready, startup.Kind);
         Assert.Null(startup.Plan);
         Assert.Contains(startup.Notes, note => note.Contains("free space", StringComparison.Ordinal));
+    }
+
+    // ---------- r1 regressions ----------
+
+    [Fact]
+    public async Task AnAbandonmentThatCannotWithdrawTheChoiceKeepsTheJournalAndNeverStartsTheMove()
+    {
+        // r1 finding 1: the choice is withdrawn before the journal closes; if it cannot be, the load stays in recovery.
+        SeedExistingInstall();
+        Resolve(GameA);
+        var worker = StartMove(custom);
+        CrashAt(worker, "file");
+        await Assert.ThrowsAsync<Crash>(() => worker.RunAsync(CancellationToken.None));
+        File.Delete(layout.PendingPath);
+        Directory.CreateDirectory(layout.PendingPath);
+
+        var blocked = Resolve(GameA);
+
+        Assert.Equal(StorageStartupKind.Unavailable, blocked.Kind);
+        Assert.Null(blocked.Plan);
+        Assert.True(File.Exists(layout.JournalPath));
+
+        // The withdrawal succeeded but the journal was not yet deleted (an interruption between the two): recovery runs again, and nothing restarts.
+        Directory.Delete(layout.PendingPath);
+        var recovered = Resolve(GameA);
+        Assert.Equal(StorageStartupKind.Ready, recovered.Kind);
+        Assert.Null(recovered.Plan);
+        Assert.Null(recovered.ActiveRoot);
+        Assert.False(File.Exists(layout.JournalPath));
+    }
+
+    [Theory]
+    [InlineData("renamed-unrecorded")]
+    [InlineData("renamed")]
+    public async Task ACopyAlreadySetAsideByAnInterruptedRecoveryIsRecognisedAndTheRecoveryFinishes(string point)
+    {
+        // r1 finding 2: recovery renamed the uncommitted copy aside, then was interrupted before closing the journal.
+        SeedExistingInstall();
+        Resolve(GameA);
+        var source = Snapshot(layout.DefaultCatalogue);
+        var worker = StartMove(custom);
+        CrashAt(worker, point);
+        await Assert.ThrowsAsync<Crash>(() => worker.RunAsync(CancellationToken.None));
+        var aside = StorageLayout.Abandoned(worker.Plan.Destination, worker.Plan.MoveId);
+        Directory.Move(worker.Plan.Destination, aside);
+
+        var startup = Resolve(GameB);
+
+        Assert.Equal(StorageStartupKind.Ready, startup.Kind);
+        Assert.Null(startup.ActiveRoot);
+        Assert.Null(startup.Plan);
+        Assert.False(File.Exists(layout.JournalPath));
+        Assert.False(File.Exists(layout.PendingPath));
+        Assert.True(File.Exists(StorageLayout.MoveMarker(aside, worker.Plan.MoveId)));
+        Assert.Equal(source, Snapshot(layout.DefaultCatalogue));
+    }
+
+    [Fact]
+    public async Task ASetAsideFolderThatIsNotThisMovesCopyIsUnavailableAndNothingChanges()
+    {
+        SeedExistingInstall();
+        Resolve(GameA);
+        var worker = StartMove(custom);
+        CrashAt(worker, "renamed");
+        await Assert.ThrowsAsync<Crash>(() => worker.RunAsync(CancellationToken.None));
+        var aside = StorageLayout.Abandoned(worker.Plan.Destination, worker.Plan.MoveId);
+        Directory.Move(worker.Plan.Destination, aside);
+        File.WriteAllText(Path.Combine(aside, StorageLayout.CatalogueIdFile), new string('f', 32));
+        var before = Snapshot(root);
+
+        Assert.Equal(StorageStartupKind.Unavailable, Resolve(GameB).Kind);
+        Assert.Equal(before, Snapshot(root));
+    }
+
+    [Fact]
+    public async Task AStoredFileWhoseContentDoesNotMatchItsHashNameIsNeverCommitted()
+    {
+        // r1 finding 3: equal source and copy are not enough; each stored file must hash to its own name.
+        SeedExistingInstall();
+        Resolve(GameA);
+        var blob = Directory.EnumerateFiles(Path.Combine(layout.DefaultCatalogue, "blobs")).First();
+        var bytes = File.ReadAllBytes(blob);
+        bytes[0] ^= 0xFF;
+        File.WriteAllBytes(blob, bytes);
+        var worker = StartMove(custom);
+
+        var (outcome, _) = await worker.RunAsync(CancellationToken.None);
+
+        Assert.Equal(StorageMoveOutcome.Failed, outcome);
+        Assert.Equal(1, Commit().Generation);
+        Assert.Equal(StorageMoveState.Copying, Journal().State);
+        Assert.Equal(layout.DefaultCatalogue, Resolve(GameA).CatalogueRoot);
+    }
+
+    [Fact]
+    public async Task AnEntryThatBecomesUnreadableDuringTheCopyIsNeverCommitted()
+    {
+        // r1 finding 3: matching unreadable counts are not accepted; the worker requires none.
+        SeedExistingInstall();
+        Resolve(GameA);
+        var worker = StartMove(custom);
+        worker.Checkpoint = point =>
+        {
+            if (point == "copying")
+                File.WriteAllText(Path.Combine(layout.DefaultCatalogue, "entries", new string('0', 32) + ".json"), "{ not an entry");
+        };
+
+        var (outcome, _) = await worker.RunAsync(CancellationToken.None);
+
+        Assert.Equal(StorageMoveOutcome.Failed, outcome);
+        Assert.Equal(1, Commit().Generation);
+    }
+
+    [Theory]
+    [InlineData("unreadable")]
+    [InlineData("incomplete")]
+    [InlineData("misnamed")]
+    public void AnUnreadableIncompleteOrMisnamedCatalogueIsNotMovedAndTheChoiceStaysPending(string damage)
+    {
+        SeedExistingInstall();
+        Resolve(GameA);
+        var blobs = Path.Combine(layout.DefaultCatalogue, "blobs");
+        switch (damage)
+        {
+            case "unreadable":
+                File.WriteAllText(Path.Combine(layout.DefaultCatalogue, "entries", new string('0', 32) + ".json"), "{ not an entry");
+                break;
+            case "incomplete":
+                File.Delete(Directory.EnumerateFiles(blobs).First());
+                break;
+            default:
+                File.WriteAllText(Path.Combine(blobs, "not-a-hash.blob"), "x");
+                break;
+        }
+        Assert.Null(StoragePending.Choose(layout, custom, null, [], Mods, _ => true));
+
+        var startup = Resolve(GameA);
+
+        Assert.Equal(StorageStartupKind.Ready, startup.Kind);
+        Assert.Null(startup.Plan);
+        Assert.True(startup.HasPending);
+        Assert.False(Directory.Exists(custom));
+    }
+
+    [Fact]
+    public void PenumbrasModFolderIsExcludedAndAnUnreadableOneRefusesTheRoot()
+    {
+        // r1 finding 4.
+        SeedExistingInstall();
+        Resolve(GameA);
+        Assert.NotNull(StoragePending.Choose(layout, custom, null, [], () => null, _ => true));
+        Assert.NotNull(StoragePending.Choose(layout, custom, null, [], () => Path.Combine(custom, "mods"), _ => true));
+        Assert.NotNull(StoragePending.Choose(layout, Path.Combine(root, "penumbra-mods", "looks"), null, [], Mods, _ => true));
+        Assert.False(File.Exists(layout.PendingPath));
+
+        // A choice made earlier is checked again at the load: with no mod folder reported, the move is not started.
+        Assert.Null(StoragePending.Choose(layout, custom, null, [], Mods, _ => true));
+        var startup = StorageStartupResolver.Resolve(Context(GameA) with { ModFolder = () => null });
+        Assert.Null(startup.Plan);
+        Assert.True(startup.HasPending);
+        Assert.Contains(startup.Notes, note => note.Contains("mod folder", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("populated")]
+    [InlineData("file")]
+    public void ADownloadCacheTargetThatIsNotNewIsRefused(string kind)
+    {
+        // r1 finding 4: an empty saved-looks folder does not establish an empty new cache.
+        var cache = layout.Cache(custom);
+        if (kind == "file")
+        {
+            Directory.CreateDirectory(custom);
+            File.WriteAllText(cache, "x");
+        }
+        else
+        {
+            Directory.CreateDirectory(cache);
+            File.WriteAllText(Path.Combine(cache, "old.bin"), "x");
+        }
+
+        Assert.NotNull(StoragePending.Choose(layout, custom, null, [], Mods, _ => true));
+        Assert.False(File.Exists(layout.PendingPath));
+    }
+
+    [Fact]
+    public async Task ACacheTargetPopulatedDuringTheMoveIsNeverCommitted()
+    {
+        SeedExistingInstall();
+        Resolve(GameA);
+        var worker = StartMove(custom);
+        worker.Checkpoint = point =>
+        {
+            if (point == "verified")
+            {
+                Directory.CreateDirectory(layout.Cache(custom));
+                File.WriteAllText(Path.Combine(layout.Cache(custom), "late.bin"), "x");
+            }
+        };
+
+        var (outcome, _) = await worker.RunAsync(CancellationToken.None);
+
+        Assert.Equal(StorageMoveOutcome.Failed, outcome);
+        Assert.Equal(1, Commit().Generation);
+    }
+
+    [Fact]
+    public async Task FinishNeverAcceptsAnUnrelatedTombstoneAndChangesNothing()
+    {
+        // r1 finding 5.
+        SeedExistingInstall();
+        Resolve(GameA);
+        var worker = StartMove(custom);
+        CrashAt(worker, "committed-unrecorded");
+        await Assert.ThrowsAsync<Crash>(() => worker.RunAsync(CancellationToken.None));
+        var unrelated = new StorageTombstone(StorageTombstone.CurrentFormat, new string('9', 32), 7, null);
+        StorageFiles.Write(Path.Combine(layout.DefaultCatalogue, StorageLayout.TombstoneFile), unrelated);
+        var before = Snapshot(root);
+
+        var startup = Resolve(GameB);
+
+        Assert.Equal(StorageStartupKind.Unavailable, startup.Kind);
+        Assert.Equal(before, Snapshot(root));
+    }
+
+    [Fact]
+    public async Task FinishNeverWritesATombstoneIntoAnUnconfirmedSource()
+    {
+        SeedExistingInstall();
+        Resolve(GameA);
+        var worker = StartMove(custom);
+        CrashAt(worker, "committed-unrecorded");
+        await Assert.ThrowsAsync<Crash>(() => worker.RunAsync(CancellationToken.None));
+        File.WriteAllText(Path.Combine(layout.DefaultCatalogue, StorageLayout.CatalogueIdFile), new string('8', 32));
+        var before = Snapshot(root);
+
+        Assert.Equal(StorageStartupKind.Unavailable, Resolve(GameB).Kind);
+        Assert.False(File.Exists(Path.Combine(layout.DefaultCatalogue, StorageLayout.TombstoneFile)));
+        Assert.Equal(before, Snapshot(root));
+    }
+
+    [Fact]
+    public async Task ACommittedMoveWhoseOldFolderIsGoneFinishesWithoutMarkingIt()
+    {
+        SeedExistingInstall();
+        Resolve(GameA);
+        var worker = StartMove(custom);
+        CrashAt(worker, "committed-unrecorded");
+        await Assert.ThrowsAsync<Crash>(() => worker.RunAsync(CancellationToken.None));
+        var away = Path.Combine(root, "unplugged");
+        Directory.Move(layout.DefaultCatalogue, away);
+
+        var startup = Resolve(GameB);
+
+        Assert.Equal(StorageStartupKind.Ready, startup.Kind);
+        Assert.Equal(worker.Plan.Destination, startup.CatalogueRoot);
+        Assert.Contains(startup.Notes, note => note.Contains("not marked", StringComparison.Ordinal));
+        Assert.False(File.Exists(Path.Combine(away, StorageLayout.TombstoneFile)));
+    }
+
+    [Fact]
+    public async Task ASourceThatChangesIdentityBeforeTheRenameIsNeverCommitted()
+    {
+        SeedExistingInstall();
+        Resolve(GameA);
+        var worker = StartMove(custom);
+        worker.Checkpoint = point =>
+        {
+            if (point == "verified")
+                File.WriteAllText(Path.Combine(layout.DefaultCatalogue, StorageLayout.CatalogueIdFile), new string('7', 32));
+        };
+
+        var (outcome, _) = await worker.RunAsync(CancellationToken.None);
+
+        Assert.Equal(StorageMoveOutcome.Failed, outcome);
+        Assert.Equal(1, Commit().Generation);
+        Assert.False(Directory.Exists(worker.Plan.Destination));
+    }
+
+    [Fact]
+    public async Task ADestinationAncestorReplacedByALinkBeforeTheRenameIsNeverCommitted()
+    {
+        SeedExistingInstall();
+        Resolve(GameA);
+        var worker = StartMove(custom);
+        var parent = Path.GetDirectoryName(custom)!;
+        var linked = false;
+        worker.Checkpoint = point =>
+        {
+            if (point != "verified")
+                return;
+            // The destination's parent becomes a link to a folder holding the same staging copy.
+            var moved = Path.Combine(root, "moved-parent");
+            Directory.Move(parent, moved);
+            try
+            {
+                Directory.CreateSymbolicLink(parent, moved);
+                linked = true;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+            {
+                // This machine cannot create links; the check is still exercised by the move back.
+                Directory.Move(moved, parent);
+            }
+        };
+
+        var (outcome, _) = await worker.RunAsync(CancellationToken.None);
+
+        if (!linked)
+            return;
+        Assert.Equal(StorageMoveOutcome.Failed, outcome);
+        Assert.Equal(1, Commit().Generation);
     }
 
     // ---------- helpers ----------
@@ -528,7 +841,12 @@ public sealed class StorageLocationTests : IDisposable
     }
 
     private StorageStartupContext Context(HumanCatalogueProcess process) =>
-        new(layout, process, lease, [], "hv6-shared", () => false, _ => true, _ => long.MaxValue / 4);
+        new(layout, process, lease, [], Mods, "hv6-shared", () => false, _ => true, _ => long.MaxValue / 4);
+
+    /// <summary>r1: a synthetic Penumbra mod folder, outside every folder the tests move to.</summary>
+    private string? ModsFolder() => Path.Combine(root, "penumbra-mods");
+
+    private Func<string?> Mods => ModsFolder;
 
     private StorageStartup Resolve(HumanCatalogueProcess process) => StorageStartupResolver.Resolve(Context(process));
 
@@ -536,7 +854,7 @@ public sealed class StorageLocationTests : IDisposable
     private StorageMoveWorker StartMove(string? target)
     {
         var active = StorageFiles.Read(layout.CommitPath, out StorageCommitRecord? commit) == StorageReadStatus.Read ? commit!.Root : null;
-        Assert.Null(StoragePending.Choose(layout, target, active, [], _ => true));
+        Assert.Null(StoragePending.Choose(layout, target, active, [], Mods, _ => true));
         var startup = Resolve(GameA);
         Assert.Equal(StorageStartupKind.MoveStarting, startup.Kind);
         var worker = StorageMoveWorker.Begin(layout, startup.Plan!, lease, GameA, "load", out var refusal);

@@ -69,6 +69,16 @@ public sealed class StorageLayout
     /// <summary>The shared humans' retention journal folder (never moved).</summary>
     public string SharedRoot(string holdFolder) => Path.Combine(ConfigDirectory, holdFolder);
 
+    /// <summary>
+    /// r1: a link (or a file) anywhere along <paramref name="path"/>. Inside
+    /// the plugin's settings folder the walk stops at that folder (checked
+    /// itself): its ancestors are Dalamud's and the system's, as before S1.
+    /// Anywhere else, every ancestor up to the drive is checked.
+    /// </summary>
+    public bool LinkInPath(string path) =>
+        StorageFiles.LinkInPath(path, StorageDestination.Overlaps(Normalize(path), ConfigDirectory) &&
+            Normalize(path).Length >= ConfigDirectory.Length ? ConfigDirectory : null);
+
     /// <summary>Two roots are the same location (null is the default). Windows paths: case is ignored.</summary>
     public static bool SameRoot(string? left, string? right) =>
         left is null || right is null

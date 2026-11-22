@@ -187,7 +187,7 @@ internal sealed class PluginConnection
         // S1: the appearance-data location first, before the cache, the saved looks' store or the human runner is built.
         // Only Ready composes appearances; a move starting or an unavailable location leaves them unavailable for this load.
         Storage = new StorageLocationRun(new StorageLayout(paths.ConfigDirectory), HumanCatalogueRun.CurrentProcess(),
-            StorageLocationRun.ForbiddenRoots(pluginInterface, paths.ConfigDirectory), log);
+            StorageLocationRun.ForbiddenRoots(pluginInterface, paths.ConfigDirectory), StorageLocationRun.PenumbraModFolder(pluginInterface), log);
         var storage = Storage.Startup;
         AppearanceBlobCache? appearanceCache = null;
         AppearanceTransferClient? appearanceTransfer = null;

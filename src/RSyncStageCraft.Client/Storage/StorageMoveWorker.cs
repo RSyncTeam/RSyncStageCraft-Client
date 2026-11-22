@@ -126,17 +126,21 @@ public sealed class StorageMoveWorker
         var staging = StorageLayout.Staging(destination, plan.MoveId);
         var journal = new StorageMoveJournal(StorageMoveJournal.CurrentFormat, plan.MoveId, plan.Source, destination, plan.DestinationRoot,
             plan.Park, plan.BaseGeneration, plan.CatalogueId, process.Id, process.StartTicksUtc, loadId, StorageMoveState.Copying, null);
+        // r1: the source is confirmed before anything is written.
+        ConfirmSource();
 
         if (plan.Park)
         {
             // P1 to P4: the old, tombstoned default copy is parked; the active catalogue (a custom root) is not touched.
             var parked = layout.Parked(plan.MoveId);
             progress = "Parking the old default copy.";
+            ConfirmOldDefault(parked);
             journal = journal with { State = StorageMoveState.Parking, Intent = new StorageMoveIntent(layout.DefaultCatalogue, parked) };
             StorageFiles.Write(layout.JournalPath, journal);
             Reach("park-journal");
             StorageFiles.WriteText(StorageLayout.ParkMarker(layout.DefaultCatalogue, plan.MoveId), plan.MoveId);
             Reach("park-marker");
+            ConfirmOldDefault(parked);
             Directory.Move(layout.DefaultCatalogue, parked);
             Reach("park-renamed");
             journal = journal with { State = StorageMoveState.Parked, Intent = null };
@@ -152,10 +156,13 @@ public sealed class StorageMoveWorker
         StorageFiles.Write(layout.JournalPath, journal);
         Reach("copying");
 
-        // 2. The copy, its transaction marker first.
-        var inventory = Inventory(plan.Source);
+        // 2. The copy, its transaction marker first. r1: the targets and every ancestor are checked again first.
+        var inventory = Inventory(layout, plan.Source);
+        ConfirmTargets(staging);
+        if (Directory.Exists(StorageLayout.StagingParent(destination, plan.MoveId)))
+            throw new StorageMoveException("the staging folder already exists");
         Directory.CreateDirectory(staging);
-        if (!StorageFiles.IsPlainFolder(staging))
+        if (!StorageFiles.IsPlainFolder(staging) || layout.LinkInPath(staging))
             throw new StorageMoveException("the staging folder is a link");
         StorageFiles.WriteText(StorageLayout.MoveMarker(staging, plan.MoveId), plan.MoveId);
         Reach("marker");
@@ -171,7 +178,7 @@ public sealed class StorageMoveWorker
             Reach("file");
         }
 
-        // 3. Verified: every file again, then the store's own read-only listing of both.
+        // 3. Verified: every file again, every stored file against its own hash name, then the store's read-only listing of both.
         progress = "Verifying the copy.";
         foreach (var (relative, size, hash) in copied)
         {
@@ -179,8 +186,16 @@ public sealed class StorageMoveWorker
             var (copySize, copyHash) = await HashAsync(Path.Combine(staging, relative), cancellationToken).ConfigureAwait(false);
             if (copySize != size || copyHash != hash)
                 throw new StorageMoveException("a copied file does not verify");
+            // r1: a stored file's name is its SHA-256; the copy must hash to exactly that name.
+            if (BlobName(relative) is { } named && !string.Equals(named, copyHash, StringComparison.OrdinalIgnoreCase))
+                throw new StorageMoveException("a stored file does not match its hash name");
         }
-        if (!SameListing(HumanCatalogueStore.ListReadOnly(plan.Source), HumanCatalogueStore.ListReadOnly(staging)))
+        var sourceList = HumanCatalogueStore.ListReadOnly(plan.Source);
+        var copyList = HumanCatalogueStore.ListReadOnly(staging);
+        // r1: no unreadable entry, and every look's referenced files present with their sizes (their hashes were checked above).
+        if (!Complete(copyList) || !Complete(sourceList))
+            throw new StorageMoveException("the copy has an unreadable entry or an incomplete look");
+        if (!SameListing(sourceList, copyList))
             throw new StorageMoveException("the copy does not list as the source does");
         journal = journal with { State = StorageMoveState.Verified };
         StorageFiles.Write(layout.JournalPath, journal);
@@ -188,6 +203,10 @@ public sealed class StorageMoveWorker
         cancellationToken.ThrowIfCancellationRequested();
 
         // 4. The rename: the intent first. An empty destination folder (allowed by the checks) is removed so the rename can take its place.
+        ConfirmSource();
+        ConfirmTargets(staging);
+        if (!StorageStartupResolver.CarriesMarker(layout, staging, plan.MoveId) || !StorageFiles.IsConfirmedCatalogue(layout, staging, plan.CatalogueId))
+            throw new StorageMoveException("the staging copy could not be confirmed");
         StorageFiles.TryRemoveEmptyFolder(destination);
         if (Directory.Exists(destination) || File.Exists(destination))
             throw new StorageMoveException("the destination is no longer free");
@@ -201,7 +220,11 @@ public sealed class StorageMoveWorker
         Reach("renamed");
         cancellationToken.ThrowIfCancellationRequested();
 
-        // 5. The commit: the record's rename is the only commit.
+        // 5. The commit: the record's rename is the only commit. r1: the copy is confirmed where it now is, first.
+        if (!StorageStartupResolver.CarriesMarker(layout, destination, plan.MoveId) || !StorageFiles.IsConfirmedCatalogue(layout, destination, plan.CatalogueId))
+            throw new StorageMoveException("the copy could not be confirmed at its destination");
+        if (plan.DestinationRoot is not null && StorageDestination.EmptyTarget(layout.Cache(plan.DestinationRoot), StorageLayout.CacheFolder) is not null)
+            throw new StorageMoveException("the new download cache folder is no longer empty");
         var generation = plan.BaseGeneration + 1;
         StorageFiles.Write(layout.CommitPath, new StorageCommitRecord(StorageCommitRecord.CurrentFormat, generation, plan.DestinationRoot, plan.CatalogueId));
         Reach("committed-unrecorded");
@@ -210,24 +233,96 @@ public sealed class StorageMoveWorker
         journal = journal with { State = StorageMoveState.Committed };
         StorageFiles.Write(layout.JournalPath, journal);
         Reach("committed");
-        Finish(layout, journal, generation, Checkpoint);
+        var marked = Finish(layout, journal, generation, Checkpoint);
         return (StorageMoveOutcome.Finished,
-            "The move finished. Reload the plugin to use saved looks at the new location; the old folder is kept, marked as moved, and never used again.");
+            "The move finished. Reload the plugin to use saved looks at the new location; the old folder is kept, " +
+            (marked ? "marked as moved, and never used again." : "but could not be reached to be marked as moved; it is never used again."));
     }
+
+    /// <summary>r1: the source is still this catalogue, reached without a link, and not tombstoned.</summary>
+    private void ConfirmSource()
+    {
+        if (!StorageFiles.IsConfirmedCatalogue(layout, Plan.Source, Plan.CatalogueId) || File.Exists(Path.Combine(Plan.Source, StorageLayout.TombstoneFile)))
+            throw new StorageMoveException("the saved looks folder could not be confirmed");
+    }
+
+    /// <summary>r1: the old default is still the tombstoned copy of this catalogue, and the parking place is free.</summary>
+    private void ConfirmOldDefault(string parked)
+    {
+        if (!StorageFiles.IsConfirmedCatalogue(layout, layout.DefaultCatalogue, Plan.CatalogueId) ||
+            !File.Exists(Path.Combine(layout.DefaultCatalogue, StorageLayout.TombstoneFile)) ||
+            Directory.Exists(parked) || File.Exists(parked) || layout.LinkInPath(parked))
+            throw new StorageMoveException("the old default copy could not be confirmed for parking");
+    }
+
+    /// <summary>r1: the destination's parent and the staging copy are reached without a link, and a new root's targets are still free.</summary>
+    private void ConfirmTargets(string staging)
+    {
+        if (layout.LinkInPath(staging) || layout.LinkInPath(Plan.Destination))
+            throw new StorageMoveException("the destination is reached through a link");
+        if (Plan.DestinationRoot is not null &&
+            StorageDestination.EmptyTarget(layout.Cache(Plan.DestinationRoot), StorageLayout.CacheFolder) is not null)
+            throw new StorageMoveException("the new download cache folder is no longer empty");
+        if (StorageDestination.EmptyTarget(Plan.Destination, StorageLayout.CatalogueFolder) is not null)
+            throw new StorageMoveException("the destination is no longer free");
+    }
+
+    /// <summary>r1: the hash a stored file's name states, or null for a file that is not a stored file.</summary>
+    private static string? BlobName(string relative)
+    {
+        if (Path.GetDirectoryName(relative) != "blobs")
+            return null;
+        var name = Path.GetFileNameWithoutExtension(relative);
+        return IsHashName(name) ? name : throw new StorageMoveException("a stored file's name is not a hash");
+    }
+
+    private static bool IsHashName(string name) =>
+        name.Length == 64 && name.All(character => character is >= '0' and <= '9' or >= 'a' and <= 'f');
+
+    private static bool Complete(HumanCatalogueList list) => list.UnreadableEntries == 0 && list.Entries.All(entry => entry.Complete);
 
     /// <summary>
     /// Finishing a committed move, idempotently: each step checks first, so a
     /// crash at any point (after the marker was removed but before the journal
-    /// was deleted included) is finished again at the next load. The tombstone
-    /// goes into the source if it is not there yet; the marker is removed from
-    /// the live catalogue if still there; the empty staging folder is removed;
-    /// the journal is deleted; then a pending choice of this destination.
+    /// was deleted included) is finished again at the next load.
+    /// <list type="number">
+    /// <item>r1: the destination must be confirmed (plain, reached without a
+    /// link, with this catalogue's id), or nothing is changed.</item>
+    /// <item>r1: the tombstone is written only into a confirmed source (this
+    /// catalogue's id, reached without a link). One already there is accepted
+    /// only if it is this move's own; any other tombstone, or a source that
+    /// exists but cannot be confirmed, stops the finish with nothing changed.
+    /// A source that cannot be reached at all is not marked, and that is
+    /// reported (false).</item>
+    /// <item>The marker is removed from the live catalogue if still there; the
+    /// empty staging folder is removed; the journal is deleted; then a pending
+    /// choice of this destination.</item>
+    /// </list>
     /// </summary>
-    internal static void Finish(StorageLayout layout, StorageMoveJournal journal, long generation, Action<string>? checkpoint)
+    internal static bool Finish(StorageLayout layout, StorageMoveJournal journal, long generation, Action<string>? checkpoint)
     {
-        var tombstone = Path.Combine(journal.Source, StorageLayout.TombstoneFile);
-        if (StorageFiles.IsPlainFolder(journal.Source) && !File.Exists(tombstone))
-            StorageFiles.Write(tombstone, new StorageTombstone(StorageTombstone.CurrentFormat, journal.MoveId, generation, journal.DestinationRoot));
+        if (!StorageFiles.IsConfirmedCatalogue(layout, journal.Destination, journal.CatalogueId))
+            throw new StorageMoveException("the committed destination could not be confirmed");
+        var marked = false;
+        if (Directory.Exists(journal.Source) || File.Exists(journal.Source))
+        {
+            if (!StorageFiles.IsConfirmedCatalogue(layout, journal.Source, journal.CatalogueId))
+                throw new StorageMoveException("the old folder could not be confirmed as these saved looks, so it was not marked");
+            var tombstone = Path.Combine(journal.Source, StorageLayout.TombstoneFile);
+            var mine = new StorageTombstone(StorageTombstone.CurrentFormat, journal.MoveId, generation, journal.DestinationRoot);
+            switch (StorageFiles.Read(tombstone, out StorageTombstone? found))
+            {
+                case StorageReadStatus.Absent:
+                    StorageFiles.Write(tombstone, mine);
+                    break;
+                case StorageReadStatus.Read when found!.Format == mine.Format && found.MoveId == mine.MoveId && found.Generation == mine.Generation &&
+                    StorageLayout.SameRoot(found.Root, mine.Root):
+                    break;
+                default:
+                    throw new StorageMoveException("the old folder already carries an unrelated tombstone");
+            }
+            marked = true;
+        }
         checkpoint?.Invoke("tombstone");
         StorageFiles.TryDeleteFile(StorageLayout.MoveMarker(journal.Destination, journal.MoveId));
         if (File.Exists(StorageLayout.MoveMarker(journal.Destination, journal.MoveId)))
@@ -238,12 +333,13 @@ public sealed class StorageMoveWorker
         checkpoint?.Invoke("journal-removed");
         if (StoragePending.Read(layout, out var pending) == StorageReadStatus.Read && StorageLayout.SameRoot(pending!.Root, journal.DestinationRoot))
             StorageFiles.TryDeleteFile(layout.PendingPath);
+        return marked;
     }
 
     /// <summary>The bytes and number of files a move copies.</summary>
-    internal static (long Bytes, int Files) Measure(string source)
+    internal static (long Bytes, int Files) Measure(StorageLayout layout, string source)
     {
-        var inventory = Inventory(source);
+        var inventory = Inventory(layout, source);
         return (inventory.Sum(relative => new FileInfo(Path.Combine(source, relative)).Length), inventory.Count);
     }
 
@@ -252,10 +348,10 @@ public sealed class StorageMoveWorker
     /// retention journal if present, every stored file and every entry file.
     /// Temporary files and anything else are not copied. A link anywhere refuses the move.
     /// </summary>
-    internal static IReadOnlyList<string> Inventory(string source)
+    internal static IReadOnlyList<string> Inventory(StorageLayout layout, string source)
     {
-        if (!StorageFiles.IsPlainFolder(source))
-            throw new StorageMoveException("the saved looks folder is missing or a link");
+        if (!StorageFiles.IsPlainFolder(source) || layout.LinkInPath(source))
+            throw new StorageMoveException("the saved looks folder is missing or reached through a link");
         var found = new List<string>();
         if (StorageFiles.ReadCatalogueId(source, out _) != StorageReadStatus.Read)
             throw new StorageMoveException("the catalogue id cannot be read");
@@ -278,6 +374,9 @@ public sealed class StorageMoveWorker
             {
                 if (StorageFiles.IsLink(new FileInfo(file)))
                     throw new StorageMoveException("a catalogue file is a link");
+                // r1: every stored file is named by its SHA-256 (checked against its content after the copy).
+                if (folder == "blobs" && !IsHashName(Path.GetFileNameWithoutExtension(file)))
+                    throw new StorageMoveException("a stored file's name is not a hash");
                 found.Add(Path.Combine(folder, Path.GetFileName(file)));
             }
         }

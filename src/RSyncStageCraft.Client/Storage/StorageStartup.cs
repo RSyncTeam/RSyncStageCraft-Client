@@ -50,6 +50,7 @@ public sealed record StorageStartupContext(
     HumanCatalogueProcess Process,
     IStorageMoveLease Lease,
     IReadOnlyList<string> Forbidden,
+    Func<string?> ModFolder,
     string SharedHoldFolder,
     Func<bool> RetentionMarkerSet,
     Func<string, bool> IsLocalFixed,
@@ -174,27 +175,33 @@ public static class StorageStartupResolver
         if (commit!.Generation == journal.BaseGeneration + 1 && StorageLayout.SameRoot(commit.Root, journal.DestinationRoot) &&
             commit.CatalogueId == journal.CatalogueId)
         {
-            if (!CarriesId(destination, journal.CatalogueId) || File.Exists(Path.Combine(destination, StorageLayout.TombstoneFile)))
-                return "a committed storage move's destination is missing or does not match; nothing was changed";
-            if (CarriesMarker(staging, journal.MoveId))
+            if (!StorageFiles.IsConfirmedCatalogue(layout, destination, journal.CatalogueId) || File.Exists(Path.Combine(destination, StorageLayout.TombstoneFile)))
+                return "a committed storage move's destination is missing, reached through a link, or does not match; nothing was changed";
+            if (CarriesMarker(layout, staging, journal.MoveId))
                 return "a committed storage move's copy is at both its staging folder and its destination; nothing was changed";
+            bool marked;
             try
             {
-                StorageMoveWorker.Finish(layout, journal, commit.Generation, checkpoint);
+                marked = StorageMoveWorker.Finish(layout, journal, commit.Generation, checkpoint);
             }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or StorageMoveException)
+            catch (StorageMoveException exception)
+            {
+                return $"a committed storage move could not be finished ({exception.Message}); nothing else was changed, and it is tried again at the next load";
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
                 return $"a committed storage move could not be finished ({exception.GetType().Name}); it is tried again at the next load";
             }
-            notes.Add("An interrupted storage move had committed; it was finished.");
+            notes.Add("An interrupted storage move had committed; it was finished." +
+                (marked ? string.Empty : " The old folder could not be reached, so it was not marked as moved; it is never used."));
             return null;
         }
         if (commit.Generation != journal.BaseGeneration || commit.CatalogueId != journal.CatalogueId ||
             !string.Equals(StorageLayout.Normalize(layout.Catalogue(commit.Root)), StorageLayout.Normalize(journal.Source), StringComparison.OrdinalIgnoreCase))
             return "a storage move was interrupted and the location record does not match its journal; nothing was changed";
 
-        var atStaging = CarriesMarker(staging, journal.MoveId);
-        var atDestination = CarriesMarker(destination, journal.MoveId);
+        var atStaging = CarriesMarker(layout, staging, journal.MoveId);
+        var atDestination = CarriesMarker(layout, destination, journal.MoveId);
         switch (journal.State)
         {
             case StorageMoveState.Parking:
@@ -224,18 +231,26 @@ public static class StorageStartupResolver
                 return Abandon(layout, journal, notes,
                     atStaging ? "a partial copy was left at its staging folder and is never used" : "no copy was made");
             case StorageMoveState.Verified:
-                if (atStaging && !atDestination)
+            case StorageMoveState.Renamed:
+            {
+                // r1: a copy already set aside by an earlier, interrupted recovery is recognised by its marker and id.
+                var aside = StorageLayout.Abandoned(destination, journal.MoveId);
+                var asideThere = Directory.Exists(aside) || File.Exists(aside);
+                var setAside = CarriesMarker(layout, aside, journal.MoveId) && StorageFiles.IsConfirmedCatalogue(layout, aside, journal.CatalogueId);
+                if (asideThere)
+                    folders.Add(aside);
+                if (journal.State == StorageMoveState.Verified && atStaging && !atDestination && !asideThere)
                 {
                     folders.Add(StorageLayout.StagingParent(destination, journal.MoveId));
                     return Abandon(layout, journal, notes, "a verified copy was not used and is left at its staging folder");
                 }
-                if (atDestination && !atStaging && journal.Intent is not null)
+                var renamed = journal.State == StorageMoveState.Renamed || journal.Intent is not null;
+                if (renamed && atDestination && !atStaging && !asideThere)
                     return SetAside(layout, journal, notes, folders);
+                if (renamed && setAside && !atDestination && !atStaging)
+                    return Abandon(layout, journal, notes, "the uncommitted copy was set aside earlier and is never used");
                 return "an interrupted storage move's copy could not be located unambiguously; nothing was changed";
-            case StorageMoveState.Renamed:
-                if (atDestination && !atStaging)
-                    return SetAside(layout, journal, notes, folders);
-                return "an interrupted storage move's copy could not be located unambiguously; nothing was changed";
+            }
             default:
                 // Committed with the record still at its base generation cannot happen in order.
                 return "an interrupted storage move's journal and location record disagree; nothing was changed";
@@ -247,7 +262,9 @@ public static class StorageStartupResolver
     {
         var aside = StorageLayout.Abandoned(journal.Destination, journal.MoveId);
         folders.Add(aside);
-        if (Directory.Exists(aside) || File.Exists(aside) || !CarriesId(journal.Destination, journal.CatalogueId))
+        // r1: the destination is rechecked just before the rename: reached without a link, with this move's marker and this catalogue's id.
+        if (Directory.Exists(aside) || File.Exists(aside) || !StorageFiles.IsConfirmedCatalogue(layout, journal.Destination, journal.CatalogueId) ||
+            !CarriesMarker(layout, journal.Destination, journal.MoveId) || layout.LinkInPath(aside))
             return "an uncommitted copy at the destination could not be set aside; nothing was changed";
         try
         {
@@ -260,18 +277,27 @@ public static class StorageStartupResolver
         return Abandon(layout, journal, notes, "the uncommitted copy at the destination was set aside and is never used");
     }
 
+    /// <summary>
+    /// r1: abandonment is durable before the journal closes. The pending
+    /// choice is withdrawn first and must be gone; only then is the journal
+    /// deleted. If either step fails or is interrupted, the journal is still
+    /// there, so the next load recovers again (every case is recognised again,
+    /// a copy already set aside included) and never reaches the pending
+    /// choice; the move is never retried without the owner choosing it again.
+    /// </summary>
     private static string? Abandon(StorageLayout layout, StorageMoveJournal journal, List<string> notes, string what)
     {
+        StorageFiles.TryDeleteFile(layout.PendingPath);
+        if (File.Exists(layout.PendingPath) || Directory.Exists(layout.PendingPath))
+            return "an interrupted storage move's pending choice could not be withdrawn; the move is not retried, and recovery runs again at the next load";
         try
         {
             File.Delete(layout.JournalPath);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            return $"an interrupted storage move could not be closed ({exception.GetType().Name}); nothing else was changed";
+            return $"an interrupted storage move could not be closed ({exception.GetType().Name}); its choice is already withdrawn, and recovery runs again at the next load";
         }
-        // The choice is withdrawn too, so an interrupted move is never retried without the owner choosing it again.
-        StorageFiles.TryDeleteFile(layout.PendingPath);
         notes.Add($"An interrupted storage move was abandoned: {what}. Saved looks stay at their previous location; choose the move again to retry it.");
         return null;
     }
@@ -330,15 +356,8 @@ public static class StorageStartupResolver
     {
         try
         {
-            if (commit.Root is not null)
-            {
-                for (var folder = StorageLayout.Normalize(commit.Root); folder is not null; folder = Path.GetDirectoryName(folder))
-                {
-                    var info = new DirectoryInfo(folder);
-                    if (info.Exists && StorageFiles.IsLink(info))
-                        return "the saved looks location is reached through a link; it was not opened";
-                }
-            }
+            if (layout.LinkInPath(catalogue))
+                return "the saved looks location is reached through a link; it was not opened";
             if (!Directory.Exists(catalogue))
                 return "the saved looks folder is missing (is its drive connected?); it was not opened or recreated";
             if (!StorageFiles.IsPlainFolder(catalogue))
@@ -370,11 +389,26 @@ public static class StorageStartupResolver
             return "shared-look files are still held from an earlier load of this game process (restart the game first)";
         if (context.RetentionMarkerSet())
             return "saved-look files are still held in this game process (restart the game first)";
+        // r1: only a wholly readable, complete catalogue is moved (the worker verifies every stored file's hash again).
+        try
+        {
+            var listed = HumanCatalogueStore.ListReadOnly(source);
+            if (listed.UnreadableEntries != 0 || listed.Entries.Any(entry => !entry.Complete))
+                return $"the saved looks have {listed.UnreadableEntries} unreadable entr(ies) and {listed.Entries.Count(entry => !entry.Complete)} " +
+                    "incomplete look(s); a move needs every entry readable and complete";
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return $"the saved looks could not be listed ({exception.GetType().Name})";
+        }
         var destination = layout.Catalogue(target);
         var park = false;
         if (target is not null)
         {
-            var refusal = StorageDestination.Refusal(target, layout, commit.Root, context.Forbidden, context.IsLocalFixed);
+            // r1: Penumbra's mod folder is excluded too; a root is never accepted without that check.
+            if (StorageDestination.WithModFolder(context.Forbidden, context.ModFolder, out var modRefusal) is not { } guarded)
+                return modRefusal!.TrimEnd('.');
+            var refusal = StorageDestination.Refusal(target, layout, commit.Root, guarded, context.IsLocalFixed);
             if (refusal is not null)
                 return refusal.TrimEnd('.');
         }
@@ -388,7 +422,7 @@ public static class StorageStartupResolver
         int files;
         try
         {
-            (bytes, files) = StorageMoveWorker.Measure(source);
+            (bytes, files) = StorageMoveWorker.Measure(layout, source);
         }
         catch (StorageMoveException exception)
         {
@@ -413,6 +447,11 @@ public static class StorageStartupResolver
         var catalogue = layout.DefaultCatalogue;
         try
         {
+            if (layout.LinkInPath(layout.ConfigDirectory))
+                return "the plugin's settings folder is a link";
+            // r1: the default download cache is reused as it is, but only as a plain folder (or absent).
+            if (File.Exists(layout.DefaultCache) || Directory.Exists(layout.DefaultCache) && !StorageFiles.IsPlainFolder(layout.DefaultCache))
+                return "the default download cache location is a file or a link";
             if (File.Exists(catalogue))
                 return "the default saved looks location is a file";
             if (!Directory.Exists(catalogue) || !Directory.EnumerateFileSystemEntries(catalogue).Any())
@@ -432,13 +471,9 @@ public static class StorageStartupResolver
         }
     }
 
-    /// <summary>The folder exists, is plain, and carries this move's marker.</summary>
-    internal static bool CarriesMarker(string folder, string moveId) =>
-        StorageFiles.IsPlainFolder(folder) && File.Exists(StorageLayout.MoveMarker(folder, moveId));
-
-    /// <summary>The folder exists, is plain, and carries this catalogue id.</summary>
-    internal static bool CarriesId(string folder, string catalogueId) =>
-        StorageFiles.IsPlainFolder(folder) && StorageFiles.ReadCatalogueId(folder, out var id) == StorageReadStatus.Read && id == catalogueId;
+    /// <summary>The folder exists, is plain, is reached without a link (r1), and carries this move's marker.</summary>
+    internal static bool CarriesMarker(StorageLayout layout, string folder, string moveId) =>
+        StorageFiles.IsPlainFolder(folder) && !layout.LinkInPath(folder) && File.Exists(StorageLayout.MoveMarker(folder, moveId));
 
     private static bool Valid(StorageCommitRecord commit) =>
         commit.Format == StorageCommitRecord.CurrentFormat && commit.Generation >= 1 && StorageFiles.IsId(commit.CatalogueId) &&

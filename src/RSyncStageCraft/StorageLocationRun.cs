@@ -28,16 +28,18 @@ internal sealed class StorageLocationRun
     private string? moveText;
     private volatile bool shutDown;
 
-    internal StorageLocationRun(StorageLayout layout, HumanCatalogueProcess process, IReadOnlyList<string> forbidden, Action<string> log)
+    internal StorageLocationRun(StorageLayout layout, HumanCatalogueProcess process, IReadOnlyList<string> forbidden, Func<string?> modFolder,
+        Action<string> log)
     {
         Layout = layout ?? throw new ArgumentNullException(nameof(layout));
         Forbidden = forbidden ?? throw new ArgumentNullException(nameof(forbidden));
+        ModFolder = modFolder ?? throw new ArgumentNullException(nameof(modFolder));
         this.log = log ?? throw new ArgumentNullException(nameof(log));
         var lease = new ProcessStorageMoveLease();
         StorageStartup startup;
         try
         {
-            startup = StorageStartupResolver.Resolve(new StorageStartupContext(layout, process, lease, forbidden, HumanSharedActorRun.HoldFolder,
+            startup = StorageStartupResolver.Resolve(new StorageStartupContext(layout, process, lease, forbidden, modFolder, HumanSharedActorRun.HoldFolder,
                 () => HumanCatalogueRetentionMarker.IsSet(process, out _), StorageDestination.LocalFixedDrive, StorageDestination.FreeBytes));
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
@@ -78,6 +80,9 @@ internal sealed class StorageLocationRun
     /// <summary>The folders a destination may not overlap (besides the settings folder and the current root).</summary>
     internal IReadOnlyList<string> Forbidden { get; }
 
+    /// <summary>r1: Penumbra's mod folder, read when a root is checked; null when Penumbra does not report one (the root is then refused).</summary>
+    internal Func<string?> ModFolder { get; }
+
     internal StorageStartup Startup { get; }
 
     /// <summary>True when this load may compose appearances at <see cref="StorageStartup.CatalogueRoot"/> and <see cref="StorageStartup.CacheRoot"/>.</summary>
@@ -105,7 +110,7 @@ internal sealed class StorageLocationRun
         string? full = null;
         if (root is not null && (full = StorageDestination.Normalize(root, out var refusal)) is null)
             return refusal;
-        var result = StoragePending.Choose(Layout, full, Startup.ActiveRoot, Forbidden, StorageDestination.LocalFixedDrive);
+        var result = StoragePending.Choose(Layout, full, Startup.ActiveRoot, Forbidden, ModFolder, StorageDestination.LocalFixedDrive);
         if (result is null)
         {
             lock (gate)
@@ -157,6 +162,28 @@ internal sealed class StorageLocationRun
         {
             // Reported by the worker itself where it could be; the next load recovers from the journal.
         }
+    }
+
+    /// <summary>
+    /// r1: Penumbra's mod folder through its <c>GetModDirectory</c> read (the
+    /// one already on the allowlist); null when Penumbra is not ready or
+    /// reports none, so the root is refused rather than accepted unchecked.
+    /// </summary>
+    internal static Func<string?> PenumbraModFolder(IDalamudPluginInterface pluginInterface)
+    {
+        ArgumentNullException.ThrowIfNull(pluginInterface);
+        var read = new Penumbra.Api.IpcSubscribers.GetModDirectory(pluginInterface);
+        return () =>
+        {
+            try
+            {
+                return read.Invoke();
+            }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
+            {
+                return null;
+            }
+        };
     }
 
     /// <summary>

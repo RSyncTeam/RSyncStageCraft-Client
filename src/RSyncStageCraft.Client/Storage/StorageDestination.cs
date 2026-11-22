@@ -64,22 +64,9 @@ public static class StorageDestination
             return refusal;
         if (!isLocalFixed(full))
             return "That folder is not on a local fixed drive.";
-        // No link or reparse point anywhere along the path that exists now.
-        try
-        {
-            for (var folder = full; folder is not null; folder = Path.GetDirectoryName(folder))
-            {
-                if (File.Exists(folder))
-                    return "Part of that path is a file, not a folder.";
-                var info = new DirectoryInfo(folder);
-                if (info.Exists && StorageFiles.IsLink(info))
-                    return "Part of that path is a link or junction; choose a folder reached without one.";
-            }
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
-        {
-            return "That folder could not be checked.";
-        }
+        // No link or reparse point (or file) anywhere along the path that exists now.
+        if (StorageFiles.LinkInPath(full))
+            return "Part of that path is a link, a junction or a file; choose a folder reached without one.";
         var guarded = new List<string>(forbidden) { layout.ConfigDirectory };
         if (activeRoot is not null)
             guarded.Add(activeRoot);
@@ -97,24 +84,56 @@ public static class StorageDestination
             if (Overlaps(full, otherFull))
                 return "That folder overlaps the plugin's settings, the game, Dalamud or the current saved looks location.";
         }
-        var catalogue = layout.Catalogue(full);
+        // Both targets must be new: saved-looks (the copy's destination) and download-cache (r1: it must start empty).
+        return EmptyTarget(layout.Catalogue(full), StorageLayout.CatalogueFolder) ?? EmptyTarget(layout.Cache(full), StorageLayout.CacheFolder);
+    }
+
+    /// <summary>r1: null when <paramref name="target"/> is absent or an empty plain folder; otherwise why not.</summary>
+    internal static string? EmptyTarget(string target, string name)
+    {
         try
         {
-            if (File.Exists(catalogue))
-                return "That folder already holds a file named saved-looks.";
-            if (Directory.Exists(catalogue))
-            {
-                if (!StorageFiles.IsPlainFolder(catalogue))
-                    return "That folder's saved-looks folder is a link.";
-                if (Directory.EnumerateFileSystemEntries(catalogue).Any())
-                    return "That folder already has a saved-looks folder with something in it; choose another folder or empty it first.";
-            }
+            if (File.Exists(target))
+                return $"That folder already holds a file named {name}.";
+            if (!Directory.Exists(target))
+                return null;
+            if (!StorageFiles.IsPlainFolder(target))
+                return $"That folder's {name} folder is a link.";
+            if (Directory.EnumerateFileSystemEntries(target).Any())
+                return $"That folder already has a {name} folder with something in it; choose another folder or empty it first.";
+            return null;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             return "That folder could not be checked.";
         }
-        return null;
+    }
+
+    /// <summary>
+    /// r1: <paramref name="forbidden"/> with Penumbra's mod folder added; null
+    /// with a refusal when Penumbra does not report one, so a chosen root is
+    /// never accepted without that check.
+    /// </summary>
+    public static IReadOnlyList<string>? WithModFolder(IReadOnlyList<string> forbidden, Func<string?> modFolder, out string? refusal)
+    {
+        ArgumentNullException.ThrowIfNull(forbidden);
+        ArgumentNullException.ThrowIfNull(modFolder);
+        refusal = null;
+        string? mods;
+        try
+        {
+            mods = modFolder();
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            mods = null;
+        }
+        if (string.IsNullOrWhiteSpace(mods) || !Path.IsPathFullyQualified(mods))
+        {
+            refusal = "Penumbra's mod folder could not be read, so the folder could not be checked against it; load Penumbra and try again.";
+            return null;
+        }
+        return [.. forbidden, mods];
     }
 
     /// <summary>True when one path is the other or lies inside it (case ignored).</summary>
@@ -162,7 +181,8 @@ public static class StorageDestination
 public static class StoragePending
 {
     /// <summary>Records a move to <paramref name="root"/> (null: back to the default) for the next load; null when written, otherwise why not.</summary>
-    public static string? Choose(StorageLayout layout, string? root, string? activeRoot, IReadOnlyList<string> forbidden, Func<string, bool> isLocalFixed)
+    public static string? Choose(StorageLayout layout, string? root, string? activeRoot, IReadOnlyList<string> forbidden, Func<string?> modFolder,
+        Func<string, bool> isLocalFixed)
     {
         ArgumentNullException.ThrowIfNull(layout);
         string? full = null;
@@ -173,7 +193,9 @@ public static class StoragePending
                 return refusal;
             if (StorageLayout.SameRoot(full, activeRoot))
                 return "Saved looks are already in that folder.";
-            refusal = StorageDestination.Refusal(full, layout, activeRoot, forbidden, isLocalFixed);
+            if (StorageDestination.WithModFolder(forbidden, modFolder, out refusal) is not { } guarded)
+                return refusal;
+            refusal = StorageDestination.Refusal(full, layout, activeRoot, guarded, isLocalFixed);
             if (refusal is not null)
                 return refusal;
         }

@@ -192,6 +192,39 @@ internal static class StorageFiles
     internal static bool IsLink(FileSystemInfo info) =>
         info.LinkTarget is not null || (info.Attributes & FileAttributes.ReparsePoint) != 0;
 
+    /// <summary>
+    /// r1: true when any component of <paramref name="path"/> that exists now
+    /// (the path itself and every ancestor) is a link or reparse point, or is
+    /// a file where a folder is expected. Unreadable counts as true (fail closed).
+    /// </summary>
+    internal static bool LinkInPath(string path, string? boundary = null)
+    {
+        try
+        {
+            var stop = boundary is null ? null : Path.TrimEndingDirectorySeparator(Path.GetFullPath(boundary));
+            for (var folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)); folder is not null; folder = Path.GetDirectoryName(folder))
+            {
+                if (File.Exists(folder))
+                    return true;
+                var info = new DirectoryInfo(folder);
+                if (info.Exists && IsLink(info))
+                    return true;
+                // The walk ends at the boundary, which is itself checked.
+                if (stop is not null && string.Equals(folder, stop, StringComparison.OrdinalIgnoreCase))
+                    break;
+            }
+            return false;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return true;
+        }
+    }
+
+    /// <summary>r1: the folder is plain, reached without a link (see <see cref="StorageLayout.LinkInPath"/>), and carries <paramref name="catalogueId"/>.</summary>
+    internal static bool IsConfirmedCatalogue(StorageLayout layout, string folder, string catalogueId) =>
+        IsPlainFolder(folder) && !layout.LinkInPath(folder) && ReadCatalogueId(folder, out var id) == StorageReadStatus.Read && id == catalogueId;
+
     /// <summary>True when the folder exists, is a real folder and is not a link.</summary>
     internal static bool IsPlainFolder(string folder)
     {
