@@ -746,8 +746,11 @@ public sealed class ReleaseDebugSeparationTests
         var occupied = Plugin.Callers(target => target.Type == Hv6RunType && target.Name == "get_Occupied").ToArray();
         var unresolved = Plugin.ReferenceCallers(target => target.Type == host && target.Name == "get_UnresolvedPlaces").ToArray();
         Assert.Equal(new[] { new MethodName("RSyncStageCraft.PluginConnection", "OnFrameworkUpdate") }, released);
-        Assert.NotEmpty(occupied);
-        Assert.All(occupied, caller => Assert.StartsWith("RSyncStageCraft.PluginConnection", caller.Type, StringComparison.Ordinal));
+        // The plugin's composition reads the shared run's places for the creature host. C20: the shared run's own
+        // admission reads them too (AdmitNew passes them to the admission planner), and no other method does.
+        Assert.Contains(occupied, caller => caller.Type.StartsWith("RSyncStageCraft.PluginConnection", StringComparison.Ordinal));
+        Assert.Equal(new[] { new MethodName(Hv6RunType, "AdmitNew") },
+            occupied.Where(caller => !caller.Type.StartsWith("RSyncStageCraft.PluginConnection", StringComparison.Ordinal)).Distinct().ToArray());
         Assert.NotEmpty(unresolved);
         Assert.All(unresolved, caller => Assert.StartsWith("RSyncStageCraft.PluginConnection", caller.Type, StringComparison.Ordinal));
     }

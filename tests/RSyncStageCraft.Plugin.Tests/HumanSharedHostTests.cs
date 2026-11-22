@@ -120,6 +120,8 @@ public sealed class HumanSharedHostTests : IDisposable
     private void Tick(IReadOnlyList<HumanActorState> humans, bool complete = true)
     {
         host.Tick(View(humans));
+        // Barrier: a preparation the host cancelled during this tick (honoured by the fake's token callback) has ended.
+        ports.SettleEnded();
         Assert.True(ports.InFlight <= HumanSharedActorRun.PreparationSlots, $"{ports.InFlight} preparations in flight");
         Assert.True(host.Preparing <= HumanSharedActorRun.PreparationSlots, $"{host.Preparing} preparation slots in use");
         if (complete)
@@ -559,7 +561,7 @@ public sealed class HumanSharedHostTests : IDisposable
     }
 
     [Fact]
-    public void TheActorsTabsDeleteAndMoveReachOnlyTheSelectedObjectAndEachCompletionNamesItsOwn()
+    public async Task TheActorsTabsDeleteAndMoveReachOnlyTheSelectedObjectAndEachCompletionNamesItsOwn()
     {
         var humans = new[] { Human(1, 1), Human(2, 2), Human(3, 3, owner: Other) };
         UntilVisible(humans);
@@ -576,7 +578,11 @@ public sealed class HumanSharedHostTests : IDisposable
         // The completions arrive in the other order; each is reported for its own object, and neither changes a drawn human.
         sent[1].Reply.SetResult(Completed(ObjectMutationCompletionKind.Update));
         sent[0].Reply.SetResult(Completed(ObjectMutationCompletionKind.Delete));
+        // The host's operations resume after ConfigureAwait(false) on the thread pool: await the operations themselves
+        // (bounded). A fault rethrows here with its own type; a pending operation fails at the bound.
+        await Task.WhenAll(delete, move).WaitAsync(TimeSpan.FromSeconds(30));
         Assert.True(delete.IsCompletedSuccessfully && move.IsCompletedSuccessfully);
+        Assert.True((await delete).Completed && (await move).Completed);
         var short1 = Id(1).Value.ToString("N")[..8];
         var short2 = Id(2).Value.ToString("N")[..8];
         Assert.Contains(HumanSharedActorRun.LogPrefix + $"move (Actors): shared human {short1} done.", lines);
@@ -678,7 +684,40 @@ public sealed class HumanSharedHostTests : IDisposable
             return Task.CompletedTask;
         }
 
-        public void Background(Func<Task> work) => _ = work();
+        /// <summary>
+        /// The host's background start of a preparation. Its PrepareAsync calls <see cref="PrepareAsync"/> before its
+        /// first await, so the preparation just added is this task's; the task is kept as that preparation's barrier.
+        /// </summary>
+        public void Background(Func<Task> work)
+        {
+            var before = Pending.Count;
+            var task = work();
+            Assert.Equal(before + 1, Pending.Count);
+            Pending[^1].Host = task;
+        }
+
+        /// <summary>
+        /// The completion barrier. The host awaits the preparation with ConfigureAwait(false), so under the test
+        /// runner's synchronization context its continuation (the result published to its own pipeline, or a stale
+        /// result's holds closed, then its slot freed) runs on the thread pool, not inline in SetResult. This waits
+        /// for that task to end and requires it to end normally: a task still pending at the bound, or a faulted one,
+        /// fails the test with its own message. It is a wait for one known event, never a sleep or a retry.
+        /// </summary>
+        private static void Settled(PendingPreparation pending)
+        {
+            var host = pending.Host ?? throw new InvalidOperationException("the preparation has no host task");
+            Assert.True(((IAsyncResult)host).AsyncWaitHandle.WaitOne(Barrier), "the host's preparation task did not end within the bound");
+            Assert.True(host.IsCompletedSuccessfully, $"the host's preparation task ended {host.Status}: {host.Exception?.GetBaseException().GetType().Name}");
+        }
+
+        private static readonly TimeSpan Barrier = TimeSpan.FromSeconds(30);
+
+        /// <summary>The barrier for every preparation already ended (by the test or by a cancellation callback).</summary>
+        public void SettleEnded()
+        {
+            foreach (var pending in Pending.Where(pending => pending.Done).ToArray())
+                Settled(pending);
+        }
 
         public HumanCatalogueSpawnRead? ReadNow() => test.bundles.Values.First().Current();
 
@@ -692,7 +731,7 @@ public sealed class HumanSharedHostTests : IDisposable
             cancellationToken.Register(() =>
             {
                 if (HonourCancellation)
-                    Cancel(pending);
+                    CancelNow(pending);
             });
             return pending.Reply.Task;
         }
@@ -711,6 +750,7 @@ public sealed class HumanSharedHostTests : IDisposable
             pending.Ready = ready;
             End(pending);
             pending.Reply.SetResult((ready, null));
+            Settled(pending);
             return ready!;
         }
 
@@ -718,14 +758,29 @@ public sealed class HumanSharedHostTests : IDisposable
         {
             End(pending);
             pending.Reply.SetResult((null, refusal));
+            Settled(pending);
         }
 
+        /// <summary>The test ends a preparation as cancelled, then waits for the host's task to end (its slot freed).</summary>
         public void Cancel(PendingPreparation pending)
         {
-            if (pending.Done)
+            if (!CancelNow(pending))
                 return;
+            Settled(pending);
+        }
+
+        /// <summary>
+        /// A cancellation honoured from the token's callback. That callback runs inside the host's own cancel (the
+        /// game thread, during Tick), so it never waits there: the Tick helper's barrier (<see cref="SettleEnded"/>)
+        /// waits for the task once the host's tick has returned.
+        /// </summary>
+        private bool CancelNow(PendingPreparation pending)
+        {
+            if (pending.Done)
+                return false;
             End(pending);
             pending.Reply.TrySetCanceled(pending.Token);
+            return true;
         }
 
         private void End(PendingPreparation pending)
@@ -744,5 +799,8 @@ public sealed class HumanSharedHostTests : IDisposable
         public TaskCompletionSource<(HumanCatalogueSpawnReady? Ready, string? Refusal)> Reply { get; } = new();
         public HumanCatalogueSpawnReady? Ready { get; set; }
         public bool Done { get; set; }
+
+        /// <summary>The host's PrepareAsync task for this preparation (the completion barrier).</summary>
+        public Task? Host { get; set; }
     }
 }
