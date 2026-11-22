@@ -33,7 +33,9 @@ public sealed class HumanSharedHostTests : IDisposable
         new HashSet<string>([FakeHumanActorPenumbra.Skeleton, FakeHumanActorPenumbra.Deformer], StringComparer.OrdinalIgnoreCase);
 
     private readonly List<string> folders = [];
-    private readonly List<string> lines = [];
+    // The host's and the coordinator's log. Thread safe: the host's Actors-tab operations (and a preparation's
+    // continuation) resume after ConfigureAwait(false) on the thread pool and log from there.
+    private readonly LogRecorder lines = new();
     private readonly List<string> records = [];
     private readonly List<(object Request, TaskCompletionSource<ServerCommandResult> Reply)> sent = [];
     private readonly Dictionary<string, HumanCatalogueFixture> bundles = new(StringComparer.Ordinal);
@@ -789,6 +791,32 @@ public sealed class HumanSharedHostTests : IDisposable
             pending.Done = true;
             InFlight--;
         }
+    }
+
+    /// <summary>
+    /// A thread-safe log recorder: each append is taken under one lock, and every read (enumeration) is of a
+    /// snapshot copied under that lock, so no entry is lost to concurrent appends and no read sees a torn list.
+    /// </summary>
+    private sealed class LogRecorder : IEnumerable<string>
+    {
+        private readonly object gate = new();
+        private readonly List<string> entries = [];
+
+        public void Add(string line)
+        {
+            lock (gate)
+                entries.Add(line);
+        }
+
+        public IEnumerator<string> GetEnumerator()
+        {
+            string[] snapshot;
+            lock (gate)
+                snapshot = [.. entries];
+            return ((IEnumerable<string>)snapshot).GetEnumerator();
+        }
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
     }
 
     private sealed class PendingPreparation(RscObjectId id, string bundle, CancellationToken token)
