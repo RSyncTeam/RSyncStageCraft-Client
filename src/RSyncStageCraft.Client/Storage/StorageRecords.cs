@@ -68,6 +68,19 @@ public sealed record StorageTombstone(string Format, string MoveId, long Generat
     public const string CurrentFormat = "rsc-moved-away-1";
 }
 
+/// <summary>
+/// r2: <c>storage-history.json</c> in the plugin's settings folder, written by
+/// every committed move's finish before its journal is deleted. It is durable
+/// evidence that the saved looks were relocated: while it exists, a missing
+/// location record is never replaced by adopting the default folder.
+/// <see cref="Unmarked"/> lists old folders that could not be reached to be
+/// tombstoned (they are never used again, and are reported).
+/// </summary>
+public sealed record StorageHistory(string Format, string CatalogueId, long Generation, IReadOnlyList<string> Unmarked)
+{
+    public const string CurrentFormat = "rsc-storage-history-1";
+}
+
 /// <summary>S1: <c>storage-pending.json</c>, the owner's choice for the next load. <see cref="Root"/> null returns to the default.</summary>
 public sealed record StoragePendingChoice(string Format, string? Root)
 {

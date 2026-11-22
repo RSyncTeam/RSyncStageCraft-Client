@@ -294,6 +294,10 @@ public sealed class StorageMoveWorker
     /// exists but cannot be confirmed, stops the finish with nothing changed.
     /// A source that cannot be reached at all is not marked, and that is
     /// reported (false).</item>
+    /// <item>r2: <see cref="StorageHistory"/> is written (idempotently)
+    /// after those checks and before the tombstone, naming the old folder when
+    /// it could not be reached, so the evidence of the move outlives the
+    /// journal.</item>
     /// <item>The marker is removed from the live catalogue if still there; the
     /// empty staging folder is removed; the journal is deleted; then a pending
     /// choice of this destination.</item>
@@ -303,26 +307,34 @@ public sealed class StorageMoveWorker
     {
         if (!StorageFiles.IsConfirmedCatalogue(layout, journal.Destination, journal.CatalogueId))
             throw new StorageMoveException("the committed destination could not be confirmed");
-        var marked = false;
-        if (Directory.Exists(journal.Source) || File.Exists(journal.Source))
+        var reachable = Directory.Exists(journal.Source) || File.Exists(journal.Source);
+        var tombstone = Path.Combine(journal.Source, StorageLayout.TombstoneFile);
+        var mine = new StorageTombstone(StorageTombstone.CurrentFormat, journal.MoveId, generation, journal.DestinationRoot);
+        var tombstoned = false;
+        if (reachable)
         {
+            // Checked before anything is written: an unconfirmed source or an unrelated tombstone changes nothing.
             if (!StorageFiles.IsConfirmedCatalogue(layout, journal.Source, journal.CatalogueId))
                 throw new StorageMoveException("the old folder could not be confirmed as these saved looks, so it was not marked");
-            var tombstone = Path.Combine(journal.Source, StorageLayout.TombstoneFile);
-            var mine = new StorageTombstone(StorageTombstone.CurrentFormat, journal.MoveId, generation, journal.DestinationRoot);
             switch (StorageFiles.Read(tombstone, out StorageTombstone? found))
             {
                 case StorageReadStatus.Absent:
-                    StorageFiles.Write(tombstone, mine);
                     break;
                 case StorageReadStatus.Read when found!.Format == mine.Format && found.MoveId == mine.MoveId && found.Generation == mine.Generation &&
                     StorageLayout.SameRoot(found.Root, mine.Root):
+                    tombstoned = true;
                     break;
                 default:
                     throw new StorageMoveException("the old folder already carries an unrelated tombstone");
             }
-            marked = true;
         }
+        // r2: the relocation evidence is made durable before any tombstone and before the journal is deleted; an
+        // old folder that cannot be reached is recorded in it, so it can never be adopted later.
+        RecordHistory(layout, journal, generation, unmarked: reachable ? null : journal.Source);
+        checkpoint?.Invoke("history");
+        if (reachable && !tombstoned)
+            StorageFiles.Write(tombstone, mine);
+        var marked = reachable;
         checkpoint?.Invoke("tombstone");
         StorageFiles.TryDeleteFile(StorageLayout.MoveMarker(journal.Destination, journal.MoveId));
         if (File.Exists(StorageLayout.MoveMarker(journal.Destination, journal.MoveId)))
@@ -334,6 +346,32 @@ public sealed class StorageMoveWorker
         if (StoragePending.Read(layout, out var pending) == StorageReadStatus.Read && StorageLayout.SameRoot(pending!.Root, journal.DestinationRoot))
             StorageFiles.TryDeleteFile(layout.PendingPath);
         return marked;
+    }
+
+    /// <summary>
+    /// r2: records (idempotently) that this move committed, with the old
+    /// folder when it could not be marked. An unreadable history is never
+    /// overwritten: the finish stops and the journal stays.
+    /// </summary>
+    private static void RecordHistory(StorageLayout layout, StorageMoveJournal journal, long generation, string? unmarked)
+    {
+        var unmarkedList = new List<string>();
+        switch (StorageFiles.Read(layout.HistoryPath, out StorageHistory? found))
+        {
+            case StorageReadStatus.Absent:
+                break;
+            case StorageReadStatus.Read when found!.Format == StorageHistory.CurrentFormat && found.CatalogueId == journal.CatalogueId &&
+                found.Unmarked is not null && found.Generation <= generation:
+                unmarkedList.AddRange(found.Unmarked);
+                if (found.Generation == generation && (unmarked is null || found.Unmarked.Contains(unmarked, StringComparer.OrdinalIgnoreCase)))
+                    return;
+                break;
+            default:
+                throw new StorageMoveException("the storage history could not be read");
+        }
+        if (unmarked is not null && !unmarkedList.Contains(unmarked, StringComparer.OrdinalIgnoreCase))
+            unmarkedList.Add(unmarked);
+        StorageFiles.Write(layout.HistoryPath, new StorageHistory(StorageHistory.CurrentFormat, journal.CatalogueId, generation, unmarkedList));
     }
 
     /// <summary>The bytes and number of files a move copies.</summary>

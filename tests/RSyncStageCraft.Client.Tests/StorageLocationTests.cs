@@ -260,6 +260,7 @@ public sealed class StorageLocationTests : IDisposable
         { "renamed", false },
         { "committed-unrecorded", true },
         { "committed", true },
+        { "history", true },
         { "tombstone", true },
         { "marker-removed", true },
         { "journal-removed", true },
@@ -396,6 +397,7 @@ public sealed class StorageLocationTests : IDisposable
         { "renamed", false },
         { "committed-unrecorded", true },
         { "committed", true },
+        { "history", true },
         { "tombstone", true },
         { "marker-removed", true },
         { "journal-removed", true },
@@ -830,6 +832,137 @@ public sealed class StorageLocationTests : IDisposable
             return;
         Assert.Equal(StorageMoveOutcome.Failed, outcome);
         Assert.Equal(1, Commit().Generation);
+    }
+
+    // ---------- r2 regressions ----------
+
+    [Fact]
+    public void BootstrapRefusesALinkedSettingsFolderBeforeWritingAnything()
+    {
+        // r2 finding 1: the settings-folder boundary is checked before any id or record is written.
+        var real = Path.Combine(root, "real-config");
+        Directory.CreateDirectory(real);
+        CopyFolder(SeededCatalogue(), Path.Combine(real, StorageLayout.DefaultCatalogueFolder));
+        var linkedConfig = Path.Combine(root, "linked-config");
+        if (!TryLink(linkedConfig, real))
+            return;
+        var linked = new StorageLayout(linkedConfig);
+        var before = Snapshot(real);
+
+        var startup = StorageStartupResolver.Resolve(Context(GameA) with { Layout = linked });
+
+        Assert.Equal(StorageStartupKind.Unavailable, startup.Kind);
+        Assert.Equal(before, Snapshot(real));
+        Assert.False(File.Exists(Path.Combine(real, StorageLayout.CommitFile)));
+    }
+
+    [Fact]
+    public void BootstrapRefusesALinkedDefaultCatalogueBeforeWritingAnything()
+    {
+        var real = Path.Combine(root, "real-catalogue");
+        CopyFolder(SeededCatalogue(), real);
+        if (!TryLink(layout.DefaultCatalogue, real))
+            return;
+        var before = Snapshot(real);
+
+        Assert.Equal(StorageStartupKind.Unavailable, Resolve(GameA).Kind);
+        Assert.Equal(before, Snapshot(real));
+        Assert.False(File.Exists(layout.CommitPath));
+    }
+
+    [Fact]
+    public void AFirstInstallWhoseSettingsFolderDoesNotExistYetIsStillBootstrapped()
+    {
+        // r2: the boundary check does not refuse the legitimate case of a settings folder created at first load.
+        var fresh = new StorageLayout(Path.Combine(root, "not-yet", "config"));
+
+        var startup = StorageStartupResolver.Resolve(Context(GameA) with { Layout = fresh });
+
+        Assert.Equal(StorageStartupKind.Ready, startup.Kind);
+        Assert.True(File.Exists(fresh.CommitPath));
+        Assert.True(File.Exists(Path.Combine(fresh.DefaultCatalogue, StorageLayout.CatalogueIdFile)));
+    }
+
+    [Fact]
+    public async Task AnUnmarkedOldDefaultThatReturnsIsNeverAdoptedWhenTheRecordIsLaterMissing()
+    {
+        // r2 finding 2: the old folder could not be tombstoned, so the finish keeps durable evidence of the move.
+        SeedExistingInstall();
+        Resolve(GameA);
+        var worker = StartMove(custom);
+        CrashAt(worker, "committed-unrecorded");
+        await Assert.ThrowsAsync<Crash>(() => worker.RunAsync(CancellationToken.None));
+        var away = Path.Combine(root, "unplugged");
+        Directory.Move(layout.DefaultCatalogue, away);
+        Assert.Equal(worker.Plan.Destination, Resolve(GameB).CatalogueRoot);
+        Assert.False(File.Exists(layout.JournalPath));
+        Assert.Equal(StorageReadStatus.Read, StorageFiles.Read(layout.HistoryPath, out StorageHistory? history));
+        Assert.Contains(worker.Plan.Source, history!.Unmarked);
+
+        // The old default comes back untombstoned, and the location record is lost.
+        Directory.Move(away, layout.DefaultCatalogue);
+        File.Delete(layout.CommitPath);
+        var before = Snapshot(root);
+
+        var startup = Resolve(GameB);
+
+        Assert.Equal(StorageStartupKind.Unavailable, startup.Kind);
+        Assert.Null(startup.CatalogueRoot);
+        Assert.Equal(before, Snapshot(root));
+        Assert.False(File.Exists(layout.CommitPath));
+    }
+
+    [Fact]
+    public async Task AnyCommittedMoveLeavesEvidenceThatBlocksAdoptionWithoutItsRecord()
+    {
+        SeedExistingInstall();
+        Resolve(GameA);
+        Assert.Equal(StorageMoveOutcome.Finished, (await StartMove(custom).RunAsync(CancellationToken.None)).Outcome);
+        Assert.True(File.Exists(layout.HistoryPath));
+        // Even with the tombstone gone too, the default is not adopted.
+        File.Delete(Path.Combine(layout.DefaultCatalogue, StorageLayout.TombstoneFile));
+        File.Delete(layout.CommitPath);
+        var before = Snapshot(root);
+
+        Assert.Equal(StorageStartupKind.Unavailable, Resolve(GameA).Kind);
+        Assert.Equal(before, Snapshot(root));
+    }
+
+    [Fact]
+    public async Task AnUnreadableHistoryStopsTheFinishAndKeepsTheJournal()
+    {
+        SeedExistingInstall();
+        Resolve(GameA);
+        var worker = StartMove(custom);
+        CrashAt(worker, "committed-unrecorded");
+        await Assert.ThrowsAsync<Crash>(() => worker.RunAsync(CancellationToken.None));
+        File.WriteAllText(layout.HistoryPath, "{ not json");
+        var before = Snapshot(root);
+
+        Assert.Equal(StorageStartupKind.Unavailable, Resolve(GameB).Kind);
+        Assert.Equal(before, Snapshot(root));
+        Assert.True(File.Exists(layout.JournalPath));
+    }
+
+    /// <summary>A synthetic catalogue folder (the fixture's), for tests that place it themselves.</summary>
+    private string SeededCatalogue()
+    {
+        fixture ??= HumanCatalogueFixture.Create();
+        return fixture.Root;
+    }
+
+    /// <summary>Creates a directory link; false on a machine that cannot (the test then has nothing to check).</summary>
+    private static bool TryLink(string link, string target)
+    {
+        try
+        {
+            Directory.CreateSymbolicLink(link, target);
+            return true;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            return false;
+        }
     }
 
     // ---------- helpers ----------

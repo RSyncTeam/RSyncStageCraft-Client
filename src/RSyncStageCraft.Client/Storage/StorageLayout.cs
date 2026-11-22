@@ -19,6 +19,7 @@ public sealed class StorageLayout
     public const string CommitFile = "storage-location.json";
     public const string JournalFile = "storage-move.json";
     public const string PendingFile = "storage-pending.json";
+    public const string HistoryFile = "storage-history.json";
     public const string CatalogueIdFile = "catalogue-id";
     public const string TombstoneFile = "moved-away.json";
     public const string MoveMarkerPrefix = "rsc-move-";
@@ -41,6 +42,9 @@ public sealed class StorageLayout
     public string JournalPath => Path.Combine(ConfigDirectory, JournalFile);
 
     public string PendingPath => Path.Combine(ConfigDirectory, PendingFile);
+
+    /// <summary>r2: the durable evidence that a move has committed (see <see cref="StorageHistory"/>).</summary>
+    public string HistoryPath => Path.Combine(ConfigDirectory, HistoryFile);
 
     /// <summary>The saved looks' folder for a root (null: the default).</summary>
     public string Catalogue(string? root) => root is null ? DefaultCatalogue : Path.Combine(root, CatalogueFolder);

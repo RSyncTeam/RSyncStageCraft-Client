@@ -308,6 +308,14 @@ public static class StorageStartupResolver
         var catalogue = layout.DefaultCatalogue;
         try
         {
+            // r2: the settings-folder boundary first, before anything is created or changed.
+            if (layout.LinkInPath(layout.ConfigDirectory))
+                return "the plugin's settings folder is a link; no location record was written";
+            if (layout.LinkInPath(catalogue))
+                return "the default saved looks folder is a link or a file; no location record was written";
+            // r2: a committed move left durable evidence, so the default may be stale: never adopt it.
+            if (File.Exists(layout.HistoryPath) || Directory.Exists(layout.HistoryPath))
+                return "the storage location record is missing, but an earlier storage move committed; the default saved looks folder may be stale, so no location was opened";
             // A move happened (its tombstone is here) but the record is gone: the default may be stale.
             if (File.Exists(Path.Combine(catalogue, StorageLayout.TombstoneFile)))
                 return "the storage location record is missing, but the default saved looks folder is marked as moved; no location was opened";
