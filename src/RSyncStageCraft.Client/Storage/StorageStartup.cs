@@ -182,83 +182,94 @@ public static class StorageStartupResolver
         // then the in-use lock in the mode what is present needs.
         var postponed = false;
         StorageLockHold? recordLock = null;
-        if (first.MovePending || first.PassPending)
-        {
-            recordLock = context.Locks.TryRecord();
-            if (recordLock is null)
-            {
-                // A move journal is never recovered under a shared lock.
-                if (first.JournalPresent)
-                    return Unavailable(RecordLockBlocked, notes, folders);
-                notes.Add("The pending storage work was postponed: " + RecordLockBlocked + ".");
-                postponed = true;
-            }
-        }
-        var exclusive = first.JournalPresent || !postponed && first.NeedsExclusive;
-        var hold = context.Locks.TryInUse(exclusive);
-        if (hold is null && exclusive && !first.JournalPresent)
-        {
-            postponed = true;
-            hold = context.Locks.TryInUse(exclusive: false);
-        }
-        if (hold is null)
-        {
-            recordLock?.Dispose();
-            return Unavailable(InUseBlocked, notes, folders);
-        }
-        if (!hold.Exclusive)
-        {
-            // A shared load starts nothing: the record lock is not needed.
-            recordLock?.Dispose();
-            recordLock = null;
-        }
-
-        // 4. Read again under the lock.
-        var again = Inspect(context);
-        if (!hold.Exclusive && again.JournalPresent)
-        {
-            hold.Dispose();
-            return Unavailable(ChangedWhileStarting, notes, folders);
-        }
-        if (!hold.Exclusive && again.NeedsExclusive)
-            postponed = true;
-        // A move or pass may start only under both locks.
-        var allowStart = hold.Exclusive && recordLock is not null && !postponed;
-
-        // 5. Only now, S1's mutating steps (and S2's admission).
-        StorageStartup result;
+        StorageLockHold? hold = null;
         try
         {
-            result = Apply(context, allowStart, postponed, notes, folders);
+            if (first.MovePending || first.PassPending)
+            {
+                recordLock = context.Locks.TryRecord();
+                if (recordLock is null)
+                {
+                    // A move journal is never recovered under a shared lock.
+                    if (first.JournalPresent)
+                        return Unavailable(RecordLockBlocked, notes, folders);
+                    notes.Add("The pending storage work was postponed: " + RecordLockBlocked + ".");
+                    postponed = true;
+                }
+            }
+            var exclusive = first.JournalPresent || !postponed && first.NeedsExclusive;
+            hold = context.Locks.TryInUse(exclusive);
+            if (hold is null && exclusive && !first.JournalPresent)
+            {
+                postponed = true;
+                hold = context.Locks.TryInUse(exclusive: false);
+            }
+            if (hold is null)
+            {
+                recordLock?.Dispose();
+                return Unavailable(InUseBlocked, notes, folders);
+            }
+            if (!hold.Exclusive)
+            {
+                // A shared load starts nothing: the record lock is not needed.
+                recordLock?.Dispose();
+                recordLock = null;
+            }
+
+            // 4. Read again under the lock.
+            var again = Inspect(context);
+            if (!hold.Exclusive && again.JournalPresent)
+            {
+                hold.Dispose();
+                return Unavailable(ChangedWhileStarting, notes, folders);
+            }
+            if (!hold.Exclusive && again.NeedsExclusive)
+                postponed = true;
+            // A move or pass may start only under both locks.
+            var allowStart = hold.Exclusive && recordLock is not null && !postponed;
+
+            // 5. Only now, S1's mutating steps (and S2's admission).
+            StorageStartup result;
+            try
+            {
+                result = Apply(context, allowStart, postponed, notes, folders);
+            }
+            catch
+            {
+                hold.Dispose();
+                recordLock?.Dispose();
+                throw;
+            }
+            switch (result.Kind)
+            {
+                case StorageStartupKind.MoveStarting:
+                    // The move's worker owns the in-use lock; S2's record lock was needed only to start it.
+                    recordLock?.Dispose();
+                    return result with { Hold = hold };
+                case StorageStartupKind.CompressionStarting:
+                    return result with { Hold = hold, RecordHold = recordLock };
+                case StorageStartupKind.Ready when !hold.Exclusive:
+                    return result with { Hold = hold };
+                case StorageStartupKind.Ready:
+                    // Downgrade: nothing starts. Another load may take the exclusive lock in between; then this load is Unavailable.
+                    recordLock?.Dispose();
+                    hold.Dispose();
+                    var shared = context.Locks.TryInUse(exclusive: false);
+                    if (shared is null)
+                        return Unavailable(InUseBlocked, notes, folders);
+                    return result with { Hold = shared };
+                default:
+                    recordLock?.Dispose();
+                    hold.Dispose();
+                    return result;
+            }
         }
         catch
         {
-            hold.Dispose();
+            // Any unexpected exception (a lock open or a re-read that throws) releases what this load took; a hold is released once.
             recordLock?.Dispose();
+            hold?.Dispose();
             throw;
-        }
-        switch (result.Kind)
-        {
-            case StorageStartupKind.MoveStarting:
-                // The move's worker owns the in-use lock; S2's record lock was needed only to start it.
-                recordLock?.Dispose();
-                return result with { Hold = hold };
-            case StorageStartupKind.CompressionStarting:
-                return result with { Hold = hold, RecordHold = recordLock };
-            case StorageStartupKind.Ready when !hold.Exclusive:
-                return result with { Hold = hold };
-            case StorageStartupKind.Ready:
-                // Downgrade: nothing starts. Another load may take the exclusive lock in between; then this load is Unavailable.
-                recordLock?.Dispose();
-                hold.Dispose();
-                var shared = context.Locks.TryInUse(exclusive: false);
-                if (shared is null)
-                    return Unavailable(InUseBlocked, notes, folders);
-                return result with { Hold = shared };
-            default:
-                recordLock?.Dispose();
-                hold.Dispose();
-                return result;
         }
     }
 
@@ -283,7 +294,7 @@ public static class StorageStartupResolver
     /// <summary>
     /// S1's steps, unchanged and in their order, run only while the in-use
     /// lock is held: recovery, the first record, the pending choice and a
-    /// move's start. S2: when <paramref name="allowMove"/> is false (the lock
+    /// move's start. S2: when <paramref name="allowStart"/> is false (the lock
     /// is shared), a pending move is postponed, with its choice kept.
     /// </summary>
     internal static StorageStartup Apply(StorageStartupContext context, bool allowStart, bool postponed, List<string> notes, List<string> folders)
@@ -462,13 +473,15 @@ public static class StorageStartupResolver
             var state = HumanCatalogueJournal.AtLoad(root, context.Process, context.JournalCleanup, out _);
             // A cleared journal is probed again: none may remain.
             if (state == HumanCatalogueJournalState.Cleared && HumanCatalogueJournal.Probe(root, context.Process, out _, out _, out _) != HumanCatalogueJournalState.None)
-                state = HumanCatalogueJournalState.Unreadable;
+                return what + " files' retention record was cleared but one is still present; it was kept";
             switch (state)
             {
                 case HumanCatalogueJournalState.None or HumanCatalogueJournalState.Cleared:
                     break;
                 case HumanCatalogueJournalState.Foreign:
                     return what + " files may still be held by another game process (" + ForeignJournalNote + ")";
+                case HumanCatalogueJournalState.Unreadable:
+                    return what + " files' retention record could not be read; it was kept (restart the game; if it stays, see Settings, Storage)";
                 default:
                     return what + " files are still held from an earlier load of this game process (restart the game first)";
             }

@@ -157,7 +157,7 @@ public sealed class StorageNativeTests : IDisposable
     }
 
     [Fact]
-    public void TheWorkersOneHandleRefusesEveryOtherOpenUntilItCloses()
+    public async Task TheWorkersOneHandleRefusesEveryOtherOpenUntilItCloses()
     {
         var layout = new StorageLayout(Path.Combine(folder, "config"));
         Directory.CreateDirectory(layout.ConfigDirectory);
@@ -201,7 +201,7 @@ public sealed class StorageNativeTests : IDisposable
             }
         };
 
-        var (outcome, _) = worker.RunAsync(CancellationToken.None).GetAwaiter().GetResult();
+        var (outcome, _) = await worker.RunAsync(CancellationToken.None);
 
         Assert.Equal(StorageCompressionOutcome.Finished, outcome);
         Assert.Equal(6, refused.Count);

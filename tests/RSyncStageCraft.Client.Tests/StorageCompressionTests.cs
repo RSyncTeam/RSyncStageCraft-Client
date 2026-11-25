@@ -468,6 +468,25 @@ public sealed class StorageCompressionTests : IDisposable
     }
 
     [Fact]
+    public async Task AFileStepThatFailsStopsThePassWithItsResultRecordedAndTheLocksReleased()
+    {
+        Install();
+        Choose(StorageCompressionAction.Compress);
+        compression.FailStamp = true;
+        var (worker, locks) = Start();
+
+        var (outcome, text) = await worker.RunAsync(CancellationToken.None);
+
+        Assert.Equal(StorageCompressionOutcome.Stopped, outcome);
+        Assert.Contains("IOException", text, StringComparison.Ordinal);
+        Assert.Equal(StorageCompressionState.Stopped, Pass().State);
+        Assert.NotNull(Pass().Result!.StopHash);
+        Assert.DoesNotContain(compression.Log, entry => entry.StartsWith("set", StringComparison.Ordinal));
+        Assert.Equal(2, locks.Releases.Count);
+        Assert.Null(lease.Value);
+    }
+
+    [Fact]
     public async Task DiskFullStopsThePassAndFilesAlreadyChangedStayValid()
     {
         Install();
@@ -907,6 +926,9 @@ public sealed class StorageCompressionTests : IDisposable
 
         public Func<string, CompressionCall> SetResult { get; set; } = _ => CompressionCall.Done;
 
+        /// <summary>The handle's timestamp read fails (as the native read can).</summary>
+        public bool FailStamp { get; set; }
+
         public string? VolumeRefusal(string folder) => Volume;
 
         public bool? IsFolderCompressed(string folder) => Directory.Exists(folder) ? Compressed.Contains(folder) : null;
@@ -977,7 +999,7 @@ public sealed class StorageCompressionTests : IDisposable
 
             public DateTime LastWriteTimeUtc
             {
-                get => File.GetLastWriteTimeUtc(stream.SafeFileHandle);
+                get => owner.FailStamp ? throw new IOException("synthetic") : File.GetLastWriteTimeUtc(stream.SafeFileHandle);
                 set
                 {
                     owner.Add("restore " + path);

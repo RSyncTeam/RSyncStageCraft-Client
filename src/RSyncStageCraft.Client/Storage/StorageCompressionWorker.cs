@@ -137,67 +137,77 @@ public sealed class StorageCompressionWorker
             if (cancellationToken.IsCancellationRequested)
                 return Cancel(Result(null, $"The pass was stopped at unload after {done} file(s); it runs again at the next load."));
             progress = $"{char.ToUpperInvariant(verb[0])}{verb[1..]} {done} of {files.Count} file(s)…";
-            if (action == StorageCompressionAction.Decompress)
-            {
-                var before = compression.OnDiskBytes(file.Path);
-                var free = freeBytes(Path.GetDirectoryName(file.Path)!);
-                var growth = before is { } measured ? Math.Max(0, file.Length - measured) : file.Length;
-                if (free is null || free.Value < growth + margin)
-                    return End(StorageCompressionState.Stopped, Result(null,
-                        $"The pass stopped (low space) after {done} file(s): there is not enough free space to decompress the next file and keep a margin. " +
-                        "Files already decompressed stay valid."));
-            }
-            var opened = compression.Open(file.Path, write: action != StorageCompressionAction.Verify, out var handle);
-            if (opened != CompressionOpen.Opened || handle is null)
-            {
-                handle?.Dispose();
-                if (opened == CompressionOpen.Busy)
-                    busy++;
-                else
-                    skipped++;
-                continue;
-            }
-            string? hash;
-            long? fileOnDisk;
+            string? hash = null;
+            long? fileOnDisk = null;
             var diskFull = false;
-            using (handle)
+            var setFailed = false;
+            try
             {
-                if (action != StorageCompressionAction.Verify)
+                if (action == StorageCompressionAction.Decompress)
                 {
-                    var written = handle.LastWriteTimeUtc;
-                    var target = action == StorageCompressionAction.Compress;
-                    if (handle.IsCompressed() == target)
+                    var before = compression.OnDiskBytes(file.Path);
+                    var free = freeBytes(Path.GetDirectoryName(file.Path)!);
+                    var growth = before is { } measured ? Math.Max(0, file.Length - measured) : file.Length;
+                    if (free is null || free.Value < growth + margin)
+                        return End(StorageCompressionState.Stopped, Result(null,
+                            $"The pass stopped (low space) after {done} file(s): there is not enough free space to decompress the next file and keep a margin. " +
+                            "Files already decompressed stay valid."));
+                }
+                var opened = compression.Open(file.Path, write: action != StorageCompressionAction.Verify, out var handle);
+                if (opened != CompressionOpen.Opened || handle is null)
+                {
+                    handle?.Dispose();
+                    if (opened == CompressionOpen.Busy)
+                        busy++;
+                    else
+                        skipped++;
+                    continue;
+                }
+                using (handle)
+                {
+                    if (action != StorageCompressionAction.Verify)
                     {
-                        already++;
+                        var written = handle.LastWriteTimeUtc;
+                        var target = action == StorageCompressionAction.Compress;
+                        if (handle.IsCompressed() == target)
+                        {
+                            already++;
+                        }
+                        else
+                        {
+                            switch (handle.Set(target))
+                            {
+                                case CompressionCall.Done:
+                                    changed++;
+                                    break;
+                                case CompressionCall.DiskFull:
+                                    diskFull = true;
+                                    break;
+                                default:
+                                    setFailed = true;
+                                    break;
+                            }
+                        }
+                        Checkpoint?.Invoke("set", file.Hash);
+                        hash = Hash(handle);
+                        Checkpoint?.Invoke("hashed", file.Hash);
+                        if (handle.LastWriteTimeUtc != written)
+                            handle.LastWriteTimeUtc = written;
+                        Checkpoint?.Invoke("restored", file.Hash);
                     }
                     else
                     {
-                        switch (handle.Set(target))
-                        {
-                            case CompressionCall.Done:
-                                changed++;
-                                break;
-                            case CompressionCall.DiskFull:
-                                diskFull = true;
-                                break;
-                            default:
-                                skipped++;
-                                break;
-                        }
+                        hash = Hash(handle);
+                        Checkpoint?.Invoke("hashed", file.Hash);
                     }
-                    Checkpoint?.Invoke("set", file.Hash);
-                    hash = Hash(handle);
-                    Checkpoint?.Invoke("hashed", file.Hash);
-                    if (handle.LastWriteTimeUtc != written)
-                        handle.LastWriteTimeUtc = written;
-                    Checkpoint?.Invoke("restored", file.Hash);
+                    fileOnDisk = handle.OnDiskBytes();
                 }
-                else
-                {
-                    hash = Hash(handle);
-                    Checkpoint?.Invoke("hashed", file.Hash);
-                }
-                fileOnDisk = handle.OnDiskBytes();
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                // The handle is closed by now. A file whose timestamp, size or space could not be read stops the pass: it is kept as found.
+                return End(StorageCompressionState.Stopped, Result(file.Hash,
+                    $"The pass stopped at stored file {Short(file.Hash)} ({exception.GetType().Name}). It was kept as found; the pass changed nothing further."));
             }
             Checkpoint?.Invoke("closed", file.Hash);
             if (hash is null)
@@ -210,6 +220,12 @@ public sealed class StorageCompressionWorker
             if (diskFull)
                 return End(StorageCompressionState.Stopped, Result(null,
                     $"The pass stopped (disk full) after {done} file(s). Files already changed stay valid."));
+            if (setFailed)
+            {
+                // Unchanged and verified: counted as skipped, not as done.
+                skipped++;
+                continue;
+            }
             done++;
             logical += file.Length;
             onDisk += fileOnDisk ?? file.Length;

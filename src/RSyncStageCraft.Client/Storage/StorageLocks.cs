@@ -64,7 +64,14 @@ public sealed class FileStorageLocks : IStorageLocks
     {
         try
         {
-            if (layout.LinkInPath(path))
+            // The settings folder is checked for a link along its path; the lock file itself (which exists after its first open) is
+            // checked as a file: an existing lock file that is a link, a reparse point or a folder counts as held.
+            if (layout.LinkInPath(layout.ConfigDirectory))
+                return null;
+            // The settings folder is created if it is missing (as S1's first install does), so a first load can lock.
+            Directory.CreateDirectory(layout.ConfigDirectory);
+            var before = new FileInfo(path);
+            if (Directory.Exists(path) || before.Exists && (before.LinkTarget is not null || (before.Attributes & FileAttributes.ReparsePoint) != 0))
                 return null;
             var stream = new FileStream(path, FileMode.OpenOrCreate, exclusive ? FileAccess.ReadWrite : FileAccess.Read,
                 exclusive ? FileShare.None : FileShare.ReadWrite);
@@ -84,7 +91,8 @@ public sealed class FileStorageLocks : IStorageLocks
             }
             return new FileHold(stream, exclusive);
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or
+            System.Security.SecurityException)
         {
             return null;
         }

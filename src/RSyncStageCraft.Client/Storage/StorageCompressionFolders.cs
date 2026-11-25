@@ -75,7 +75,7 @@ public static class StorageCompressionFolders
     /// <paramref name="writer"/> is a test seam (it must read back).
     /// </summary>
     public static IReadOnlyList<string> Apply(StorageLayout layout, bool settingOn, IFileCompression? compression, IStorageLocks locks,
-        Func<StorageLayout, StorageCompressionFolderRecord, bool>? writer = null)
+        Func<StorageLayout, StorageCompressionFolderRecord, bool>? writer = null, Func<string, bool>? isLocalFixed = null)
     {
         ArgumentNullException.ThrowIfNull(layout);
         ArgumentNullException.ThrowIfNull(locks);
@@ -127,6 +127,12 @@ public static class StorageCompressionFolders
         {
             foreach (var folder in new[] { layout.Catalogue(commit.Root), layout.Cache(commit.Root) }.Where(Directory.Exists))
             {
+                // Section 6: S1's local fixed drive rule, then the volume.
+                if (isLocalFixed is not null && !isLocalFixed(folder))
+                {
+                    notes.Add("Folder compression was not applied: the storage location is not on a local fixed drive.");
+                    return notes;
+                }
                 if (compression.VolumeRefusal(folder) is { } refusal)
                 {
                     notes.Add("Folder compression was not applied: " + refusal.TrimEnd('.') + ".");

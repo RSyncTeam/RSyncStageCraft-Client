@@ -111,7 +111,16 @@ internal sealed class StorageLocationRun
             pass = begun;
             passWorker = Task.Run(async () =>
             {
-                var (_, text) = await begun.RunAsync(stopping.Token).ConfigureAwait(false);
+                string text;
+                try
+                {
+                    (_, text) = await begun.RunAsync(stopping.Token).ConfigureAwait(false);
+                }
+                catch (Exception exception) when (exception is not OutOfMemoryException)
+                {
+                    // The type only. The lease and both locks are already released; the record stays Running and the next load counts the attempt.
+                    text = $"The compression pass stopped unexpectedly ({exception.GetType().Name}); the next load counts it as an interrupted attempt.";
+                }
                 if (!shutDown)
                     log("RSC storage: " + text);
             });
@@ -244,7 +253,7 @@ internal sealed class StorageLocationRun
         IReadOnlyList<string> notes;
         try
         {
-            notes = StorageCompressionFolders.Apply(Layout, on, compression, locks);
+            notes = StorageCompressionFolders.Apply(Layout, on, compression, locks, isLocalFixed: StorageDestination.LocalFixedDrive);
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {

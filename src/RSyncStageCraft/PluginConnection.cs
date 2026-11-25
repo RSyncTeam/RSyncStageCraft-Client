@@ -408,58 +408,64 @@ internal sealed class PluginConnection
 
     internal void Shutdown()
     {
-        // UI 3 r1: unload drops the history first; a late completion carries an older generation and is ignored.
-        History.Clear();
-        // S1: a storage move worker is cancelled and waited for within its 5 s bound (appearances are not composed while one runs).
-        Storage.Shutdown();
-        // The human looks' run first (its shared humans), before the framework update and the actor host stop.
-        hv5?.Shutdown();
-        // Protocol 7: idempotent (HV-6's host was already unloaded by HV-5's runner above); bounded like every other unload step.
-        var humanClock = System.Diagnostics.Stopwatch.StartNew();
-        humanHost.Shutdown(() => ShutdownWait - humanClock.Elapsed);
-        location.Changed -= OnLocationChanged;
-        framework.Update -= OnFrameworkUpdate;
-        // Unload ends any drag; freeing the furniture below ends its preview.
-        Gizmo.Cancel();
-
-        // First free every furniture object, on the framework thread, and
-        // refuse spawns still queued, so nothing outlives the plugin.
-        int ShutdownObjects() => Objects.Shutdown();
-        int freed;
-        if (framework.IsInFrameworkUpdateThread)
-        {
-            freed = ShutdownObjects();
-        }
-        else
-        {
-            var onFramework = framework.RunOnFrameworkThread<int>(ShutdownObjects);
-            freed = onFramework.Wait(ShutdownWait) ? onFramework.Result : 0;
-        }
-        if (freed > 0)
-            log($"RSC freed {freed} scene object(s) on unload.");
-        ReportAbandonedActors();
-
-        // Dalamud disposes on the framework thread, which the bounded wait
-        // below blocks. The receiver's remaining cleanup only releases
-        // receipts the closed host no longer holds, so it may run inline
-        // instead of waiting for that thread; dependency probes stop.
-        if (Objects.IsShutDown)
-            dispatcher.RunInline();
-        var stopping = Task.Run(async () =>
-        {
-            await Service.DisposeAsync().ConfigureAwait(false);
-            await Runtime.ShutdownAsync().ConfigureAwait(false);
-        });
         try
         {
-            stopping.Wait(ShutdownWait);
+            // UI 3 r1: unload drops the history first; a late completion carries an older generation and is ignored.
+            History.Clear();
+            // S1: a storage move worker is cancelled and waited for within its 5 s bound (appearances are not composed while one runs).
+            Storage.Shutdown();
+            // The human looks' run first (its shared humans), before the framework update and the actor host stop.
+            hv5?.Shutdown();
+            // Protocol 7: idempotent (HV-6's host was already unloaded by HV-5's runner above); bounded like every other unload step.
+            var humanClock = System.Diagnostics.Stopwatch.StartNew();
+            humanHost.Shutdown(() => ShutdownWait - humanClock.Elapsed);
+            location.Changed -= OnLocationChanged;
+            framework.Update -= OnFrameworkUpdate;
+            // Unload ends any drag; freeing the furniture below ends its preview.
+            Gizmo.Cancel();
+
+            // First free every furniture object, on the framework thread, and
+            // refuse spawns still queued, so nothing outlives the plugin.
+            int ShutdownObjects() => Objects.Shutdown();
+            int freed;
+            if (framework.IsInFrameworkUpdateThread)
+            {
+                freed = ShutdownObjects();
+            }
+            else
+            {
+                var onFramework = framework.RunOnFrameworkThread<int>(ShutdownObjects);
+                freed = onFramework.Wait(ShutdownWait) ? onFramework.Result : 0;
+            }
+            if (freed > 0)
+                log($"RSC freed {freed} scene object(s) on unload.");
+            ReportAbandonedActors();
+
+            // Dalamud disposes on the framework thread, which the bounded wait
+            // below blocks. The receiver's remaining cleanup only releases
+            // receipts the closed host no longer holds, so it may run inline
+            // instead of waiting for that thread; dependency probes stop.
+            if (Objects.IsShutDown)
+                dispatcher.RunInline();
+            var stopping = Task.Run(async () =>
+            {
+                await Service.DisposeAsync().ConfigureAwait(false);
+                await Runtime.ShutdownAsync().ConfigureAwait(false);
+            });
+            try
+            {
+                stopping.Wait(ShutdownWait);
+            }
+            catch (AggregateException)
+            {
+            }
+            Appearance?.Client.Dispose();
         }
-        catch (AggregateException)
+        finally
         {
+            // S2: last, after the human hosts detached any retained files (or failed to): the shared storage in-use lock.
+            Storage.ReleaseInUse();
         }
-        Appearance?.Client.Dispose();
-        // S2: last, after the human hosts detached any retained files: the shared storage in-use lock.
-        Storage.ReleaseInUse();
     }
 
     private void OnLocationChanged(ClientPlace? place) => scenes.Observe(place?.Location);
