@@ -610,12 +610,16 @@ public sealed class ReleaseDebugSeparationTests
             // Candidate S: Redraw my character, the run's one write to the game, through Penumbra.
             new(PlayerRedrawType, ".ctor"),
             new(PlayerRedrawType, "Redraw"),
+            // S2: the reviewed retention cleanup wiring. The run reads only the plugin's journal-cleanup property
+            // (handed to the journal's load-time check); no other StorageNative member is allowed.
+            new("RSyncStageCraft.Adapters.StorageNative", "get_JournalCleanup"),
         };
         var adapterCalls = Plugin.CalledBy(InHv5Run).Where(target => target.Type.StartsWith("RSyncStageCraft.Adapters.", StringComparison.Ordinal))
             .Distinct().ToArray();
         Assert.DoesNotContain(adapterCalls, target => !allowed.Contains(target));
         Assert.Contains(new MethodName(Hv2PenumbraType, "MetaManipulations"), adapterCalls);
         Assert.Contains(new MethodName(Hv3GlamourerType, "StateJson"), adapterCalls);
+        Assert.Contains(new MethodName("RSyncStageCraft.Adapters.StorageNative", "get_JournalCleanup"), adapterCalls);
         // The run reaches Penumbra, Glamourer and Customize+ only through those adapters.
         Assert.DoesNotContain(Plugin.CalledBy(InHv5Run), target => target.Type.StartsWith("Penumbra.", StringComparison.Ordinal) ||
             target.Type.StartsWith("Glamourer.", StringComparison.Ordinal) || target.Type.StartsWith("CustomizePlus", StringComparison.Ordinal));
