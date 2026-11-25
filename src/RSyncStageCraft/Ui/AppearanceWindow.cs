@@ -64,7 +64,8 @@ internal sealed class AppearanceWindow
     // T-1 r1: one selection per catalogue, by bundle id; details and actions are drawn outside the list.
     private ContentHash? selectedMine;
     private ContentHash? selectedOther;
-    private string? message;
+    // U-T1-2: the last result line; a later successful load clears one it superseded.
+    private readonly AppearanceWindowMessage message = new();
     private AppearanceUsage? usage;
     private IReadOnlyList<AppearanceBundleSummary> bundles = [];
     private CancellationTokenSource? operation;
@@ -126,7 +127,7 @@ internal sealed class AppearanceWindow
             if (ImGui.Button("Cancel"))
                 operation?.Cancel();
         }
-        if (message is { } text)
+        if (message.Text is { } text)
             ImGui.TextWrapped(text);
 
         // T-1: the busy line and the last result stay above both subtabs.
@@ -176,11 +177,11 @@ internal sealed class AppearanceWindow
             return;
         uploadsSeen = ended;
         if (run.LastUpload is { } line)
-            message = "Last upload: " + line;
+            message.Set("Last upload: " + line);
         if (Busy)
             refreshAfter = true;
         else
-            Refresh();
+            Refresh(afterOperation: true);
     }
 
     /// <summary>The main window closed: finished operations are applied; nothing else changes.</summary>
@@ -509,7 +510,7 @@ internal sealed class AppearanceWindow
             if (ImGui.Button("Use in Actors"))
             {
                 connection.HumanLooks.Choose(bundle.BundleId);
-                message = $"\"{HumanLookChoice.Name(human)}\" is chosen for Actors: open Actors and press Place human here.";
+                message.Set($"\"{HumanLookChoice.Name(human)}\" is chosen for Actors: open Actors and press Place human here.");
             }
         }
         if (usedHere)
@@ -518,7 +519,7 @@ internal sealed class AppearanceWindow
 
     private void HumanLookDone(AppearanceTransferResult result, string success)
     {
-        message = HumanLookCatalogue.Outcome(result, success);
+        message.Set(HumanLookCatalogue.Outcome(result, success), superseded: !result.Succeeded);
         refreshAfter = true;
     }
 
@@ -541,12 +542,17 @@ internal sealed class AppearanceWindow
     private void Edit(string label, Func<CancellationToken, Task<AppearanceTransferResult>> action, string success) =>
         Run(label, action, result =>
         {
-            message = result.Succeeded ? success : result.Message;
+            message.Set(result.Succeeded ? success : result.Message, superseded: !result.Succeeded);
             refreshAfter = true;
         });
 
-    /// <summary>Reloads usage and the entry list (and which entries carry files).</summary>
-    private void Refresh()
+    /// <summary>
+    /// Reloads usage and the entry list (and which entries carry files).
+    /// U-T1-2: a successful load clears a message it superseded (an earlier
+    /// failed load's or a refused transfer's), unless it is the reload that
+    /// follows that very operation (<paramref name="afterOperation"/>), whose result stays shown.
+    /// </summary>
+    private void Refresh(bool afterOperation = false)
     {
         if (Busy || connection.Appearance is not { } authoring)
             return;
@@ -581,7 +587,7 @@ internal sealed class AppearanceWindow
                 usage = current;
             if (!loaded.list.Result.Succeeded)
             {
-                message = loaded.list.Result.Message;
+                message.Set(loaded.list.Result.Message, superseded: true);
                 return;
             }
             bundles = loaded.list.Bundles;
@@ -596,6 +602,8 @@ internal sealed class AppearanceWindow
                 formats.Remove(stale);
             foreach (var (id, format) in loaded.read)
                 formats[id] = format;
+            if (!afterOperation)
+                message.LoadSucceeded();
             connection.HumanLooks.CompleteLoad(lookTicket, loadedAs, bundles.Select(bundle => HumanRow(bundle, loadedAs)).ToArray());
         }, keepMessage: true);
     }
@@ -612,7 +620,7 @@ internal sealed class AppearanceWindow
         var cancel = new CancellationTokenSource();
         operation = cancel;
         if (!keepMessage)
-            message = null;
+            message.Set(null);
         _ = Task.Run(async () =>
         {
             Action apply;
@@ -623,7 +631,7 @@ internal sealed class AppearanceWindow
             }
             catch (OperationCanceledException)
             {
-                apply = () => message = "Cancelled.";
+                apply = () => message.Set("Cancelled.");
             }
             catch (Exception exception) when (exception is not OutOfMemoryException)
             {
@@ -633,7 +641,7 @@ internal sealed class AppearanceWindow
                 apply = () =>
                 {
                     log?.Invoke($"RSC appearance operation \"{label}\" failed ({type}).");
-                    message = AppearanceOperationText.FailedText;
+                    message.Set(AppearanceOperationText.FailedText);
                 };
             }
             completions.Enqueue(() =>
@@ -645,7 +653,7 @@ internal sealed class AppearanceWindow
                 catch (Exception exception) when (exception is not OutOfMemoryException)
                 {
                     log?.Invoke($"RSC appearance result could not be applied ({exception.GetType().Name}).");
-                    message = AppearanceOperationText.FailedText;
+                    message.Set(AppearanceOperationText.FailedText);
                 }
                 finally
                 {
@@ -657,9 +665,37 @@ internal sealed class AppearanceWindow
                 if (refreshAfter)
                 {
                     refreshAfter = false;
-                    Refresh();
+                    Refresh(afterOperation: true);
                 }
             });
         });
+    }
+}
+
+/// <summary>
+/// U-T1-2: the Appearances tab's one result line. A message from a failed
+/// load or a refused transfer is marked superseded-by-load: the next
+/// successful load (other than the reload that follows that operation)
+/// clears it. Any other result, and a current error, stays until replaced.
+/// </summary>
+internal sealed class AppearanceWindowMessage
+{
+    private bool supersededByLoad;
+
+    internal string? Text { get; private set; }
+
+    internal void Set(string? text, bool superseded = false)
+    {
+        Text = text;
+        supersededByLoad = superseded && text is not null;
+    }
+
+    /// <summary>A load succeeded: a message it superseded is cleared.</summary>
+    internal void LoadSucceeded()
+    {
+        if (!supersededByLoad)
+            return;
+        Text = null;
+        supersededByLoad = false;
     }
 }
