@@ -108,14 +108,9 @@ public sealed class StorageExclusionTests : IDisposable
         var target = Path.Combine(root, "elsewhere-lock");
         File.WriteAllText(target, "");
         var link = Path.Combine(layout.ConfigDirectory, FileStorageLocks.InUseFile);
-        try
-        {
-            File.CreateSymbolicLink(link, target);
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
-        {
-            return;
-        }
+        // r1: a machine that cannot create the link fails this test; it never passes without its assertions.
+        File.CreateSymbolicLink(link, target);
+        Assert.NotNull(new FileInfo(link).LinkTarget);
 
         Assert.Null(new FileStorageLocks(layout).TryInUse(exclusive: false));
         Assert.Null(new FileStorageLocks(layout).TryInUse(exclusive: true));

@@ -250,14 +250,9 @@ public sealed class StorageNativeTests : IDisposable
         var target = Path.Combine(folder, "target");
         File.WriteAllBytes(target, [1]);
         var link = Path.Combine(folder, "link");
-        try
-        {
-            File.CreateSymbolicLink(link, target);
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            return;
-        }
+        // r1: a machine that cannot create the link fails this test; it never passes without its assertions.
+        File.CreateSymbolicLink(link, target);
+        Assert.NotNull(new FileInfo(link).LinkTarget);
 
         Assert.Equal(CompressionOpen.NotPlain, new NativeFileCompression().Open(link, write: true, out var file));
         Assert.Null(file);
