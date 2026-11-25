@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Security.Cryptography;
 using System.Text.Json;
 using RSyncStageCraft.Core.Appearance;
+using RSyncStageCraft.Core.Storage;
 
 namespace RSyncStageCraft.Core.Actors.Humans;
 
@@ -508,6 +509,9 @@ public sealed class HumanCatalogueHoldSet
             }
             retained.Clear();
             active.Clear();
+            // S2: the load's shared storage in-use lock stays with the retained files (only when one was kept).
+            if (kept > 0)
+                StorageInUseRetention.DetachWithRetained(Detacher, log, prefix);
             log(prefix + $"unload: {kept} held file(s) detached and left open until the game exits; retention journal " +
                 $"{(written ? "written" : "NOT WRITTEN")}; same-process marker {(marked ? "set" : "NOT SET")}; " +
                 (written || marked ? "the next load in this game process refuses HV-5 spawn and capture."

@@ -42,7 +42,15 @@ public sealed record StorageStartup(
     string? PendingRoot,
     bool HasPending,
     IReadOnlyList<string> Notes,
-    IReadOnlyList<string> Folders);
+    IReadOnlyList<string> Folders)
+{
+    /// <summary>
+    /// S2: the in-use lock this load holds: shared for a Ready load (kept for
+    /// the whole load), exclusive for a starting move or pass (handed to its
+    /// worker). Null when the load is Unavailable (it holds nothing).
+    /// </summary>
+    public StorageLockHold? Hold { get; init; }
+}
 
 /// <summary>The checks the load needs from outside the storage records.</summary>
 public sealed record StorageStartupContext(
@@ -61,6 +69,19 @@ public sealed record StorageStartupContext(
     /// (only for a positively absent process id). The default never clears.
     /// </summary>
     public HumanCatalogueJournalCleanup JournalCleanup { get; init; } = HumanCatalogueJournalCleanup.Never;
+
+    /// <summary>S2: the storage locks (the plugin passes the lock files; the default grants every lock).</summary>
+    public IStorageLocks Locks { get; init; } = UnlockedStorage.Instance;
+
+    /// <summary>S2: true while an S2 pass record is pending or running (read only); it needs the exclusive lock.</summary>
+    public Func<bool> PassPending { get; init; } = () => false;
+}
+
+/// <summary>S2: what <see cref="StorageStartupResolver.Inspect"/> found, read only.</summary>
+public sealed record StorageInspection(bool JournalPresent, bool MovePending, bool PassPending)
+{
+    /// <summary>Exclusive is chosen from what is present, never from what would start.</summary>
+    public bool NeedsExclusive => JournalPresent || MovePending || PassPending;
 }
 
 /// <summary>
@@ -99,16 +120,129 @@ public static class StorageStartupResolver
     internal const string LeaseBlocked =
         "a storage move from an earlier load is still finishing; reload later or restart the game";
 
+    /// <summary>S2: the in-use lock is held elsewhere; nothing was changed.</summary>
+    public const string InUseBlocked =
+        "saved looks or downloads are in use by another load or game process; nothing was changed (try again in a moment)";
+
+    /// <summary>S2: the records changed between the read-only inspection and the locked re-read.</summary>
+    public const string ChangedWhileStarting = "storage changed while starting; nothing was changed (reload the plugin)";
+
+    /// <summary>
+    /// S2 (design r4, section 5.6): the load's storage decision, lock first.
+    /// <list type="number">
+    /// <item>The lease, read only.</item>
+    /// <item><see cref="Inspect"/>, read only: nothing is created, renamed, recovered or deleted.</item>
+    /// <item>The in-use lock in the mode what is present needs (exclusive for a
+    /// move journal, a pending move or a pending pass), tried, never waited for.
+    /// A move journal with the exclusive lock unavailable leaves the load
+    /// Unavailable with nothing changed; a pending move or pass is postponed
+    /// and the load tries the lock shared.</item>
+    /// <item>The records are read again under the lock; a shared load that now
+    /// finds a move journal is Unavailable with nothing changed.</item>
+    /// <item>Only then <see cref="Apply"/>: S1's steps, unchanged and in their order.</item>
+    /// </list>
+    /// A Ready load holds the lock shared (an exclusive hold is downgraded when
+    /// no move starts); a starting move keeps it exclusive for its worker; an
+    /// Unavailable load holds nothing.
+    /// </summary>
     public static StorageStartup Resolve(StorageStartupContext context)
     {
         ArgumentNullException.ThrowIfNull(context);
-        var layout = context.Layout;
         var notes = new List<string>();
         var folders = new List<string>();
 
         // 0. The lease first: a worker of this game process may still be reading or renaming.
         if (StorageMoveLease.HeldByThisProcess(context.Lease, context.Process, out _))
             return Unavailable(LeaseBlocked, notes, folders);
+
+        // 1. Read only.
+        var first = Inspect(context);
+
+        // 2 and 3. The lock in the mode what is present needs.
+        var postponed = false;
+        var hold = context.Locks.TryInUse(first.NeedsExclusive);
+        if (hold is null && first.NeedsExclusive && !first.JournalPresent)
+        {
+            postponed = true;
+            hold = context.Locks.TryInUse(exclusive: false);
+        }
+        if (hold is null)
+            return Unavailable(InUseBlocked, notes, folders);
+
+        // 4. Read again under the lock.
+        var again = Inspect(context);
+        if (!hold.Exclusive && again.JournalPresent)
+        {
+            hold.Dispose();
+            return Unavailable(ChangedWhileStarting, notes, folders);
+        }
+        if (!hold.Exclusive && again.NeedsExclusive)
+            postponed = true;
+
+        // 5. Only now, S1's mutating steps.
+        StorageStartup result;
+        try
+        {
+            result = Apply(context, allowMove: hold.Exclusive && !postponed, postponed, notes, folders);
+        }
+        catch
+        {
+            hold.Dispose();
+            throw;
+        }
+        switch (result.Kind)
+        {
+            case StorageStartupKind.MoveStarting:
+                return result with { Hold = hold };
+            case StorageStartupKind.Ready when !hold.Exclusive:
+                return result with { Hold = hold };
+            case StorageStartupKind.Ready:
+                // Downgrade: no move starts. Another load may take the exclusive lock in between; then this load is Unavailable.
+                hold.Dispose();
+                var shared = context.Locks.TryInUse(exclusive: false);
+                if (shared is null)
+                    return Unavailable(InUseBlocked, notes, folders);
+                return result with { Hold = shared };
+            default:
+                hold.Dispose();
+                return result;
+        }
+    }
+
+    /// <summary>S2: what is present, read only (the move journal, a pending move that differs from the active location, a pending pass).</summary>
+    public static StorageInspection Inspect(StorageStartupContext context)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        var layout = context.Layout;
+        var journal = StorageFiles.Read(layout.JournalPath, out StorageMoveJournal? _) != StorageReadStatus.Absent;
+        var move = false;
+        if (StoragePending.Read(layout, out var pending) == StorageReadStatus.Read)
+        {
+            var commitStatus = StorageFiles.Read(layout.CommitPath, out StorageCommitRecord? commit);
+            // Unreadable or absent commit record: treated as differing (exclusive), the safe direction.
+            move = commitStatus != StorageReadStatus.Read || !StorageLayout.SameRoot(pending!.Root, commit!.Root);
+        }
+        bool pass;
+        try
+        {
+            pass = context.PassPending();
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            pass = true;
+        }
+        return new StorageInspection(journal, move, pass);
+    }
+
+    /// <summary>
+    /// S1's steps, unchanged and in their order, run only while the in-use
+    /// lock is held: recovery, the first record, the pending choice and a
+    /// move's start. S2: when <paramref name="allowMove"/> is false (the lock
+    /// is shared), a pending move is postponed, with its choice kept.
+    /// </summary>
+    internal static StorageStartup Apply(StorageStartupContext context, bool allowMove, bool postponed, List<string> notes, List<string> folders)
+    {
+        var layout = context.Layout;
 
         // 1. An interrupted move.
         var journalStatus = StorageFiles.Read(layout.JournalPath, out StorageMoveJournal? journal);
@@ -158,6 +292,13 @@ public static class StorageStartupResolver
         {
             StorageFiles.TryDeleteFile(layout.PendingPath);
             return Ready(active, layout, notes, folders, null, hasPending: false);
+        }
+        if (!allowMove)
+        {
+            notes.Add(postponed
+                ? "The storage move was postponed: saved looks or downloads are in use by another load or game process. The choice stays pending."
+                : "The storage move was postponed. The choice stays pending.");
+            return Ready(active, layout, notes, folders, pending.Root, hasPending: true);
         }
         var refusal = MoveRefusal(context, record, pending.Root, out var plan);
         if (refusal is not null)

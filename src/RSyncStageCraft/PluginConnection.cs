@@ -441,6 +441,8 @@ internal sealed class PluginConnection
         {
         }
         Appearance?.Client.Dispose();
+        // S2: last, after the human hosts detached any retained files: the shared storage in-use lock.
+        Storage.ReleaseInUse();
     }
 
     private void OnLocationChanged(ClientPlace? place) => scenes.Observe(place?.Location);

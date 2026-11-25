@@ -1,3 +1,5 @@
+using RSyncStageCraft.Core.Storage;
+
 namespace RSyncStageCraft.Core.Actors.Humans;
 
 /// <summary>
@@ -263,6 +265,9 @@ public sealed class HumanRetentionCoordinator
                 set.RetainedUnsafe.Clear();
                 set.ActiveUnsafe.Clear();
             }
+            // S2: the load's shared storage in-use lock stays with the retained files (only when one was kept).
+            if (kept > 0)
+                StorageInUseRetention.DetachWithRetained(Detacher, Log, prefix);
             Log(prefix + $"unload: {kept} held file(s) of {holding} human pipeline(s) detached and left open until the game exits; " +
                 $"{listed.Count} hash(es) listed; retention journal {(written ? "written" : "NOT WRITTEN")}; same-process marker " +
                 $"{(marked ? "set" : "NOT SET")}; " +

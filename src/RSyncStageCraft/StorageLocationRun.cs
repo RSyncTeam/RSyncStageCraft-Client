@@ -28,6 +28,7 @@ internal sealed class StorageLocationRun
     private bool hasPending;
     private string? moveText;
     private volatile bool shutDown;
+    private StorageLockHold? inUse;
 
     internal StorageLocationRun(StorageLayout layout, HumanCatalogueProcess process, IReadOnlyList<string> forbidden, Func<string?> modFolder,
         Action<string> log)
@@ -44,6 +45,7 @@ internal sealed class StorageLocationRun
                 () => HumanCatalogueRetentionMarker.IsSet(process, out _), StorageDestination.LocalFixedDrive, StorageDestination.FreeBytes)
                 {
                     JournalCleanup = StorageNative.JournalCleanup,
+                    Locks = new FileStorageLocks(layout),
                 });
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
@@ -53,6 +55,13 @@ internal sealed class StorageLocationRun
                 [$"Saved looks and downloads are unavailable for this load: the storage location could not be checked ({exception.GetType().Name})."], []);
         }
         Startup = startup;
+        // S2: a Ready load keeps its shared in-use lock for the whole load; it stays with any files retained at unload.
+        if (startup is { Kind: StorageStartupKind.Ready, Hold: { } shared })
+        {
+            inUse = shared;
+            if (FileStorageLocks.StreamOf(shared) is { } stream)
+                StorageInUseRetention.Register(stream);
+        }
         pendingRoot = startup.PendingRoot;
         hasPending = startup.HasPending;
         foreach (var note in startup.Notes)
@@ -63,11 +72,15 @@ internal sealed class StorageLocationRun
             move = begun;
             if (begun is null)
             {
+                startup.Hold?.Dispose();
                 moveText = $"The move was not started: {refusal}.";
                 log("RSC storage: " + moveText);
             }
             else
             {
+                // S2: the worker owns the exclusive in-use lock and releases it after the lease, when it has wholly exited.
+                if (startup.Hold is { } exclusive)
+                    begun.Own(exclusive);
                 // The lease is already held; the worker releases it only when it has wholly exited.
                 worker = Task.Run(async () =>
                 {
@@ -167,6 +180,13 @@ internal sealed class StorageLocationRun
             // Reported by the worker itself where it could be; the next load recovers from the journal.
         }
     }
+
+    /// <summary>
+    /// S2: the last unload step, after the human hosts have detached any
+    /// retained files: the shared in-use lock is released. If it was detached
+    /// with retained files, it stays open until the game exits.
+    /// </summary>
+    internal void ReleaseInUse() => Interlocked.Exchange(ref inUse, null)?.Dispose();
 
     /// <summary>
     /// r1: Penumbra's mod folder through its <c>GetModDirectory</c> read (the

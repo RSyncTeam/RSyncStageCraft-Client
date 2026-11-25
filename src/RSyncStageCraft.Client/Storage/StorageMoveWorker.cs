@@ -68,6 +68,20 @@ public sealed class StorageMoveWorker
     /// <summary>Test seam: called at each named interruption point; a throw stops the worker there, as a crash would.</summary>
     internal Action<string>? Checkpoint { get; set; }
 
+    private StorageLockHold? hold;
+
+    /// <summary>
+    /// S2: the worker owns the load's exclusive in-use lock from here. It is
+    /// released only after the lease, when the whole worker has exited
+    /// (after an unload timeout too).
+    /// </summary>
+    public void Own(StorageLockHold exclusive)
+    {
+        ArgumentNullException.ThrowIfNull(exclusive);
+        if (Interlocked.CompareExchange(ref hold, exclusive, null) is not null)
+            throw new InvalidOperationException("The move worker already owns a lock.");
+    }
+
     /// <summary>Takes the lease for <paramref name="plan"/>; null with a refusal when it is held or cannot be set.</summary>
     public static StorageMoveWorker? Begin(StorageLayout layout, StorageMovePlan plan, IStorageMoveLease lease, HumanCatalogueProcess process,
         string loadId, out string? refusal)
@@ -116,6 +130,8 @@ public sealed class StorageMoveWorker
         finally
         {
             StorageMoveLease.Release(lease, leaseValue);
+            // S2: the in-use lock last.
+            Interlocked.Exchange(ref hold, null)?.Dispose();
         }
     }
 
