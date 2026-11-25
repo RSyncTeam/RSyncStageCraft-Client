@@ -352,10 +352,12 @@ public static class StorageCompressionFolders
         }
 
         /// <summary>
-        /// r1: creates the saved-look store's missing blobs folder under a Creating entry written first.
-        /// Its owner is the entry's if it has one; otherwise RSC's when the saved looks folder is not
-        /// compressed (step 3 then sets it), the user's when it is (the new folder inherits a compression
-        /// RSC never set, and RSC never clears it), and uncertain when that cannot be read.
+        /// r1: creates the saved-look store's missing blobs folder under a Creating entry written first,
+        /// then decides its owner from the new folder itself, read after it was created:
+        /// not compressed, it is RSC's (step 3 sets it); compressed, it inherited a compression RSC never
+        /// set, so it is kept as the user's (or the entry's own owner, if that is not RSC's; uncertain if it
+        /// was RSC's), and never cleared; unreadable, it is uncertain. The owner is decided again at every
+        /// load that has to create the folder, so an earlier failed attempt never fixes it.
         /// False only when the record could not be written (the run stops, as at every other step).
         /// </summary>
         private bool CreateStoreBlobs()
@@ -364,15 +366,9 @@ public static class StorageCompressionFolders
             var path = PathOf(layout, root, CatalogueBlobs);
             if (!Plain(catalogue) || Directory.Exists(path) || File.Exists(path))
                 return true;
-            var owner = entries.TryGetValue(CatalogueBlobs, out var known)
-                ? known.Owner
-                : compression.IsFolderCompressed(catalogue) switch
-                {
-                    false => StorageFolderOwner.Rsc,
-                    true => StorageFolderOwner.User,
-                    null => StorageFolderOwner.Uncertain,
-                };
-            entries[CatalogueBlobs] = new StorageFolderEntry(CatalogueBlobs, owner, StorageFolderState.Creating);
+            entries.TryGetValue(CatalogueBlobs, out var known);
+            // Intent first, as RSC's: if the run stops after the folder appears, step 3 of a later load reads it as it is.
+            entries[CatalogueBlobs] = new StorageFolderEntry(CatalogueBlobs, StorageFolderOwner.Rsc, StorageFolderState.Creating);
             if (!Save(applied: true, "the saved looks' blobs folder to create could not be recorded; no folder was created"))
                 return false;
             try
@@ -381,13 +377,21 @@ public static class StorageCompressionFolders
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
-                // The entry stays Creating: a later enable creates it again, and a disable drops it (its folder never appeared).
+                // The entry stays RSC's and Creating: a later enable creates it again, and a disable drops it (its folder never appeared).
                 notes.Add($"Folder {CatalogueBlobs} could not be created ({exception.GetType().Name}).");
                 return true;
             }
+            var owner = compression.IsFolderCompressed(path) switch
+            {
+                false => StorageFolderOwner.Rsc,
+                true when known is { Owner: not StorageFolderOwner.Rsc } => known.Owner,
+                true when known is { Owner: StorageFolderOwner.Rsc } => StorageFolderOwner.Uncertain,
+                true => StorageFolderOwner.User,
+                null => StorageFolderOwner.Uncertain,
+            };
             if (owner == StorageFolderOwner.Rsc)
                 return true;
-            entries[CatalogueBlobs] = entries[CatalogueBlobs] with { State = StorageFolderState.Set };
+            entries[CatalogueBlobs] = new StorageFolderEntry(CatalogueBlobs, owner, StorageFolderState.Set);
             return Save(applied: true, "the created blobs folder could not be recorded");
         }
 

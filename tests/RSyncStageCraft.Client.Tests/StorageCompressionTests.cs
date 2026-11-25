@@ -689,12 +689,13 @@ public sealed class StorageCompressionTests : IDisposable
     [Theory]
     [InlineData(true, StorageFolderOwner.User)]
     [InlineData(null, StorageFolderOwner.Uncertain)]
-    public void AStoreBlobsFolderCreatedUnderACompressionRscDidNotSetIsNeverRscs(bool? catalogueCompressed, StorageFolderOwner expected)
+    public void AStoreBlobsFolderCreatedUnderACompressionRscDidNotSetIsNeverRscs(bool? createdCompressed, StorageFolderOwner expected)
     {
         Dispose(StorageStartupResolver.Resolve(Context(GameA)));
         SeedCacheFolders();
         var blobs = FolderPath(StorageCompressionFolders.CatalogueBlobs);
-        compression.Override[layout.DefaultCatalogue] = catalogueCompressed;
+        // The new folder reads as compressed (it inherited the saved looks folder's attribute), or cannot be read.
+        compression.Override[blobs] = createdCompressed;
 
         StorageCompressionFolders.Apply(layout, settingOn: true, compression, Locks());
 
@@ -704,6 +705,27 @@ public sealed class StorageCompressionTests : IDisposable
         Assert.DoesNotContain("folder-on " + blobs, compression.Log);
         StorageCompressionFolders.Apply(layout, settingOn: false, compression, Locks());
         Assert.DoesNotContain("folder-off " + blobs, compression.Log);
+    }
+
+    [Fact]
+    public void TheBlobsFoldersOwnerIsDecidedAgainWhenItHasToBeCreatedAgain()
+    {
+        Dispose(StorageStartupResolver.Resolve(Context(GameA)));
+        SeedCacheFolders();
+        var blobs = FolderPath(StorageCompressionFolders.CatalogueBlobs);
+        compression.Override[blobs] = true;
+        StorageCompressionFolders.Apply(layout, settingOn: true, compression, Locks());
+        Assert.Equal(StorageFolderOwner.User, Folders().Entries.Single(entry => entry.Name == StorageCompressionFolders.CatalogueBlobs).Owner);
+        // The folder goes away before the store's first write, and the saved looks folder is no longer compressed.
+        Directory.Delete(blobs);
+        compression.Override.Remove(blobs);
+        compression.Log.Clear();
+
+        StorageCompressionFolders.Apply(layout, settingOn: true, compression, Locks());
+
+        var entry = Folders().Entries.Single(entry => entry.Name == StorageCompressionFolders.CatalogueBlobs);
+        Assert.Equal((StorageFolderOwner.Rsc, StorageFolderState.Set), (entry.Owner, entry.State));
+        Assert.Contains("folder-on " + blobs, compression.Log);
     }
 
     [Fact]

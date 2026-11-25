@@ -690,7 +690,16 @@ public sealed class StorageExclusionTests : IDisposable
                 return null;
             Granted++;
             var wrapped = new Wrapped(this, hold);
-            AfterGrant?.Invoke(exclusive);
+            try
+            {
+                AfterGrant?.Invoke(exclusive);
+            }
+            catch
+            {
+                // r1: a failing hook releases what it was granted, so a failing test leaks no lock.
+                wrapped.Dispose();
+                throw;
+            }
             return wrapped;
         }
 
