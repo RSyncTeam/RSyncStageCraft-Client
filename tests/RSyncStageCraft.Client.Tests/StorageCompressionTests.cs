@@ -729,6 +729,30 @@ public sealed class StorageCompressionTests : IDisposable
     }
 
     [Fact]
+    public void ARunThatStopsAfterTheBlobsFolderAppearsNeverMakesRscClearACompressionItDidNotSet()
+    {
+        Dispose(StorageStartupResolver.Resolve(Context(GameA)));
+        SeedCacheFolders();
+        var blobs = FolderPath(StorageCompressionFolders.CatalogueBlobs);
+        // The new folder inherits the saved looks folder's compression, and the run stops before its owner is recorded.
+        compression.Override[blobs] = true;
+        StorageCompressionFolders.Apply(layout, settingOn: true, compression, Locks(),
+            (l, r) => !Directory.Exists(blobs) && StorageCompressionFolders.TryWrite(l, r));
+        Assert.True(Directory.Exists(blobs));
+        Assert.Equal(StorageFolderState.Creating, Folders().Entries.Single(entry => entry.Name == StorageCompressionFolders.CatalogueBlobs).State);
+
+        // A disable first leaves it; then an enable records it as not RSC's, and a later disable leaves it too.
+        StorageCompressionFolders.Apply(layout, settingOn: false, compression, Locks());
+        StorageCompressionFolders.Apply(layout, settingOn: true, compression, Locks());
+        var entry = Folders().Entries.Single(entry => entry.Name == StorageCompressionFolders.CatalogueBlobs);
+        Assert.Equal((StorageFolderOwner.Uncertain, StorageFolderState.Set), (entry.Owner, entry.State));
+        StorageCompressionFolders.Apply(layout, settingOn: false, compression, Locks());
+
+        Assert.DoesNotContain("folder-on " + blobs, compression.Log);
+        Assert.DoesNotContain("folder-off " + blobs, compression.Log);
+    }
+
+    [Fact]
     public void WithTheSettingOffAMissingStoreBlobsFolderIsNotCreated()
     {
         Dispose(StorageStartupResolver.Resolve(Context(GameA)));

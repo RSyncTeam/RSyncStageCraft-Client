@@ -230,6 +230,17 @@ public static class StorageCompressionFolders
             {
                 if (entries.TryGetValue(name, out var known))
                 {
+                    // r1 recovery: the store's blobs folder appeared after its intent write and before its owner was
+                    // recorded (the run stopped in between). Its owner is decided from the folder as it is now.
+                    if (name == CatalogueBlobs && known.State == StorageFolderState.Creating)
+                    {
+                        var decided = BlobsOwnerFromFolder(known);
+                        // RSC's stays Creating, so step 3 sets it; any other owner keeps the folder as it is.
+                        entries[name] = new StorageFolderEntry(name, decided,
+                            decided == StorageFolderOwner.Rsc ? StorageFolderState.Creating : StorageFolderState.Set);
+                        found = true;
+                        continue;
+                    }
                     // Recovery: a folder created under another owner's entry is in place.
                     if (known is { State: StorageFolderState.Creating, Owner: not StorageFolderOwner.Rsc })
                     {
@@ -352,12 +363,12 @@ public static class StorageCompressionFolders
         }
 
         /// <summary>
-        /// r1: creates the saved-look store's missing blobs folder under a Creating entry written first,
-        /// then decides its owner from the new folder itself, read after it was created:
-        /// not compressed, it is RSC's (step 3 sets it); compressed, it inherited a compression RSC never
-        /// set, so it is kept as the user's (or the entry's own owner, if that is not RSC's; uncertain if it
-        /// was RSC's), and never cleared; unreadable, it is uncertain. The owner is decided again at every
-        /// load that has to create the folder, so an earlier failed attempt never fixes it.
+        /// r1: creates the saved-look store's missing blobs folder under a Creating entry written first
+        /// with an owner RSC never sets or clears (uncertain, or the user's), then decides its owner from
+        /// the new folder itself (<see cref="BlobsOwnerFromFolder"/>); RSC's only when it is not compressed,
+        /// and then step 3 sets it at this load. A run that stops in between leaves the intent: step 1 of
+        /// the next enable decides the owner from the folder, and a disable leaves the folder as it is.
+        /// The owner is decided again at every load that has to create the folder.
         /// False only when the record could not be written (the run stops, as at every other step).
         /// </summary>
         private bool CreateStoreBlobs()
@@ -367,8 +378,10 @@ public static class StorageCompressionFolders
             if (!Plain(catalogue) || Directory.Exists(path) || File.Exists(path))
                 return true;
             entries.TryGetValue(CatalogueBlobs, out var known);
-            // Intent first, as RSC's: if the run stops after the folder appears, step 3 of a later load reads it as it is.
-            entries[CatalogueBlobs] = new StorageFolderEntry(CatalogueBlobs, StorageFolderOwner.Rsc, StorageFolderState.Creating);
+            // Intent first, as uncertain (never set or cleared): if the run stops after the folder appears, step 1 of a
+            // later enable decides its owner from the folder as it is, and a disable leaves it as it is.
+            entries[CatalogueBlobs] = new StorageFolderEntry(CatalogueBlobs, known?.Owner == StorageFolderOwner.User ? StorageFolderOwner.User : StorageFolderOwner.Uncertain,
+                StorageFolderState.Creating);
             if (!Save(applied: true, "the saved looks' blobs folder to create could not be recorded; no folder was created"))
                 return false;
             try
@@ -377,23 +390,30 @@ public static class StorageCompressionFolders
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
-                // The entry stays RSC's and Creating: a later enable creates it again, and a disable drops it (its folder never appeared).
+                // The entry stays Creating with no folder: a later enable creates it again and decides its owner again.
                 notes.Add($"Folder {CatalogueBlobs} could not be created ({exception.GetType().Name}).");
                 return true;
             }
-            var owner = compression.IsFolderCompressed(path) switch
-            {
-                false => StorageFolderOwner.Rsc,
-                true when known is { Owner: not StorageFolderOwner.Rsc } => known.Owner,
-                true when known is { Owner: StorageFolderOwner.Rsc } => StorageFolderOwner.Uncertain,
-                true => StorageFolderOwner.User,
-                null => StorageFolderOwner.Uncertain,
-            };
-            if (owner == StorageFolderOwner.Rsc)
-                return true;
-            entries[CatalogueBlobs] = new StorageFolderEntry(CatalogueBlobs, owner, StorageFolderState.Set);
+            var owner = BlobsOwnerFromFolder(known);
+            // RSC's: Creating, so step 3 sets it at this load. Otherwise it is kept as it is.
+            entries[CatalogueBlobs] = new StorageFolderEntry(CatalogueBlobs, owner,
+                owner == StorageFolderOwner.Rsc ? StorageFolderState.Creating : StorageFolderState.Set);
             return Save(applied: true, "the created blobs folder could not be recorded");
         }
+
+        /// <summary>
+        /// r1: the owner of the store's blobs folder RSC has just created, read from the folder itself:
+        /// not compressed, RSC's; compressed, it inherited a compression RSC never set (the user's, or the
+        /// entry's own owner if that is not RSC's; uncertain if it was RSC's); unreadable, uncertain.
+        /// </summary>
+        private StorageFolderOwner BlobsOwnerFromFolder(StorageFolderEntry? known) => compression.IsFolderCompressed(PathOf(layout, root, CatalogueBlobs)) switch
+        {
+            false => StorageFolderOwner.Rsc,
+            true when known is { Owner: StorageFolderOwner.User } => StorageFolderOwner.User,
+            true when known is null => StorageFolderOwner.User,
+            true => StorageFolderOwner.Uncertain,
+            null => StorageFolderOwner.Uncertain,
+        };
 
         /// <summary>Clears RSC's folders, parents first: intent, the calls, then the entries removed.</summary>
         private bool Clear(List<string> names)
