@@ -654,6 +654,68 @@ public sealed class StorageCompressionTests : IDisposable
     }
 
     [Fact]
+    public void AFreshInstallsMissingStoreBlobsFolderIsCreatedAndSetAtThisLoadBeforeTheStoreIsBuilt()
+    {
+        // r1: a fresh install; the saved-look store has not been built, so its blobs folder does not exist yet.
+        Dispose(StorageStartupResolver.Resolve(Context(GameA)));
+        SeedCacheFolders();
+        var blobs = FolderPath(StorageCompressionFolders.CatalogueBlobs);
+        Assert.False(Directory.Exists(blobs));
+
+        StorageCompressionFolders.Apply(layout, settingOn: true, compression, Locks());
+
+        Assert.True(Directory.Exists(blobs));
+        Assert.Contains(blobs, compression.Compressed);
+        var entry = Folders().Entries.Single(entry => entry.Name == StorageCompressionFolders.CatalogueBlobs);
+        Assert.Equal((StorageFolderOwner.Rsc, StorageFolderState.Set), (entry.Owner, entry.State));
+        // Set with the other fixed folders, before the shards' parent.
+        var sets = compression.Log.Where(line => line.StartsWith("folder-on ", StringComparison.Ordinal)).ToList();
+        Assert.Contains("folder-on " + blobs, sets);
+        Assert.Equal("folder-on " + FolderPath(StorageCompressionFolders.CacheBlobs), sets[^1]);
+
+        // The store, built after, accepts the folder as it finds it.
+        var store = new HumanCatalogueStore(layout.DefaultCatalogue);
+        Assert.Equal(0, store.UsedBytes());
+        Assert.True(Directory.Exists(blobs));
+
+        // Disabling clears it as RSC's, parent order kept; the folder stays.
+        compression.Log.Clear();
+        StorageCompressionFolders.Apply(layout, settingOn: false, compression, Locks());
+        Assert.Contains("folder-off " + blobs, compression.Log);
+        Assert.DoesNotContain(blobs, compression.Compressed);
+        Assert.True(Directory.Exists(blobs));
+    }
+
+    [Theory]
+    [InlineData(true, StorageFolderOwner.User)]
+    [InlineData(null, StorageFolderOwner.Uncertain)]
+    public void AStoreBlobsFolderCreatedUnderACompressionRscDidNotSetIsNeverRscs(bool? catalogueCompressed, StorageFolderOwner expected)
+    {
+        Dispose(StorageStartupResolver.Resolve(Context(GameA)));
+        SeedCacheFolders();
+        var blobs = FolderPath(StorageCompressionFolders.CatalogueBlobs);
+        compression.Override[layout.DefaultCatalogue] = catalogueCompressed;
+
+        StorageCompressionFolders.Apply(layout, settingOn: true, compression, Locks());
+
+        Assert.True(Directory.Exists(blobs));
+        var entry = Folders().Entries.Single(entry => entry.Name == StorageCompressionFolders.CatalogueBlobs);
+        Assert.Equal((expected, StorageFolderState.Set), (entry.Owner, entry.State));
+        Assert.DoesNotContain("folder-on " + blobs, compression.Log);
+        StorageCompressionFolders.Apply(layout, settingOn: false, compression, Locks());
+        Assert.DoesNotContain("folder-off " + blobs, compression.Log);
+    }
+
+    [Fact]
+    public void WithTheSettingOffAMissingStoreBlobsFolderIsNotCreated()
+    {
+        Dispose(StorageStartupResolver.Resolve(Context(GameA)));
+        SeedCacheFolders();
+        StorageCompressionFolders.Apply(layout, settingOn: false, compression, Locks());
+        Assert.False(Directory.Exists(FolderPath(StorageCompressionFolders.CatalogueBlobs)));
+    }
+
+    [Fact]
     public void ACompressedShardAppearingLaterIsUncertainAndNeverCleared()
     {
         Install();
@@ -931,7 +993,11 @@ public sealed class StorageCompressionTests : IDisposable
 
         public string? VolumeRefusal(string folder) => Volume;
 
-        public bool? IsFolderCompressed(string folder) => Directory.Exists(folder) ? Compressed.Contains(folder) : null;
+        /// <summary>r1: a folder's answer set by the test (true, false or unreadable), in place of the record of calls.</summary>
+        public Dictionary<string, bool?> Override { get; } = new(StringComparer.Ordinal);
+
+        public bool? IsFolderCompressed(string folder) =>
+            Override.TryGetValue(folder, out var forced) ? forced : Directory.Exists(folder) ? Compressed.Contains(folder) : null;
 
         public bool SetFolder(string folder, bool on)
         {

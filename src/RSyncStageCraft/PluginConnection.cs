@@ -211,6 +211,8 @@ internal sealed class PluginConnection
             {
                 appearanceCache = new AppearanceBlobCache(storage.CacheRoot!);
                 // S2: the folder attribute, after the cache's constructor created its folders and before any RSC write (no transfer client yet).
+                // r1: with the setting on, this also creates the saved-look store's blobs folder before the store is built below,
+                // so a fresh install's first saves are compressed at this load.
                 Storage.ApplyFolderCompression(Configuration.CompressNewFiles);
                 appearanceTransfer = new AppearanceTransferClient(CurrentSettings, appearanceCache);
                 AppearanceCache = appearanceCache;

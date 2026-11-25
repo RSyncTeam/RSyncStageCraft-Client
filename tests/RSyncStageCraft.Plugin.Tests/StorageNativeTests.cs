@@ -157,6 +157,37 @@ public sealed class StorageNativeTests : IDisposable
     }
 
     [Fact]
+    public void OnAFreshInstallTheStoresFirstBlobIsCompressedAtTheLoadThatAppliesTheSetting()
+    {
+        // r1: as the plugin composes a Ready load: startup, the cache's constructor, the folder setting, then the store.
+        var layout = new StorageLayout(Path.Combine(folder, "config"));
+        Directory.CreateDirectory(layout.ConfigDirectory);
+        var native = new NativeFileCompression();
+        var startup = StorageStartupResolver.Resolve(
+            new StorageStartupContext(layout, new HumanCatalogueProcess(Environment.ProcessId, 1), new MemoryLease(), [], () => Path.Combine(folder, "mods"),
+                "hv6-shared", () => false, _ => true, _ => long.MaxValue / 4) { Locks = new FileStorageLocks(layout), Compression = native });
+        Assert.Equal(StorageStartupKind.Ready, startup.Kind);
+        try
+        {
+            _ = new RSyncStageCraft.Core.Appearance.AppearanceBlobCache(startup.CacheRoot!);
+            var blobs = Path.Combine(startup.CatalogueRoot!, StorageCompressionScope.StoreBlobs);
+            Assert.False(Directory.Exists(blobs));
+
+            StorageCompressionFolders.Apply(layout, settingOn: true, native, new FileStorageLocks(layout));
+
+            Assert.True(native.IsFolderCompressed(blobs));
+            _ = new HumanCatalogueStore(startup.CatalogueRoot!);
+            var first = Path.Combine(blobs, new string('a', 64) + ".blob");
+            File.WriteAllBytes(first, RandomNumberGenerator.GetBytes(64 * 1024));
+            Assert.True((File.GetAttributes(first) & FileAttributes.Compressed) != 0);
+        }
+        finally
+        {
+            startup.Hold?.Dispose();
+        }
+    }
+
+    [Fact]
     public async Task TheWorkersOneHandleRefusesEveryOtherOpenUntilItCloses()
     {
         var layout = new StorageLayout(Path.Combine(folder, "config"));

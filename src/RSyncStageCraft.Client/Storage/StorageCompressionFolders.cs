@@ -57,6 +57,9 @@ public sealed record StorageCompressionFolderRecord(
 /// <item>A record that does not name the active layout, or cannot be read, is never acted on: it is replaced by an empty one.</item>
 /// <item>An entry is authoritative; a shard's owner is never inferred from its parent; intent is written before each action;
 /// children are set before the parent, and the parent is cleared first.</item>
+/// <item>r1: the saved-look store creates its blobs folder only when it is first built, after this runs. With the setting
+/// on, a missing blobs folder is created here first (intent written before), so the store's first write inherits the
+/// attribute at this load, with no extra reload. The store accepts the folder as it finds it.</item>
 /// </list>
 /// </summary>
 public static class StorageCompressionFolders
@@ -244,6 +247,10 @@ public static class StorageCompressionFolders
             if (found && !Save(applied: true, "the folders found could not be recorded; no folder was changed"))
                 return;
 
+            // Step 1b (r1): the saved-look store's blobs folder, created before the store's first write.
+            if (!CreateStoreBlobs())
+                return;
+
             // Step 2: the missing shards, intent first. A shard under a parent RSC does not own is never RSC's.
             var blobs = PathOf(layout, root, CacheBlobs);
             if (Plain(blobs))
@@ -342,6 +349,46 @@ public static class StorageCompressionFolders
             var kept = entries.Values.Count(entry => entry.Owner != StorageFolderOwner.Rsc);
             if (kept != 0)
                 notes.Add($"{kept} folder(s) RSC did not set (or cannot tell) keep their compression.");
+        }
+
+        /// <summary>
+        /// r1: creates the saved-look store's missing blobs folder under a Creating entry written first.
+        /// Its owner is the entry's if it has one; otherwise RSC's when the saved looks folder is not
+        /// compressed (step 3 then sets it), the user's when it is (the new folder inherits a compression
+        /// RSC never set, and RSC never clears it), and uncertain when that cannot be read.
+        /// False only when the record could not be written (the run stops, as at every other step).
+        /// </summary>
+        private bool CreateStoreBlobs()
+        {
+            var catalogue = layout.Catalogue(root);
+            var path = PathOf(layout, root, CatalogueBlobs);
+            if (!Plain(catalogue) || Directory.Exists(path) || File.Exists(path))
+                return true;
+            var owner = entries.TryGetValue(CatalogueBlobs, out var known)
+                ? known.Owner
+                : compression.IsFolderCompressed(catalogue) switch
+                {
+                    false => StorageFolderOwner.Rsc,
+                    true => StorageFolderOwner.User,
+                    null => StorageFolderOwner.Uncertain,
+                };
+            entries[CatalogueBlobs] = new StorageFolderEntry(CatalogueBlobs, owner, StorageFolderState.Creating);
+            if (!Save(applied: true, "the saved looks' blobs folder to create could not be recorded; no folder was created"))
+                return false;
+            try
+            {
+                Directory.CreateDirectory(path);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                // The entry stays Creating: a later enable creates it again, and a disable drops it (its folder never appeared).
+                notes.Add($"Folder {CatalogueBlobs} could not be created ({exception.GetType().Name}).");
+                return true;
+            }
+            if (owner == StorageFolderOwner.Rsc)
+                return true;
+            entries[CatalogueBlobs] = entries[CatalogueBlobs] with { State = StorageFolderState.Set };
+            return Save(applied: true, "the created blobs folder could not be recorded");
         }
 
         /// <summary>Clears RSC's folders, parents first: intent, the calls, then the entries removed.</summary>
