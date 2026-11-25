@@ -15,7 +15,10 @@ namespace RSyncStageCraft.Ui;
 /// S1: a location for both can be chosen here, as a pending choice only
 /// (<see cref="StorageLocationRun.Choose"/>); the move itself runs at the next
 /// load, never from this section. Nothing here copies, compresses, cleans or
-/// deletes anything.
+/// deletes anything. S2: "Compress new files" (off by default) and the
+/// compress, decompress and verify actions are likewise only recorded here
+/// (<see cref="StorageLocationRun.ChooseCompression"/>,
+/// <see cref="StorageLocationRun.WithdrawCompression"/>); they run at the next load.
 /// </summary>
 internal sealed class StorageSection
 {
@@ -38,8 +41,15 @@ internal sealed class StorageSection
     internal const string DowngradeNote =
         "After a move, do not go back to an older RSyncStageCraft build: it does not know about the new location and would open the old, moved-away folder.";
 
+    internal const string CompressionTitle = "Compression (NTFS, optional)";
+    internal const string CompressionNote =
+        "Compression saves disk space only: the limits above still count each file's full size. A pass runs when the plugin next loads, " +
+        "with appearances unavailable for that load; reload once more when it has finished. Each file is checked against its hash after the change; " +
+        "a mismatch stops the pass and keeps the file as found.";
+
     private string? message;
     private string? locationMessage;
+    private string? compressionMessage;
     private string folderDraft = string.Empty;
 
     internal void Draw(PluginConnection connection)
@@ -86,6 +96,8 @@ internal sealed class StorageSection
 
         ImGui.Spacing();
         DrawLocation(connection.Storage);
+        ImGui.Spacing();
+        DrawCompression(connection);
         ImGui.PopTextWrapPos();
     }
 
@@ -133,6 +145,68 @@ internal sealed class StorageSection
             ImGui.TextColored(Waiting, said);
         ImGui.TextDisabled(MoveNote);
         ImGui.TextDisabled(DowngradeNote);
+    }
+
+    /// <summary>S2: the setting, the last pass and the actions. Each action is only recorded for the next load.</summary>
+    private void DrawCompression(PluginConnection connection)
+    {
+        var storage = connection.Storage;
+        ImGui.TextUnformatted(CompressionTitle);
+        var compressNew = connection.Configuration.CompressNewFiles;
+        if (ImGui.Checkbox("Compress new files##storage-compress-new", ref compressNew))
+        {
+            connection.SetCompressNewFiles(compressNew);
+            compressionMessage = compressNew
+                ? "Saved: from the next load, new files in the storage folders are compressed."
+                : "Saved: at the next load, the folders RSC set stop compressing new files (folders it did not set are left as they are).";
+        }
+        foreach (var note in storage.FolderNotes)
+            ImGui.TextDisabled(note);
+        if (storage.PassText is { } passText)
+            ImGui.TextColored(Waiting, passText);
+        if (storage.PassRecord is { } record)
+        {
+            var what = record.Action switch
+            {
+                StorageCompressionAction.Compress => "Compress existing files",
+                StorageCompressionAction.Decompress => "Decompress existing files",
+                _ => "Verify",
+            };
+            ImGui.TextUnformatted(record.State switch
+            {
+                StorageCompressionState.Pending => $"At the next load: {what}.",
+                StorageCompressionState.Running => $"{what}: attempt {record.Attempts} of {StorageCompressionRecord.MaximumAttempts} is running or was interrupted.",
+                _ => $"Last pass ({what}): {record.State}.",
+            });
+            if (record.Result is { } result)
+            {
+                ImGui.TextDisabled(result.Text);
+                if (result.Files != 0)
+                    ImGui.TextDisabled($"{result.Files} file(s): {AppearanceCaptureText.Size(result.LogicalBytes)}, on disk: {AppearanceCaptureText.Size(result.OnDiskBytes)}.");
+            }
+        }
+        if (storage.Ready)
+        {
+            if (storage.PassRecord is { Active: true })
+            {
+                if (ImGui.Button("Withdraw the pending pass"))
+                    compressionMessage = storage.WithdrawCompression() ?? "The pending pass was withdrawn.";
+            }
+            else
+            {
+                if (ImGui.Button("Compress existing files at next load"))
+                    compressionMessage = storage.ChooseCompression(StorageCompressionAction.Compress) ?? "Recorded: existing files are compressed when the plugin next loads.";
+                ImGui.SameLine();
+                if (ImGui.Button("Decompress existing files at next load"))
+                    compressionMessage = storage.ChooseCompression(StorageCompressionAction.Decompress) ?? "Recorded: existing files are decompressed when the plugin next loads.";
+                ImGui.SameLine();
+                if (ImGui.Button("Verify at next load"))
+                    compressionMessage = storage.ChooseCompression(StorageCompressionAction.Verify) ?? "Recorded: every stored file is checked against its hash when the plugin next loads.";
+            }
+        }
+        if (compressionMessage is { } said)
+            ImGui.TextColored(Waiting, said);
+        ImGui.TextDisabled(CompressionNote);
     }
 
     /// <summary>Opens the folder in the system's file browser. Nothing in it is read or changed.</summary>

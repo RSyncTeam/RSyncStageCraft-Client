@@ -19,4 +19,11 @@ public sealed class Configuration : IPluginConfiguration
 
     /// <summary>Connect automatically when the plugin loads.</summary>
     public bool ConnectEnabled { get; set; }
+
+    /// <summary>
+    /// S2: Settings, Storage, "Compress new files". Off by default (a missing
+    /// property reads as false); applied to the storage folders at each load
+    /// while on, and cleared from the folders RSC set when turned off.
+    /// </summary>
+    public bool CompressNewFiles { get; set; }
 }

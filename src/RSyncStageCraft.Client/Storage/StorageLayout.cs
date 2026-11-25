@@ -25,6 +25,12 @@ public sealed class StorageLayout
     public const string MoveMarkerPrefix = "rsc-move-";
     public const string ParkMarkerPrefix = "rsc-park-";
 
+    /// <summary>S2: the pass record (one file; a pass ends by a terminal state, never by a deletion).</summary>
+    public const string CompressionFile = "storage-compression.json";
+
+    /// <summary>S2: the folders whose compression attribute RSC set, bound to the active layout.</summary>
+    public const string CompressionFoldersFile = "storage-compression-folders.json";
+
     public StorageLayout(string configDirectory)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(configDirectory);
@@ -45,6 +51,12 @@ public sealed class StorageLayout
 
     /// <summary>r2: the durable evidence that a move has committed (see <see cref="StorageHistory"/>).</summary>
     public string HistoryPath => Path.Combine(ConfigDirectory, HistoryFile);
+
+    /// <summary>S2: the compression pass record.</summary>
+    public string CompressionPath => Path.Combine(ConfigDirectory, CompressionFile);
+
+    /// <summary>S2: the folder-ownership record.</summary>
+    public string CompressionFoldersPath => Path.Combine(ConfigDirectory, CompressionFoldersFile);
 
     /// <summary>The saved looks' folder for a root (null: the default).</summary>
     public string Catalogue(string? root) => root is null ? DefaultCatalogue : Path.Combine(root, CatalogueFolder);
@@ -121,23 +133,53 @@ public sealed class ProcessStorageMoveLease : IStorageMoveLease
     public void Write(string? value) => Environment.SetEnvironmentVariable(Variable, value, EnvironmentVariableTarget.Process);
 }
 
-/// <summary>S1: reading and holding the lease.</summary>
+/// <summary>S2: which worker a lease of this game process names.</summary>
+public enum StorageLeaseKind
+{
+    /// <summary>No lease, or another process's lease (it does not block).</summary>
+    None,
+
+    /// <summary>An S1 move (<c>rsc-move-1</c>).</summary>
+    Move,
+
+    /// <summary>An S2 compression pass (<c>rsc-compress-1</c>).</summary>
+    Compression,
+
+    /// <summary>A value that cannot be read: held (fail closed).</summary>
+    Unknown,
+}
+
+/// <summary>S1: reading and holding the lease. S2: the same lease, with a second format for a compression pass.</summary>
 public static class StorageMoveLease
 {
     private const string Format = "rsc-move-1";
+    private const string CompressFormat = "rsc-compress-1";
 
     public static string Value(string moveId, HumanCatalogueProcess process) =>
         $"{Format} {moveId} {process.Id} {process.StartTicksUtc} running";
+
+    /// <summary>S2: the lease of a compression pass.</summary>
+    public static string CompressionValue(string passId, HumanCatalogueProcess process) =>
+        $"{CompressFormat} {passId} {process.Id} {process.StartTicksUtc} running";
 
     /// <summary>
     /// True when a worker of this game process may still be running: the
     /// lease names this process, or it cannot be read (fail closed).
     /// <paramref name="moveId"/> is the move it names, when it can be read.
     /// </summary>
-    public static bool HeldByThisProcess(IStorageMoveLease lease, HumanCatalogueProcess process, out string? moveId)
+    public static bool HeldByThisProcess(IStorageMoveLease lease, HumanCatalogueProcess process, out string? moveId) =>
+        HeldByThisProcess(lease, process, out moveId, out _);
+
+    /// <summary>
+    /// S2: as above, and which kind of worker holds it. Both formats are
+    /// parsed with the same process id and start check; any other value is
+    /// held (<see cref="StorageLeaseKind.Unknown"/>).
+    /// </summary>
+    public static bool HeldByThisProcess(IStorageMoveLease lease, HumanCatalogueProcess process, out string? workId, out StorageLeaseKind kind)
     {
         ArgumentNullException.ThrowIfNull(lease);
-        moveId = null;
+        workId = null;
+        kind = StorageLeaseKind.None;
         string? value;
         try
         {
@@ -145,16 +187,23 @@ public static class StorageMoveLease
         }
         catch (Exception exception) when (exception is ArgumentException or System.Security.SecurityException)
         {
+            kind = StorageLeaseKind.Unknown;
             return true;
         }
         if (value is null)
             return false;
         var parts = value.Split(' ');
-        if (parts.Length != 5 || parts[0] != Format || !StorageFiles.IsId(parts[1]) || !int.TryParse(parts[2], out var id) ||
+        if (parts.Length != 5 || parts[0] is not (Format or CompressFormat) || !StorageFiles.IsId(parts[1]) || !int.TryParse(parts[2], out var id) ||
             !long.TryParse(parts[3], out var start) || parts[4] != "running")
+        {
+            kind = StorageLeaseKind.Unknown;
             return true;
-        moveId = parts[1];
-        return id == process.Id && start == process.StartTicksUtc;
+        }
+        workId = parts[1];
+        if (id != process.Id || start != process.StartTicksUtc)
+            return false;
+        kind = parts[0] == Format ? StorageLeaseKind.Move : StorageLeaseKind.Compression;
+        return true;
     }
 
     /// <summary>Sets the lease; true only when it now reads back as set.</summary>

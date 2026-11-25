@@ -1,8 +1,10 @@
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using RSyncStageCraft.Adapters;
 using RSyncStageCraft.Core.Actors.Humans;
+using RSyncStageCraft.Core.Storage;
 
 namespace RSyncStageCraft.Tests;
 
@@ -112,5 +114,190 @@ public sealed class StorageNativeTests : IDisposable
             import => Assert.True(import.SetLastError));
         // No WOF function anywhere.
         Assert.DoesNotContain(declared, entry => entry.Name.Contains("Wof", StringComparison.OrdinalIgnoreCase) || entry.Value.Contains("wof", StringComparison.OrdinalIgnoreCase));
+    }
+
+    // ---------- real NTFS (the runner's own volume) ----------
+
+    [Fact]
+    public void AFileAndAFolderAreCompressedAndClearedAndANewFileInheritsTheFolders()
+    {
+        var native = new NativeFileCompression();
+        Assert.Null(native.VolumeRefusal(folder));
+        var file = Path.Combine(folder, "blob");
+        var bytes = Enumerable.Repeat((byte)7, 256 * 1024).ToArray();
+        File.WriteAllBytes(file, bytes);
+        var stamp = new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+        File.SetLastWriteTimeUtc(file, stamp);
+
+        Assert.Equal(CompressionOpen.Opened, native.Open(file, write: true, out var handle));
+        using (handle)
+        {
+            Assert.False(handle!.IsCompressed());
+            Assert.Equal(CompressionCall.Done, handle.Set(true));
+            Assert.True(handle.IsCompressed());
+            handle.LastWriteTimeUtc = stamp;
+            Assert.True(handle.OnDiskBytes() < bytes.Length);
+        }
+        Assert.True((File.GetAttributes(file) & FileAttributes.Compressed) != 0);
+        Assert.Equal(bytes, File.ReadAllBytes(file));
+        Assert.Equal(stamp, File.GetLastWriteTimeUtc(file));
+        Assert.Equal(CompressionOpen.Opened, native.Open(file, write: true, out handle));
+        using (handle)
+            Assert.Equal(CompressionCall.Done, handle!.Set(false));
+        Assert.True((File.GetAttributes(file) & FileAttributes.Compressed) == 0);
+
+        var sub = Path.Combine(folder, "shard");
+        Directory.CreateDirectory(sub);
+        Assert.True(native.SetFolder(sub, on: true));
+        Assert.True(native.IsFolderCompressed(sub));
+        File.WriteAllBytes(Path.Combine(sub, "new"), bytes);
+        Assert.True((File.GetAttributes(Path.Combine(sub, "new")) & FileAttributes.Compressed) != 0);
+        Assert.True(native.SetFolder(sub, on: false));
+        Assert.False(native.IsFolderCompressed(sub));
+    }
+
+    [Fact]
+    public void TheWorkersOneHandleRefusesEveryOtherOpenUntilItCloses()
+    {
+        var layout = new StorageLayout(Path.Combine(folder, "config"));
+        Directory.CreateDirectory(layout.ConfigDirectory);
+        var lease = new MemoryLease();
+        var native = new NativeFileCompression();
+        StorageStartupContext Context() =>
+            new(layout, new HumanCatalogueProcess(Environment.ProcessId, 1), lease, [], () => Path.Combine(folder, "mods"), "hv6-shared", () => false,
+                _ => true, _ => long.MaxValue / 4)
+            {
+                Locks = new FileStorageLocks(layout),
+                Compression = native,
+            };
+        StorageStartupResolver.Resolve(Context()).Hold?.Dispose();
+        var bytes = RandomNumberGenerator.GetBytes(128 * 1024);
+        var hash = Convert.ToHexStringLower(SHA256.HashData(bytes));
+        var blob = Path.Combine(layout.Cache(null), "v1", "blobs", hash[..2], hash);
+        Directory.CreateDirectory(Path.GetDirectoryName(blob)!);
+        File.WriteAllBytes(blob, bytes);
+        var stamp = new DateTime(2026, 2, 3, 4, 5, 6, DateTimeKind.Utc);
+        File.SetLastWriteTimeUtc(blob, stamp);
+        Assert.Null(StorageCompressionPass.Choose(layout, new FileStorageLocks(layout), StorageCompressionAction.Compress));
+        var startup = StorageStartupResolver.Resolve(Context());
+        Assert.Equal(StorageStartupKind.CompressionStarting, startup.Kind);
+        var worker = StorageCompressionWorker.Begin(layout, startup.Pass!, lease, native, _ => long.MaxValue / 4);
+        worker.Own(startup.Hold!, startup.RecordHold!);
+        var refused = new List<string>();
+        worker.Checkpoint = (point, _) =>
+        {
+            if (point is not ("set" or "hashed" or "restored"))
+                return;
+            foreach (var access in new[] { FileAccess.Read, FileAccess.ReadWrite })
+            {
+                try
+                {
+                    using var other = new FileStream(blob, FileMode.Open, access, FileShare.ReadWrite | FileShare.Delete);
+                }
+                catch (IOException)
+                {
+                    refused.Add(point + " " + access);
+                }
+            }
+        };
+
+        var (outcome, _) = worker.RunAsync(CancellationToken.None).GetAwaiter().GetResult();
+
+        Assert.Equal(StorageCompressionOutcome.Finished, outcome);
+        Assert.Equal(6, refused.Count);
+        using (var after = new FileStream(blob, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            Assert.Equal(bytes.Length, after.Length);
+        Assert.True((File.GetAttributes(blob) & FileAttributes.Compressed) != 0);
+        Assert.Equal(bytes, File.ReadAllBytes(blob));
+        Assert.Equal(stamp, File.GetLastWriteTimeUtc(blob));
+        Assert.Null(lease.Read());
+    }
+
+    [Fact]
+    public void ALinkInPlaceOfABlobIsOpenedAsItselfAndRefused()
+    {
+        var target = Path.Combine(folder, "target");
+        File.WriteAllBytes(target, [1]);
+        var link = Path.Combine(folder, "link");
+        try
+        {
+            File.CreateSymbolicLink(link, target);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return;
+        }
+
+        Assert.Equal(CompressionOpen.NotPlain, new NativeFileCompression().Open(link, write: true, out var file));
+        Assert.Null(file);
+        Assert.True((File.GetAttributes(target) & FileAttributes.Compressed) == 0);
+    }
+
+    [Fact]
+    public void AVerifyOpenLeavesAConcurrentReaderAble()
+    {
+        var file = Path.Combine(folder, "verify");
+        File.WriteAllBytes(file, [1, 2, 3]);
+        Assert.Equal(CompressionOpen.Opened, new NativeFileCompression().Open(file, write: false, out var handle));
+        using (handle)
+        {
+            using var reader = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
+            Assert.Throws<IOException>(() => new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite));
+        }
+    }
+
+    [Fact]
+    public void TheLockFileExcludesAChildProcessUntilTheParentCloses()
+    {
+        var layout = new StorageLayout(Path.Combine(folder, "config"));
+        Directory.CreateDirectory(layout.ConfigDirectory);
+        var locks = new FileStorageLocks(layout);
+        var path = Path.Combine(layout.ConfigDirectory, FileStorageLocks.RecordFile);
+        int Child()
+        {
+            var script = "try { $s = [IO.File]::Open('" + path.Replace("'", "''") + "', 'OpenOrCreate', 'ReadWrite', 'None'); $s.Dispose(); exit 0 } catch { exit 1 }";
+            using var child = Process.Start(new ProcessStartInfo("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script])
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            })!;
+            child.WaitForExit();
+            return child.ExitCode;
+        }
+
+        using (var held = locks.TryRecord())
+        {
+            Assert.NotNull(held);
+            Assert.Null(locks.TryRecord());
+            Assert.Equal(1, Child());
+        }
+        Assert.Equal(0, Child());
+        Assert.True(File.Exists(path));
+    }
+
+    [Fact]
+    public void CompressNewFilesIsOffByDefaultAndForAnOlderSavedConfiguration()
+    {
+        Assert.False(new Configuration().CompressNewFiles);
+        const string older = """
+            {
+              "$type": "RSyncStageCraft.Configuration, RSyncStageCraft",
+              "Version": 1,
+              "ConnectEnabled": true
+            }
+            """;
+        var loaded = Newtonsoft.Json.JsonConvert.DeserializeObject<Configuration>(older,
+            new Newtonsoft.Json.JsonSerializerSettings { TypeNameHandling = Newtonsoft.Json.TypeNameHandling.Objects });
+        Assert.False(loaded!.CompressNewFiles);
+        Assert.Equal(1, loaded.Version);
+    }
+
+    private sealed class MemoryLease : IStorageMoveLease
+    {
+        private string? value;
+
+        public string? Read() => value;
+
+        public void Write(string? next) => value = next;
     }
 }

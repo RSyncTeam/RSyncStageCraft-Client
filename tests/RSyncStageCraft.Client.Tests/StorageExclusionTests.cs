@@ -130,9 +130,12 @@ public sealed class StorageExclusionTests : IDisposable
         Assert.Equal(StorageStartupKind.Ready, Resolve(GameA).Kind);
         Assert.Null(StoragePending.Choose(layout, custom, null, [], Mods, _ => true));
         File.WriteAllText(layout.JournalPath, "{ not a journal");
+        var commit = StorageFiles.Read(layout.CommitPath, out StorageCommitRecord? read) == StorageReadStatus.Read ? read! : throw new InvalidOperationException();
+        StorageFiles.Write(layout.CompressionPath, new StorageCompressionRecord(StorageCompressionRecord.CurrentFormat, StorageFiles.NewId(),
+            StorageCompressionAction.Compress, commit.CatalogueId, commit.Generation, commit.Root, StorageCompressionState.Pending, 0, 0, 0, null));
         var before = Snapshot(root);
 
-        var inspection = StorageStartupResolver.Inspect(Context(GameB) with { PassPending = () => true });
+        var inspection = StorageStartupResolver.Inspect(Context(GameB));
 
         Assert.Equal(new StorageInspection(JournalPresent: true, MovePending: true, PassPending: true), inspection);
         Assert.True(inspection.NeedsExclusive);
@@ -150,12 +153,17 @@ public sealed class StorageExclusionTests : IDisposable
     }
 
     [Fact]
-    public void APassQueryThatThrowsIsTreatedAsPending()
+    public void AnUnreadablePassRecordStartsNothingAndNeedsNoExclusiveLock()
     {
         SeedExistingInstall();
-        var inspection = StorageStartupResolver.Inspect(Context(GameA) with { PassPending = () => throw new IOException() });
+        Resolve(GameA);
+        File.WriteAllText(layout.CompressionPath, "{ not a pass record");
 
-        Assert.True(inspection.PassPending);
+        Assert.False(StorageStartupResolver.Inspect(Context(GameA)).PassPending);
+        var startup = Resolve(GameA);
+        Assert.Equal(StorageStartupKind.Ready, startup.Kind);
+        Assert.Contains(startup.Notes, note => note.Contains("compression choice could not be read", StringComparison.Ordinal));
+        Assert.Equal("{ not a pass record", File.ReadAllText(layout.CompressionPath));
     }
 
     // ---------- regression 2: an exclusive holder elsewhere ----------

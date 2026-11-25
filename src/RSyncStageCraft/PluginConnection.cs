@@ -196,15 +196,22 @@ internal sealed class PluginConnection
             Appearance = null;
             AppearanceCache = null;
             hv5 = null;
-            log(storage.Kind == StorageStartupKind.MoveStarting
-                ? "RSC appearances are unavailable for this load: saved looks are being moved; reload the plugin when the move has finished."
-                : "RSC appearances are unavailable for this load: the storage location is unavailable (see Settings, Storage).");
+            log(storage.Kind switch
+            {
+                StorageStartupKind.MoveStarting =>
+                    "RSC appearances are unavailable for this load: saved looks are being moved; reload the plugin when the move has finished.",
+                StorageStartupKind.CompressionStarting =>
+                    "RSC appearances are unavailable for this load: saved looks and downloads are being compressed; reload the plugin when it has finished.",
+                _ => "RSC appearances are unavailable for this load: the storage location is unavailable (see Settings, Storage).",
+            });
         }
         else
         {
             try
             {
                 appearanceCache = new AppearanceBlobCache(storage.CacheRoot!);
+                // S2: the folder attribute, after the cache's constructor created its folders and before any RSC write (no transfer client yet).
+                Storage.ApplyFolderCompression(Configuration.CompressNewFiles);
                 appearanceTransfer = new AppearanceTransferClient(CurrentSettings, appearanceCache);
                 AppearanceCache = appearanceCache;
                 // Candidate P: the older format-1 capture is retired; the entries are listed and managed through the transfer client.
@@ -355,6 +362,16 @@ internal sealed class PluginConnection
         }
         Service.Wake();
         return deleted;
+    }
+
+    /// <summary>S2: "Compress new files" (saved now; applied to the folders at the next load).</summary>
+    internal void SetCompressNewFiles(bool on)
+    {
+        lock (gate)
+        {
+            Configuration.CompressNewFiles = on;
+            pluginInterface.SavePluginConfig(Configuration);
+        }
     }
 
     internal void SetEnabled(bool enabled)

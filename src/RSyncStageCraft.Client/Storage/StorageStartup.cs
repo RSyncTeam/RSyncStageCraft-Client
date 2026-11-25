@@ -13,6 +13,9 @@ public enum StorageStartupKind
 
     /// <summary>Saved looks and downloads are unavailable for this load; nothing was opened, renamed or deleted.</summary>
     Unavailable,
+
+    /// <summary>S2: a compression pass was admitted (its lease taken, its attempt recorded): start its worker. Appearances stay unavailable for this load.</summary>
+    CompressionStarting,
 }
 
 /// <summary>S1: a move that passed every check, for <see cref="StorageMoveWorker.Begin"/>.</summary>
@@ -50,6 +53,12 @@ public sealed record StorageStartup(
     /// worker). Null when the load is Unavailable (it holds nothing).
     /// </summary>
     public StorageLockHold? Hold { get; init; }
+
+    /// <summary>S2: S2's record lock, held only by a starting pass (handed to its worker with <see cref="Hold"/>).</summary>
+    public StorageLockHold? RecordHold { get; init; }
+
+    /// <summary>S2: the admitted pass, for a <see cref="StorageStartupKind.CompressionStarting"/> load.</summary>
+    public StorageCompressionPlan? Pass { get; init; }
 }
 
 /// <summary>The checks the load needs from outside the storage records.</summary>
@@ -73,8 +82,11 @@ public sealed record StorageStartupContext(
     /// <summary>S2: the storage locks (the plugin passes the lock files; the default grants every lock).</summary>
     public IStorageLocks Locks { get; init; } = UnlockedStorage.Instance;
 
-    /// <summary>S2: true while an S2 pass record is pending or running (read only); it needs the exclusive lock.</summary>
-    public Func<bool> PassPending { get; init; } = () => false;
+    /// <summary>S2: NTFS compression (the plugin passes the native class; null: no pass can be admitted).</summary>
+    public IFileCompression? Compression { get; init; }
+
+    /// <summary>S2 test seam: the pass record's writer (it reads back).</summary>
+    internal Func<StorageLayout, StorageCompressionRecord, bool> PassWriter { get; init; } = StorageCompressionPass.TryWrite;
 }
 
 /// <summary>S2: what <see cref="StorageStartupResolver.Inspect"/> found, read only.</summary>
@@ -120,6 +132,14 @@ public static class StorageStartupResolver
     internal const string LeaseBlocked =
         "a storage move from an earlier load is still finishing; reload later or restart the game";
 
+    /// <summary>S2: the lease names a compression pass of this game process.</summary>
+    internal const string CompressionLeaseBlocked =
+        "a storage compression pass from an earlier load is still finishing; reload later or restart the game";
+
+    /// <summary>S2: S2's record lock is held elsewhere; a pending move or pass waits.</summary>
+    public const string RecordLockBlocked =
+        "storage compression is in use by another load or game process; the pending storage work waits (nothing was changed)";
+
     /// <summary>S2: the in-use lock is held elsewhere; nothing was changed.</summary>
     public const string InUseBlocked =
         "saved looks or downloads are in use by another load or game process; nothing was changed (try again in a moment)";
@@ -152,22 +172,46 @@ public static class StorageStartupResolver
         var folders = new List<string>();
 
         // 0. The lease first: a worker of this game process may still be reading or renaming.
-        if (StorageMoveLease.HeldByThisProcess(context.Lease, context.Process, out _))
-            return Unavailable(LeaseBlocked, notes, folders);
+        if (StorageMoveLease.HeldByThisProcess(context.Lease, context.Process, out _, out var leaseKind))
+            return Unavailable(leaseKind == StorageLeaseKind.Compression ? CompressionLeaseBlocked : LeaseBlocked, notes, folders);
 
         // 1. Read only.
         var first = Inspect(context);
 
-        // 2 and 3. The lock in the mode what is present needs.
+        // 2 and 3. For a pending move or pass, S2's record lock first (a move never starts while it is held elsewhere);
+        // then the in-use lock in the mode what is present needs.
         var postponed = false;
-        var hold = context.Locks.TryInUse(first.NeedsExclusive);
-        if (hold is null && first.NeedsExclusive && !first.JournalPresent)
+        StorageLockHold? recordLock = null;
+        if (first.MovePending || first.PassPending)
+        {
+            recordLock = context.Locks.TryRecord();
+            if (recordLock is null)
+            {
+                // A move journal is never recovered under a shared lock.
+                if (first.JournalPresent)
+                    return Unavailable(RecordLockBlocked, notes, folders);
+                notes.Add("The pending storage work was postponed: " + RecordLockBlocked + ".");
+                postponed = true;
+            }
+        }
+        var exclusive = first.JournalPresent || !postponed && first.NeedsExclusive;
+        var hold = context.Locks.TryInUse(exclusive);
+        if (hold is null && exclusive && !first.JournalPresent)
         {
             postponed = true;
             hold = context.Locks.TryInUse(exclusive: false);
         }
         if (hold is null)
+        {
+            recordLock?.Dispose();
             return Unavailable(InUseBlocked, notes, folders);
+        }
+        if (!hold.Exclusive)
+        {
+            // A shared load starts nothing: the record lock is not needed.
+            recordLock?.Dispose();
+            recordLock = null;
+        }
 
         // 4. Read again under the lock.
         var again = Inspect(context);
@@ -178,32 +222,41 @@ public static class StorageStartupResolver
         }
         if (!hold.Exclusive && again.NeedsExclusive)
             postponed = true;
+        // A move or pass may start only under both locks.
+        var allowStart = hold.Exclusive && recordLock is not null && !postponed;
 
-        // 5. Only now, S1's mutating steps.
+        // 5. Only now, S1's mutating steps (and S2's admission).
         StorageStartup result;
         try
         {
-            result = Apply(context, allowMove: hold.Exclusive && !postponed, postponed, notes, folders);
+            result = Apply(context, allowStart, postponed, notes, folders);
         }
         catch
         {
             hold.Dispose();
+            recordLock?.Dispose();
             throw;
         }
         switch (result.Kind)
         {
             case StorageStartupKind.MoveStarting:
+                // The move's worker owns the in-use lock; S2's record lock was needed only to start it.
+                recordLock?.Dispose();
                 return result with { Hold = hold };
+            case StorageStartupKind.CompressionStarting:
+                return result with { Hold = hold, RecordHold = recordLock };
             case StorageStartupKind.Ready when !hold.Exclusive:
                 return result with { Hold = hold };
             case StorageStartupKind.Ready:
-                // Downgrade: no move starts. Another load may take the exclusive lock in between; then this load is Unavailable.
+                // Downgrade: nothing starts. Another load may take the exclusive lock in between; then this load is Unavailable.
+                recordLock?.Dispose();
                 hold.Dispose();
                 var shared = context.Locks.TryInUse(exclusive: false);
                 if (shared is null)
                     return Unavailable(InUseBlocked, notes, folders);
                 return result with { Hold = shared };
             default:
+                recordLock?.Dispose();
                 hold.Dispose();
                 return result;
         }
@@ -222,15 +275,8 @@ public static class StorageStartupResolver
             // Unreadable or absent commit record: treated as differing (exclusive), the safe direction.
             move = commitStatus != StorageReadStatus.Read || !StorageLayout.SameRoot(pending!.Root, commit!.Root);
         }
-        bool pass;
-        try
-        {
-            pass = context.PassPending();
-        }
-        catch (Exception exception) when (exception is not OutOfMemoryException)
-        {
-            pass = true;
-        }
+        // A pass record that cannot be read starts nothing, so it needs no exclusive lock.
+        var pass = StorageCompressionPass.IsActive(layout);
         return new StorageInspection(journal, move, pass);
     }
 
@@ -240,7 +286,7 @@ public static class StorageStartupResolver
     /// move's start. S2: when <paramref name="allowMove"/> is false (the lock
     /// is shared), a pending move is postponed, with its choice kept.
     /// </summary>
-    internal static StorageStartup Apply(StorageStartupContext context, bool allowMove, bool postponed, List<string> notes, List<string> folders)
+    internal static StorageStartup Apply(StorageStartupContext context, bool allowStart, bool postponed, List<string> notes, List<string> folders)
     {
         var layout = context.Layout;
 
@@ -284,16 +330,22 @@ public static class StorageStartupResolver
         if (pendingStatus == StorageReadStatus.Unreadable)
         {
             notes.Add("The pending storage choice could not be read; it was ignored. Choose again in Settings, Storage.");
-            return Ready(active, layout, notes, folders, null, hasPending: false);
+            return Pass(context, record, allowStart, postponed, notes, folders);
         }
         if (pendingStatus == StorageReadStatus.Absent)
-            return Ready(active, layout, notes, folders, null, hasPending: false);
+            return Pass(context, record, allowStart, postponed, notes, folders);
         if (StorageLayout.SameRoot(pending!.Root, active))
         {
             StorageFiles.TryDeleteFile(layout.PendingPath);
-            return Ready(active, layout, notes, folders, null, hasPending: false);
+            return Pass(context, record, allowStart, postponed, notes, folders);
         }
-        if (!allowMove)
+        // S2: a move and a pass pending together (a rolled-back build can record a move beside a pass): neither starts.
+        if (StorageCompressionPass.IsActive(layout))
+        {
+            notes.Add("A storage move and a compression pass are both pending; neither was started. Withdraw one in Settings, Storage.");
+            return Ready(active, layout, notes, folders, pending.Root, hasPending: true);
+        }
+        if (!allowStart)
         {
             notes.Add(postponed
                 ? "The storage move was postponed: saved looks or downloads are in use by another load or game process. The choice stays pending."
@@ -308,6 +360,156 @@ public static class StorageStartupResolver
         }
         notes.Add($"Moving saved looks: {plan!.Files} file(s), {plan.LogicalBytes} byte(s). Appearances are unavailable until the move ends and the plugin is reloaded.");
         return new StorageStartup(StorageStartupKind.MoveStarting, active, null, null, plan, pending.Root, true, notes, folders);
+    }
+
+    /// <summary>
+    /// S2 (design r4, section 5.3): a Pending or Running pass record with no
+    /// pending move, under both locks (<paramref name="allowStart"/>):
+    /// binding, the attempt cap, admission, the lease, then the attempt
+    /// increment, read back. Anything short of a start leaves the load Ready.
+    /// </summary>
+    private static StorageStartup Pass(StorageStartupContext context, StorageCommitRecord commit, bool allowStart, bool postponed, List<string> notes,
+        List<string> folders)
+    {
+        var layout = context.Layout;
+        var active = commit.Root;
+        var status = StorageCompressionPass.Read(layout, out var pass);
+        if (status == StorageReadStatus.Unreadable)
+        {
+            notes.Add("The compression choice could not be read; no pass runs. Choose again in Settings, Storage.");
+            return Ready(active, layout, notes, folders, null, hasPending: false);
+        }
+        if (status == StorageReadStatus.Absent || pass is not { Active: true })
+            return Ready(active, layout, notes, folders, null, hasPending: false);
+        if (!allowStart)
+        {
+            notes.Add(postponed
+                ? "The compression pass was postponed: saved looks or downloads are in use by another load or game process. The choice stays pending."
+                : "The compression pass was postponed. The choice stays pending.");
+            return Ready(active, layout, notes, folders, null, hasPending: false);
+        }
+        if (!pass.BoundTo(commit))
+        {
+            notes.Add(context.PassWriter(layout, pass with { State = StorageCompressionState.Superseded })
+                ? "The compression choice was made for an earlier storage location; it was set aside. Choose again in Settings, Storage."
+                : "The compression choice was made for an earlier storage location and could not be set aside; no pass runs.");
+            return Ready(active, layout, notes, folders, null, hasPending: false);
+        }
+        if (pass.State == StorageCompressionState.Running && pass.Attempts >= StorageCompressionRecord.MaximumAttempts)
+        {
+            var text = "The compression pass did not finish in two attempts: the game or plugin stopped without a clean stop. It was abandoned.";
+            var abandoned = pass with
+            {
+                State = StorageCompressionState.Abandoned,
+                Result = new StorageCompressionResult(0, 0, 0, 0, 0, 0, 0, null, text),
+            };
+            notes.Add(context.PassWriter(layout, abandoned) ? text : text + " (The record could not be written; no pass runs.)");
+            return Ready(active, layout, notes, folders, null, hasPending: false);
+        }
+        var refusal = PassRefusal(context, commit, pass.Action);
+        if (refusal is not null)
+        {
+            notes.Add($"The compression pass was not started: {refusal}. The choice stays pending; withdraw it in Settings, Storage.");
+            return Ready(active, layout, notes, folders, null, hasPending: false);
+        }
+        var leaseValue = StorageMoveLease.CompressionValue(pass.PassId, context.Process);
+        if (!StorageMoveLease.TryTake(context.Lease, leaseValue))
+        {
+            notes.Add("The compression pass was not started: its lease could not be set. The choice stays pending.");
+            return Ready(active, layout, notes, folders, null, hasPending: false);
+        }
+        var running = pass with
+        {
+            State = StorageCompressionState.Running,
+            Attempts = pass.Attempts + 1,
+            ProcessId = context.Process.Id,
+            ProcessStartTicksUtc = context.Process.StartTicksUtc,
+        };
+        if (!context.PassWriter(layout, running))
+        {
+            // No native call has been made and no attempt is used.
+            StorageMoveLease.Release(context.Lease, leaseValue);
+            notes.Add("The compression pass was not started: its record could not be written. No attempt was used; the choice stays pending.");
+            return Ready(active, layout, notes, folders, null, hasPending: false);
+        }
+        notes.Add(pass.Action switch
+        {
+            StorageCompressionAction.Compress => "Compressing saved looks and downloads.",
+            StorageCompressionAction.Decompress => "Decompressing saved looks and downloads.",
+            _ => "Verifying saved looks and downloads.",
+        } + $" Attempt {running.Attempts} of {StorageCompressionRecord.MaximumAttempts}. Appearances are unavailable until it ends and the plugin is reloaded.");
+        return new StorageStartup(StorageStartupKind.CompressionStarting, active, null, null, null, null, false, notes, folders)
+        {
+            Pass = new StorageCompressionPlan(running, leaseValue),
+        };
+    }
+
+    /// <summary>
+    /// S2 (sections 4, 5.6, 6 and 7): admission, under both locks. The
+    /// retention rule for both journals (a journal still present after it
+    /// refuses, and is kept), the marker, the volume, and for a decompression
+    /// a fresh space measurement. Null when admitted.
+    /// </summary>
+    private static string? PassRefusal(StorageStartupContext context, StorageCommitRecord commit, StorageCompressionAction action)
+    {
+        var layout = context.Layout;
+        if (context.Compression is not { } compression)
+            return "NTFS compression is not available in this build";
+        var catalogue = layout.Catalogue(commit.Root);
+        var cache = layout.Cache(commit.Root);
+        foreach (var (root, what) in new[] { (catalogue, "saved-look"), (layout.SharedRoot(context.SharedHoldFolder), "shared-look") })
+        {
+            var state = HumanCatalogueJournal.AtLoad(root, context.Process, context.JournalCleanup, out _);
+            // A cleared journal is probed again: none may remain.
+            if (state == HumanCatalogueJournalState.Cleared && HumanCatalogueJournal.Probe(root, context.Process, out _, out _, out _) != HumanCatalogueJournalState.None)
+                state = HumanCatalogueJournalState.Unreadable;
+            switch (state)
+            {
+                case HumanCatalogueJournalState.None or HumanCatalogueJournalState.Cleared:
+                    break;
+                case HumanCatalogueJournalState.Foreign:
+                    return what + " files may still be held by another game process (" + ForeignJournalNote + ")";
+                default:
+                    return what + " files are still held from an earlier load of this game process (restart the game first)";
+            }
+        }
+        if (context.RetentionMarkerSet())
+            return "saved-look files are still held in this game process (restart the game first)";
+        if (action == StorageCompressionAction.Verify)
+            return null;
+        foreach (var folder in Directory.Exists(cache) ? new[] { catalogue, cache } : new[] { catalogue })
+        {
+            if (!context.IsLocalFixed(folder))
+                return "the storage location is not on a local fixed drive";
+            if (compression.VolumeRefusal(folder) is { } volume)
+                return volume.TrimEnd('.');
+        }
+        if (action != StorageCompressionAction.Decompress)
+            return null;
+        // r1: fresh measurements only, with the worker's own scope rules; the last result is never used.
+        IReadOnlyList<StorageCompressionFile> files;
+        try
+        {
+            files = StorageCompressionScope.List(layout, commit.Root).Files;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return $"the files to decompress could not be listed ({exception.GetType().Name})";
+        }
+        long logical = 0, growth = 0;
+        foreach (var file in files)
+        {
+            if (compression.OnDiskBytes(file.Path) is not { } onDisk)
+                return "a stored file's size on disk could not be read";
+            logical += file.Length;
+            growth += Math.Max(0, file.Length - onDisk);
+        }
+        var free = context.FreeBytes(catalogue);
+        if (free is null)
+            return "the free space could not be read";
+        if (free.Value < growth + Math.Max(MinimumMarginBytes, logical / 20))
+            return "there is not enough free space to decompress the files and keep a margin";
+        return null;
     }
 
     /// <summary>

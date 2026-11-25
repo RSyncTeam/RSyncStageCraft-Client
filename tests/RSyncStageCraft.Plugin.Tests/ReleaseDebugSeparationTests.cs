@@ -1300,7 +1300,33 @@ public sealed class ReleaseDebugSeparationTests
         var fromStorage = Plugin.CalledBy(caller => caller.Type.StartsWith("RSyncStageCraft.Ui.StorageSection", StringComparison.Ordinal))
             .Where(target => target.Type == "RSyncStageCraft.StorageLocationRun").Select(target => target.Name).Distinct().ToArray();
         Assert.Contains("Choose", fromStorage);
-        Assert.All(fromStorage, name => Assert.True(name is "Choose" or "Withdraw" || name.StartsWith("get_", StringComparison.Ordinal), name));
+        // S2 (a changed expectation): Settings, Storage also records and withdraws a compression pass, through StorageLocationRun only.
+        Assert.Contains("ChooseCompression", fromStorage);
+        Assert.All(fromStorage, name => Assert.True(name is "Choose" or "Withdraw" or "ChooseCompression" or "WithdrawCompression" ||
+            name.StartsWith("get_", StringComparison.Ordinal), name));
+    }
+
+    [Fact]
+    public void ACompressionPassStartsOnlyAtLoadAndSettingsOnlyRecordsAChoice()
+    {
+        // S2: the pass's worker is begun only at load, like a move's.
+        Assert.Equal(new[] { new MethodName("RSyncStageCraft.StorageLocationRun", ".ctor") }, Plugin.ReferenceCallers(target =>
+            target.Type == "RSyncStageCraft.Core.Storage.StorageCompressionWorker" && target.Name == "Begin").Distinct().ToArray());
+        // The pass record is chosen and withdrawn only through StorageLocationRun.
+        Assert.Equal(new[] { new MethodName("RSyncStageCraft.StorageLocationRun", "ChooseCompression") }, Plugin.ReferenceCallers(target =>
+            target.Type == "RSyncStageCraft.Core.Storage.StorageCompressionPass" && target.Name == "Choose").Distinct().ToArray());
+        Assert.Equal(new[] { new MethodName("RSyncStageCraft.StorageLocationRun", "WithdrawCompression") }, Plugin.ReferenceCallers(target =>
+            target.Type == "RSyncStageCraft.Core.Storage.StorageCompressionPass" && target.Name == "Withdraw").Distinct().ToArray());
+        // The folder attribute is applied only at load, after the cache's constructor (through StorageLocationRun).
+        Assert.Equal(new[] { new MethodName("RSyncStageCraft.StorageLocationRun", "ApplyFolderCompression") }, Plugin.ReferenceCallers(target =>
+            target.Type == "RSyncStageCraft.Core.Storage.StorageCompressionFolders" && target.Name == "Apply").Distinct().ToArray());
+        Assert.Equal(new[] { new MethodName("RSyncStageCraft.PluginConnection", ".ctor") }, Plugin.ReferenceCallers(target =>
+            target.Type == "RSyncStageCraft.StorageLocationRun" && target.Name == "ApplyFolderCompression").Distinct().ToArray());
+        // Settings, Storage never calls the native class.
+        Assert.DoesNotContain(Plugin.CalledBy(caller => caller.Type.StartsWith("RSyncStageCraft.Ui.", StringComparison.Ordinal)), target =>
+            target.Type is "RSyncStageCraft.Adapters.StorageNative" or "RSyncStageCraft.Adapters.NativeFileCompression");
+        foreach (var text in new[] { "Compress new files##storage-compress-new", "Compress existing files at next load", "Decompress existing files at next load" })
+            Assert.Contains(text, Plugin.UserStrings);
     }
 
     [Theory]
