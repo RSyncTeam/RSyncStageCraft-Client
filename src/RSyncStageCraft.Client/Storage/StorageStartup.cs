@@ -90,10 +90,18 @@ public sealed record StorageStartupContext(
 }
 
 /// <summary>S2: what <see cref="StorageStartupResolver.Inspect"/> found, read only.</summary>
-public sealed record StorageInspection(bool JournalPresent, bool MovePending, bool PassPending)
+/// <param name="FirstRecordPending">
+/// S2 r1: the location record is absent, so this load would write the
+/// catalogue id and the first record. That bootstrap runs only under the
+/// exclusive lock, and is never postponed to a shared load.
+/// </param>
+public sealed record StorageInspection(bool JournalPresent, bool MovePending, bool PassPending, bool FirstRecordPending = false)
 {
     /// <summary>Exclusive is chosen from what is present, never from what would start.</summary>
-    public bool NeedsExclusive => JournalPresent || MovePending || PassPending;
+    public bool NeedsExclusive => JournalPresent || MovePending || PassPending || FirstRecordPending;
+
+    /// <summary>S2 r1: what present needs the exclusive lock or nothing (a move journal, a first record).</summary>
+    public bool ExclusiveOrNothing => JournalPresent || FirstRecordPending;
 }
 
 /// <summary>
@@ -144,6 +152,13 @@ public static class StorageStartupResolver
     public const string InUseBlocked =
         "saved looks or downloads are in use by another load or game process; nothing was changed (try again in a moment)";
 
+    /// <summary>
+    /// S2 r1: the location record is absent and another load or game process holds
+    /// the in-use lock, so no catalogue id or first record was written.
+    /// </summary>
+    public const string FirstRecordBlocked =
+        "the storage location record is being set up by another load or game process; nothing was changed (reload the plugin)";
+
     /// <summary>S2: the records changed between the read-only inspection and the locked re-read.</summary>
     public const string ChangedWhileStarting = "storage changed while starting; nothing was changed (reload the plugin)";
 
@@ -156,7 +171,10 @@ public static class StorageStartupResolver
     /// move journal, a pending move or a pending pass), tried, never waited for.
     /// A move journal with the exclusive lock unavailable leaves the load
     /// Unavailable with nothing changed; a pending move or pass is postponed
-    /// and the load tries the lock shared.</item>
+    /// and the load tries the lock shared. S2 r1: an absent location record
+    /// (a first install, or an existing one before S1's record) is the same as
+    /// a move journal: exclusive or Unavailable, so two first loads never each
+    /// write an identity.</item>
     /// <item>The records are read again under the lock; a shared load that now
     /// finds a move journal is Unavailable with nothing changed.</item>
     /// <item>Only then <see cref="Apply"/>: S1's steps, unchanged and in their order.</item>
@@ -193,13 +211,19 @@ public static class StorageStartupResolver
                     // A move journal is never recovered under a shared lock.
                     if (first.JournalPresent)
                         return Unavailable(RecordLockBlocked, notes, folders);
+                    // S2 r1: a first record does not need the record lock; it still needs the exclusive in-use lock below.
                     notes.Add("The pending storage work was postponed: " + RecordLockBlocked + ".");
                     postponed = true;
                 }
             }
-            var exclusive = first.JournalPresent || !postponed && first.NeedsExclusive;
+            var exclusive = first.ExclusiveOrNothing || !postponed && first.NeedsExclusive;
             hold = context.Locks.TryInUse(exclusive);
-            if (hold is null && exclusive && !first.JournalPresent)
+            if (hold is null && first.FirstRecordPending)
+            {
+                recordLock?.Dispose();
+                return Unavailable(FirstRecordBlocked, notes, folders);
+            }
+            if (hold is null && exclusive && !first.ExclusiveOrNothing)
             {
                 postponed = true;
                 hold = context.Locks.TryInUse(exclusive: false);
@@ -218,7 +242,8 @@ public static class StorageStartupResolver
 
             // 4. Read again under the lock.
             var again = Inspect(context);
-            if (!hold.Exclusive && again.JournalPresent)
+            // S2 r1: a first record absent at the re-read of a shared load (deleted in between) is also never written shared.
+            if (!hold.Exclusive && again.ExclusiveOrNothing)
             {
                 hold.Dispose();
                 return Unavailable(ChangedWhileStarting, notes, folders);
@@ -232,7 +257,7 @@ public static class StorageStartupResolver
             StorageStartup result;
             try
             {
-                result = Apply(context, allowStart, postponed, notes, folders);
+                result = Apply(context, hold.Exclusive, allowStart, postponed, notes, folders);
             }
             catch
             {
@@ -288,16 +313,21 @@ public static class StorageStartupResolver
         }
         // A pass record that cannot be read starts nothing, so it needs no exclusive lock.
         var pass = StorageCompressionPass.IsActive(layout);
-        return new StorageInspection(journal, move, pass);
+        // S2 r1: an absent location record means this load would write the first one (an unreadable one is Unavailable, written by nobody).
+        var firstRecord = StorageFiles.Read(layout.CommitPath, out StorageCommitRecord? _) == StorageReadStatus.Absent;
+        return new StorageInspection(journal, move, pass, firstRecord);
     }
 
     /// <summary>
     /// S1's steps, unchanged and in their order, run only while the in-use
     /// lock is held: recovery, the first record, the pending choice and a
     /// move's start. S2: when <paramref name="allowStart"/> is false (the lock
-    /// is shared), a pending move is postponed, with its choice kept.
+    /// is shared), a pending move is postponed, with its choice kept. S2 r1:
+    /// the first record is written only when <paramref name="exclusive"/> (the
+    /// in-use lock is held exclusive); it reads every record again itself.
     /// </summary>
-    internal static StorageStartup Apply(StorageStartupContext context, bool allowStart, bool postponed, List<string> notes, List<string> folders)
+    internal static StorageStartup Apply(StorageStartupContext context, bool exclusive, bool allowStart, bool postponed, List<string> notes,
+        List<string> folders)
     {
         var layout = context.Layout;
 
@@ -316,6 +346,9 @@ public static class StorageStartupResolver
         var commitStatus = StorageFiles.Read(layout.CommitPath, out StorageCommitRecord? commit);
         if (commitStatus == StorageReadStatus.Absent)
         {
+            // S2 r1: never shared (Resolve already refuses this; the check stays here too).
+            if (!exclusive)
+                return Unavailable(ChangedWhileStarting, notes, folders);
             var created = CreateFirstRecord(layout, notes, out commit);
             if (created is not null)
                 return Unavailable(created, notes, folders);

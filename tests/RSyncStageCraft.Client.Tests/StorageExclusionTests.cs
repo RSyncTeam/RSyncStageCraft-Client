@@ -217,6 +217,101 @@ public sealed class StorageExclusionTests : IDisposable
         Assert.False(Directory.Exists(layout.DefaultCatalogue));
     }
 
+    // ---------- r1: a first record is written by one load only ----------
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TwoFirstLoadsLeaveOneConsistentIdentityAndTheSecondWritesNothingWhileTheFirstHoldsTheLock(bool existingLooks)
+    {
+        if (existingLooks)
+            SeedExistingInstall();
+        Assert.True(StorageStartupResolver.Inspect(Context(GameA)).FirstRecordPending);
+        Assert.True(StorageStartupResolver.Inspect(Context(GameA)).NeedsExclusive);
+        StorageStartup? second = null;
+        string? duringSecond = null;
+        string? beforeSecond = null;
+        var locks = new ScriptedLocks(new FileStorageLocks(layout));
+        locks.AfterGrant = exclusive =>
+        {
+            if (second is not null)
+                return;
+            // The first load holds the in-use lock and has written nothing yet; the second load runs to its end now.
+            Assert.True(exclusive);
+            beforeSecond = Fingerprint();
+            second = ResolveLocked(GameB);
+            duringSecond = Fingerprint();
+        };
+
+        var first = StorageStartupResolver.Resolve(Context(GameA) with { Locks = locks });
+
+        Assert.NotNull(second);
+        Assert.Equal(StorageStartupKind.Unavailable, second!.Kind);
+        Assert.Null(second.Hold);
+        Assert.Contains(second.Notes, note => note.Contains(StorageStartupResolver.FirstRecordBlocked, StringComparison.Ordinal));
+        Assert.Equal(beforeSecond, duringSecond);
+        Assert.Equal(StorageStartupKind.Ready, first.Kind);
+        Assert.False(first.Hold!.Exclusive);
+        var identity = Identity();
+
+        // The second load, reloaded, adopts the first load's identity and rewrites nothing.
+        var records = Fingerprint();
+        var again = ResolveLocked(GameB);
+        Assert.Equal(StorageStartupKind.Ready, again.Kind);
+        Assert.Equal(identity, Identity());
+        Assert.Equal(records, Fingerprint());
+        again.Hold?.Dispose();
+        first.Hold.Dispose();
+        Assert.Equal(locks.Granted, locks.Released);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AFirstRecordWrittenByAnotherLoadBeforeThisLoadsLockIsReadAgainAndAdoptedNotRewritten(bool existingLooks)
+    {
+        if (existingLooks)
+            SeedExistingInstall();
+        string? written = null;
+        var locks = new ScriptedLocks(new FileStorageLocks(layout));
+        locks.BeforeTry = _ =>
+        {
+            if (written is not null)
+                return;
+            // After this load's read-only inspection found no record, another load writes one and releases its lock.
+            var other = ResolveLocked(GameB);
+            Assert.Equal(StorageStartupKind.Ready, other.Kind);
+            other.Hold?.Dispose();
+            written = Fingerprint();
+        };
+
+        var startup = StorageStartupResolver.Resolve(Context(GameA) with { Locks = locks });
+
+        Assert.NotNull(written);
+        Assert.Equal(StorageStartupKind.Ready, startup.Kind);
+        // The other load's identity stands: this load wrote no second catalogue id or record.
+        Assert.Equal(written, Fingerprint());
+        Identity();
+        startup.Hold?.Dispose();
+        Assert.Equal(locks.Granted, locks.Released);
+    }
+
+    [Fact]
+    public void AFirstLoadWhileAnotherLoadHoldsTheSharedLockWritesNothing()
+    {
+        using var elsewhere = new FileStorageLocks(layout).TryInUse(exclusive: false);
+        Assert.NotNull(elsewhere);
+        var before = Snapshot(root);
+
+        var startup = ResolveLocked(GameA);
+
+        Assert.Equal(StorageStartupKind.Unavailable, startup.Kind);
+        Assert.Null(startup.Hold);
+        Assert.Contains(startup.Notes, note => note.Contains(StorageStartupResolver.FirstRecordBlocked, StringComparison.Ordinal));
+        Assert.Equal(before, Snapshot(root));
+        Assert.False(File.Exists(layout.CommitPath));
+    }
+
     // ---------- a shared holder elsewhere ----------
 
     [Fact]
@@ -518,6 +613,15 @@ public sealed class StorageExclusionTests : IDisposable
         CopyFolder(fixture.Root, layout.DefaultCatalogue);
     }
 
+    /// <summary>r1: the record's catalogue id, which must equal the id the active saved looks folder carries.</summary>
+    private string Identity()
+    {
+        Assert.Equal(StorageReadStatus.Read, StorageFiles.Read(layout.CommitPath, out StorageCommitRecord? commit));
+        Assert.Equal(StorageReadStatus.Read, StorageFiles.ReadCatalogueId(layout.Catalogue(commit!.Root), out var id));
+        Assert.Equal(commit.CatalogueId, id);
+        return id!;
+    }
+
     private StorageStartupContext Context(HumanCatalogueProcess process, bool retentionMarkerSet = false) =>
         new(layout, process, lease, [], Mods, "hv6-shared", () => retentionMarkerSet, _ => true, _ => long.MaxValue / 4);
 
@@ -572,6 +676,9 @@ public sealed class StorageExclusionTests : IDisposable
     /// <summary>Real locks with hooks after each grant and each release (another process acting in between).</summary>
     private sealed class ScriptedLocks(IStorageLocks inner) : IStorageLocks
     {
+        /// <summary>r1: before each in-use try (another process acting between the inspection and the lock).</summary>
+        public Action<bool>? BeforeTry { get; set; }
+
         public Action<bool>? AfterGrant { get; set; }
 
         public Action<bool>? AfterRelease { get; set; }
@@ -582,6 +689,7 @@ public sealed class StorageExclusionTests : IDisposable
 
         public StorageLockHold? TryInUse(bool exclusive)
         {
+            BeforeTry?.Invoke(exclusive);
             var hold = inner.TryInUse(exclusive);
             if (hold is null)
                 return null;
