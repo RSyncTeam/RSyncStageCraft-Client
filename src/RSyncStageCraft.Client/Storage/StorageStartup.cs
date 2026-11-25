@@ -54,7 +54,14 @@ public sealed record StorageStartupContext(
     string SharedHoldFolder,
     Func<bool> RetentionMarkerSet,
     Func<string, bool> IsLocalFixed,
-    Func<string, long?> FreeBytes);
+    Func<string, long?> FreeBytes)
+{
+    /// <summary>
+    /// S2: how a retention journal of another game process may be cleared
+    /// (only for a positively absent process id). The default never clears.
+    /// </summary>
+    public HumanCatalogueJournalCleanup JournalCleanup { get; init; } = HumanCatalogueJournalCleanup.Never;
+}
 
 /// <summary>
 /// S1: decides, at each load and before the download cache, the store or the
@@ -80,6 +87,14 @@ public static class StorageStartupResolver
 {
     /// <summary>A move must leave at least this much free space beyond the copy.</summary>
     public const long MinimumMarginBytes = 64L * 1024 * 1024;
+
+    /// <summary>
+    /// S2: why a journal of another game process is kept. It names the
+    /// disclosed limitation: a reused process id keeps refusing until no process has that id.
+    /// </summary>
+    public const string ForeignJournalNote =
+        "its record is kept until no process has its process id; if Windows has given that id to another program, " +
+        "this lasts until that program exits, and restarting the computer usually ends it";
 
     internal const string LeaseBlocked =
         "a storage move from an earlier load is still finishing; reload later or restart the game";
@@ -390,11 +405,25 @@ public static class StorageStartupResolver
         var layout = context.Layout;
         var source = layout.Catalogue(commit.Root);
         // Nothing may hold or have kept a stored file: both retention journals, and this process's marker.
-        if (HumanCatalogueJournal.AtLoad(source, context.Process, out _) is not (HumanCatalogueJournalState.None or HumanCatalogueJournalState.Cleared))
-            return "saved-look files are still held from an earlier load of this game process (restart the game first)";
-        if (HumanCatalogueJournal.AtLoad(layout.SharedRoot(context.SharedHoldFolder), context.Process, out _) is
-            not (HumanCatalogueJournalState.None or HumanCatalogueJournalState.Cleared))
-            return "shared-look files are still held from an earlier load of this game process (restart the game first)";
+        // S2: a journal of another game process is cleared only when its process id is positively absent; otherwise it is kept and refuses.
+        switch (HumanCatalogueJournal.AtLoad(source, context.Process, context.JournalCleanup, out _))
+        {
+            case HumanCatalogueJournalState.None or HumanCatalogueJournalState.Cleared:
+                break;
+            case HumanCatalogueJournalState.Foreign:
+                return "saved-look files may still be held by another game process (" + ForeignJournalNote + ")";
+            default:
+                return "saved-look files are still held from an earlier load of this game process (restart the game first)";
+        }
+        switch (HumanCatalogueJournal.AtLoad(layout.SharedRoot(context.SharedHoldFolder), context.Process, context.JournalCleanup, out _))
+        {
+            case HumanCatalogueJournalState.None or HumanCatalogueJournalState.Cleared:
+                break;
+            case HumanCatalogueJournalState.Foreign:
+                return "shared-look files may still be held by another game process (" + ForeignJournalNote + ")";
+            default:
+                return "shared-look files are still held from an earlier load of this game process (restart the game first)";
+        }
         if (context.RetentionMarkerSet())
             return "saved-look files are still held in this game process (restart the game first)";
         // r1: only a wholly readable, complete catalogue is moved (the worker verifies every stored file's hash again).

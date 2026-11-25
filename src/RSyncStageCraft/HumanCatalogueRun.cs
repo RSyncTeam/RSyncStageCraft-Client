@@ -7,6 +7,7 @@ using RSyncStageCraft.Adapters;
 using RSyncStageCraft.Core.Actors;
 using RSyncStageCraft.Core.Actors.Humans;
 using RSyncStageCraft.Core.Appearance;
+using RSyncStageCraft.Core.Storage;
 using RSyncStageCraft.Ui;
 
 namespace RSyncStageCraft;
@@ -124,8 +125,11 @@ internal sealed class HumanCatalogueRun
         // Amendment 1 §3: holds kept by an earlier load of this game process refuse spawn and capture until the game restarts.
         // Item 7: the same-process marker refuses on its own, so a reload is refused even when both journal writes failed.
         var marked = HumanCatalogueRetentionMarker.IsSet(process, out var markedCount);
-        journalRefusal = HumanCatalogueJournal.AtLoad(catalogueRoot, process, out var listed) switch
+        // S2: a journal of another game process is cleared only when its process id is positively absent; otherwise it is kept and refuses.
+        journalRefusal = HumanCatalogueJournal.AtLoad(catalogueRoot, process, StorageNative.JournalCleanup, out var listed) switch
         {
+            HumanCatalogueJournalState.Foreign =>
+                "stored files may still be held by another game process; spawn and capture are refused (" + StorageStartupResolver.ForeignJournalNote + ")",
             HumanCatalogueJournalState.SameProcess =>
                 $"an earlier load of this game process kept {listed} stored file(s) held after an unconfirmed cleanup; spawn and capture are refused until the game restarts",
             HumanCatalogueJournalState.Unreadable =>
@@ -147,8 +151,10 @@ internal sealed class HumanCatalogueRun
         {
             // HV-6's holds keep their own journal beside the catalogue; one kept by an earlier load of this process refuses HV-6's drawing too.
             var sharedRoot = Path.Combine(configDirectory, HumanSharedActorRun.HoldFolder);
-            var sharedRefusal = HumanCatalogueJournal.AtLoad(sharedRoot, process, out var sharedListed) switch
+            var sharedRefusal = HumanCatalogueJournal.AtLoad(sharedRoot, process, StorageNative.JournalCleanup, out var sharedListed) switch
             {
+                HumanCatalogueJournalState.Foreign =>
+                    "shared files may still be held by another game process; shared humans are not drawn (" + StorageStartupResolver.ForeignJournalNote + ")",
                 HumanCatalogueJournalState.SameProcess =>
                     $"an earlier load of this game process kept {sharedListed} shared file(s) held after an unconfirmed cleanup; shared humans are not drawn until the game restarts",
                 HumanCatalogueJournalState.Unreadable => "the shared humans' retention journal could not be read or cleared; shared humans are not drawn",

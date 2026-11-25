@@ -1,4 +1,5 @@
 using Dalamud.Plugin;
+using RSyncStageCraft.Adapters;
 using RSyncStageCraft.Core.Actors.Humans;
 using RSyncStageCraft.Core.Storage;
 
@@ -40,7 +41,10 @@ internal sealed class StorageLocationRun
         try
         {
             startup = StorageStartupResolver.Resolve(new StorageStartupContext(layout, process, lease, forbidden, modFolder, HumanSharedActorRun.HoldFolder,
-                () => HumanCatalogueRetentionMarker.IsSet(process, out _), StorageDestination.LocalFixedDrive, StorageDestination.FreeBytes));
+                () => HumanCatalogueRetentionMarker.IsSet(process, out _), StorageDestination.LocalFixedDrive, StorageDestination.FreeBytes)
+                {
+                    JournalCleanup = StorageNative.JournalCleanup,
+                });
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {

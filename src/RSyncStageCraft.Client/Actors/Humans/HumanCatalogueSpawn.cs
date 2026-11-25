@@ -112,7 +112,7 @@ public enum HumanCatalogueJournalState
     /// <summary>No journal.</summary>
     None,
 
-    /// <summary>A journal of another game process: cleared.</summary>
+    /// <summary>A journal of another game process whose process id is positively absent: cleared (S2: only then).</summary>
     Cleared,
 
     /// <summary>A journal of this game process: HV-5 spawn and capture are refused until the game restarts.</summary>
@@ -120,6 +120,64 @@ public enum HumanCatalogueJournalState
 
     /// <summary>A journal that could not be read or cleared: refused as for <see cref="SameProcess"/> (fail closed).</summary>
     Unreadable,
+
+    /// <summary>
+    /// S2: a journal of another game process whose process id is present, or
+    /// whose status cannot be established: kept byte-identical and refused as
+    /// for <see cref="SameProcess"/>. A reused process id refuses too (the
+    /// disclosed limitation), until no process has that id.
+    /// </summary>
+    Foreign,
+}
+
+/// <summary>S2: whether a process id names a process now.</summary>
+public enum ProcessPresence
+{
+    /// <summary>Positively absent: no process has this id.</summary>
+    Absent,
+
+    /// <summary>A process (or a process object) has this id, or access to it was denied.</summary>
+    Present,
+
+    /// <summary>Not established (an invalid id, an unexpected error or an exception).</summary>
+    Unknown,
+}
+
+/// <summary>S2: the process-presence query (production: the plugin's native class).</summary>
+public interface IProcessPresence
+{
+    ProcessPresence Query(int processId);
+}
+
+/// <summary>
+/// S2: deletes a file only if its bytes are still <paramref name="expected"/>,
+/// through one handle that no other opener can write or replace while it is
+/// open (production: the plugin's native class).
+/// </summary>
+public interface IGuardedFileDelete
+{
+    bool DeleteIfUnchanged(string file, byte[] expected);
+}
+
+/// <summary>
+/// S2: how a load may clear a retention journal of another game process.
+/// Only a positively absent, valid process id permits it, through the guarded
+/// delete. File timestamps and process start times are never evidence.
+/// </summary>
+public sealed record HumanCatalogueJournalCleanup(IProcessPresence Presence, IGuardedFileDelete Delete)
+{
+    /// <summary>Never clears: every foreign journal is kept and refuses (fail closed).</summary>
+    public static HumanCatalogueJournalCleanup Never { get; } = new(new UnknownPresence(), new NoDelete());
+
+    private sealed class UnknownPresence : IProcessPresence
+    {
+        public ProcessPresence Query(int processId) => ProcessPresence.Unknown;
+    }
+
+    private sealed class NoDelete : IGuardedFileDelete
+    {
+        public bool DeleteIfUnchanged(string file, byte[] expected) => false;
+    }
 }
 
 /// <summary>
@@ -174,14 +232,18 @@ public static class HumanCatalogueJournal
     }
 
     /// <summary>
-    /// At load: no journal; a journal of another game process, which is then
-    /// deleted; a journal of this one; or one that cannot be read or deleted.
-    /// <paramref name="listed"/> is the number of hashes a readable journal lists.
+    /// S2: at load, read only: no journal; a journal of this game process; a
+    /// journal of another (<see cref="HumanCatalogueJournalState.Foreign"/>,
+    /// with its recorded process id in <paramref name="ownerId"/> and its bytes
+    /// in <paramref name="bytes"/>); or one that cannot be read. Nothing is
+    /// deleted or rewritten. <paramref name="listed"/> is the number of hashes a readable journal lists.
     /// </summary>
-    public static HumanCatalogueJournalState AtLoad(string root, HumanCatalogueProcess process, out int listed)
+    public static HumanCatalogueJournalState Probe(string root, HumanCatalogueProcess process, out int listed, out int ownerId, out byte[]? bytes)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(root);
         listed = 0;
+        ownerId = 0;
+        bytes = null;
         var file = Path.Combine(root, FileName);
         try
         {
@@ -190,19 +252,52 @@ public static class HumanCatalogueJournal
                 return HumanCatalogueJournalState.None;
             if (info.LinkTarget is not null || (info.Attributes & FileAttributes.ReparsePoint) != 0 || info.Length is 0 or > MaximumBytes)
                 return HumanCatalogueJournalState.Unreadable;
-            var journal = JsonSerializer.Deserialize<JournalFile>(File.ReadAllBytes(file), Options);
+            var read = File.ReadAllBytes(file);
+            if (read.Length is 0 or > MaximumBytes)
+                return HumanCatalogueJournalState.Unreadable;
+            var journal = JsonSerializer.Deserialize<JournalFile>(read, Options);
             if (journal is null || journal.Format != Format || journal.Blobs is null ||
                 journal.Blobs.Any(hash => !ContentHash.TryParse(hash, out _)))
                 return HumanCatalogueJournalState.Unreadable;
             listed = journal.Blobs.Count;
             if (journal.ProcessId == process.Id && journal.ProcessStartTicksUtc == process.StartTicksUtc)
                 return HumanCatalogueJournalState.SameProcess;
-            File.Delete(file);
-            return HumanCatalogueJournalState.Cleared;
+            ownerId = journal.ProcessId;
+            bytes = read;
+            return HumanCatalogueJournalState.Foreign;
         }
         catch (Exception exception) when (exception is JsonException or IOException or UnauthorizedAccessException or NotSupportedException)
         {
             return HumanCatalogueJournalState.Unreadable;
+        }
+    }
+
+    /// <summary>
+    /// At load: as <see cref="Probe"/>, and S2's rule for a journal of another
+    /// game process. It is cleared only when its recorded process id is valid
+    /// (above 0) and positively absent, by the guarded delete of exactly the
+    /// bytes probed (<see cref="HumanCatalogueJournalState.Cleared"/>).
+    /// Otherwise it is kept byte-identical (<see cref="HumanCatalogueJournalState.Foreign"/>).
+    /// The same-process check (id and start ticks) only decides which journal
+    /// is this process's own; it never permits a clear.
+    /// </summary>
+    public static HumanCatalogueJournalState AtLoad(string root, HumanCatalogueProcess process, HumanCatalogueJournalCleanup cleanup, out int listed)
+    {
+        ArgumentNullException.ThrowIfNull(cleanup);
+        var state = Probe(root, process, out listed, out var ownerId, out var bytes);
+        if (state != HumanCatalogueJournalState.Foreign || ownerId <= 0 || bytes is null)
+            return state;
+        try
+        {
+            if (cleanup.Presence.Query(ownerId) != ProcessPresence.Absent)
+                return HumanCatalogueJournalState.Foreign;
+            return cleanup.Delete.DeleteIfUnchanged(Path.Combine(root, FileName), bytes)
+                ? HumanCatalogueJournalState.Cleared
+                : HumanCatalogueJournalState.Foreign;
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            return HumanCatalogueJournalState.Foreign;
         }
     }
 

@@ -260,10 +260,14 @@ public sealed class HumanRetentionCoordinatorTests : IDisposable
         var ready = Prepare(fixture);
         Assert.True(a.Take(ready.Holds));
         a.Retain("the actor's deletion was not confirmed");
-        Assert.Equal(HumanCatalogueJournalState.SameProcess, HumanCatalogueJournal.AtLoad(root, Game, out var listed));
+        Assert.Equal(HumanCatalogueJournalState.SameProcess, HumanCatalogueJournal.AtLoad(root, Game, HumanCatalogueJournalCleanup.Never, out var listed));
         Assert.Equal(3, listed);
-        Assert.Equal(HumanCatalogueJournalState.Cleared, HumanCatalogueJournal.AtLoad(root, Game with { Id = 4343 }, out _));
-        Assert.Equal(HumanCatalogueJournalState.None, HumanCatalogueJournal.AtLoad(root, Game, out _));
+        // S2: another process clears it only when this process's id is positively absent.
+        Assert.Equal(HumanCatalogueJournalState.Foreign,
+            HumanCatalogueJournal.AtLoad(root, Game with { Id = 4343 }, JournalCleanupFakes.Answering(ProcessPresence.Present), out _));
+        Assert.Equal(HumanCatalogueJournalState.Cleared,
+            HumanCatalogueJournal.AtLoad(root, Game with { Id = 4343 }, JournalCleanupFakes.Answering(ProcessPresence.Absent), out _));
+        Assert.Equal(HumanCatalogueJournalState.None, HumanCatalogueJournal.AtLoad(root, Game, HumanCatalogueJournalCleanup.Never, out _));
         ready.Abandon();
     }
 
