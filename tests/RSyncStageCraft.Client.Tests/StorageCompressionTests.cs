@@ -1000,6 +1000,8 @@ public sealed class StorageCompressionTests : IDisposable
     /// <summary>Records each lock's release and whether the lease was already clear then.</summary>
     private sealed class ReleaseRecorder(FakeLease lease)
     {
+        private readonly FakeLease trackedLease = lease;
+
         public List<string> Releases { get; } = [];
 
         public StorageLockHold Wrap(string name, StorageLockHold inner) => new Recorded(this, name, inner);
@@ -1010,7 +1012,7 @@ public sealed class StorageCompressionTests : IDisposable
 
             protected override void Release()
             {
-                owner.Releases.Add($"{name} released (lease {(owner.lease.Value is null ? "clear" : "held")})");
+                owner.Releases.Add($"{name} released (lease {(owner.trackedLease.Value is null ? "clear" : "held")})");
                 inner.Dispose();
             }
         }
