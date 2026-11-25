@@ -27,6 +27,23 @@ internal sealed record AppearanceSaveOutcome(long Ticket, bool Saved, string? Sh
     internal static string SavedText(string label, string shortId, bool listed) => listed
         ? $"Saved \"{label}\" ({shortId}) on this PC."
         : $"Saved \"{label}\" ({shortId}) on this PC: {ReloadUnavailable}. Press Load saved looks to list it.";
+
+    /// <summary>The prefix of a capture refusal's full line (the log and "Last save:" keep the full line).</summary>
+    internal const string CaptureRefusedPrefix = "RSC HV-5 capture refused: ";
+
+    /// <summary>
+    /// U-T1-1: the Save popup's short text for a not-saved outcome. A capture
+    /// refusal loses its diagnostic prefix and starts with a capital letter
+    /// ("That label is already used. No entry was written."); any other text is shown as it is.
+    /// </summary>
+    internal static string PopupText(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        if (!text.StartsWith(CaptureRefusedPrefix, StringComparison.Ordinal) || text.Length == CaptureRefusedPrefix.Length)
+            return text;
+        var reason = text[CaptureRefusedPrefix.Length..];
+        return char.ToUpperInvariant(reason[0]) + reason[1..];
+    }
 }
 
 /// <summary>T-1 r1: what the Save popup does with the last outcome.</summary>

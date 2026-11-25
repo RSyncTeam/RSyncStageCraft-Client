@@ -176,4 +176,17 @@ public sealed class AppearanceDebugStateTests
         Assert.Equal(AppearanceSaveStep.NotSaved, AppearanceDebugState.Step(mine, state.Snapshot()));
         Assert.False(state.Snapshot().LastSave!.Listed);
     }
+
+    [Fact]
+    public void ThePopupShowsACaptureRefusalWithoutItsDiagnosticPrefix()
+    {
+        // U-T1-1: the popup's short text; the full line stays in the log and in "Last save:".
+        Assert.Equal("That label is already used. No entry was written.",
+            AppearanceSaveOutcome.PopupText(AppearanceSaveOutcome.CaptureRefusedPrefix + "that label is already used. No entry was written."));
+        Assert.Equal("RSC HV-5 capture refused: that label is already used. No entry was written.",
+            AppearanceSaveOutcome.CaptureRefusedPrefix + "that label is already used. No entry was written.");
+        // Any other text, and a bare prefix, are shown unchanged.
+        Assert.Equal("RSC HV-5 capture was cancelled.", AppearanceSaveOutcome.PopupText("RSC HV-5 capture was cancelled."));
+        Assert.Equal(AppearanceSaveOutcome.CaptureRefusedPrefix, AppearanceSaveOutcome.PopupText(AppearanceSaveOutcome.CaptureRefusedPrefix));
+    }
 }

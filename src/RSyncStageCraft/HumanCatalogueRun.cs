@@ -398,7 +398,7 @@ internal sealed class HumanCatalogueRun
                 cancellationToken, mode == HumanCatalogueProfileMode.Required, mode == HumanCatalogueProfileMode.Current).ConfigureAwait(false);
             if (result.Entry is not { } entry)
             {
-                ended = $"RSC HV-5 capture refused: {result.Refusal}. No entry was written.";
+                ended = $"{AppearanceSaveOutcome.CaptureRefusedPrefix}{result.Refusal}. No entry was written.";
                 Say(ended);
                 Debug.SaveEnded(ticket, false, null, ended);
                 return;

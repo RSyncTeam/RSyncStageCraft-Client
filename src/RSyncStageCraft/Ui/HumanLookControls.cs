@@ -233,6 +233,13 @@ internal sealed class HumanLookControls
                     ImGui.SetNextItemWidth(240);
                     using (ImRaii.Disabled(saveTicket != 0))
                         ImGui.InputText("Look label", ref lookLabel, 64);
+                    // U-T1-1: why the last save was not written, directly below the label box, in short form.
+                    if (saveRefusal is { } refusal)
+                    {
+                        ImGui.PushTextWrapPos(0f);
+                        ImGui.TextColored(Bad, AppearanceSaveOutcome.PopupText(refusal));
+                        ImGui.PopTextWrapPos();
+                    }
                     var validLook = HumanCatalogueLabel.Normalize(lookLabel, out var lookRefusal) is not null;
                     // Candidate S: no Customize+ choice; the step reads the current profile and stores it when there is one.
                     Info((SaveReadsHeading, SaveReads), (SaveProfileHeading, SaveProfile), (SaveLimitsHeading, SaveLimits));
@@ -264,8 +271,6 @@ internal sealed class HumanLookControls
                     ImGui.PushTextWrapPos(0f);
                     if (saveTicket != 0)
                         ImGui.TextColored(Waiting, SavingNote);
-                    if (saveRefusal is { } refusal)
-                        ImGui.TextColored(Bad, "Not saved: " + refusal);
                     if (saveNotice is { } notice)
                         ImGui.TextColored(Waiting, notice);
                     ImGui.PopTextWrapPos();
