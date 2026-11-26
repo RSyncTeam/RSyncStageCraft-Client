@@ -69,6 +69,9 @@ internal sealed class PluginConnection
         ITargetManager targets,
         IObjectTable objects,
         IPlayerState playerState,
+#if RSC_DEVELOPMENT
+        ICommandManager? weaponProbeCommands,
+#endif
         Action<string> log)
     {
         ArgumentNullException.ThrowIfNull(objects);
@@ -242,7 +245,12 @@ internal sealed class PluginConnection
                     // lifetime AbandonedCount).
                     () => actors.OwnedCount + actors.UnresolvedPlaces,
                     log,
-                    sharedServices);
+                    sharedServices
+#if RSC_DEVELOPMENT
+                    // The weapon visibility probe: Debug only, and only for a dev plugin.
+                    , DevelopmentBuild.ToolsEnabled(pluginInterface.IsDev) ? weaponProbeCommands : null
+#endif
+                    );
                 if (hv5.SharedHost is { } sharedHost)
                     humanHost = sharedHost;
                 else

@@ -22,6 +22,10 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static IObjectTable ObjectTable { get; private set; } = null!;
     [PluginService] internal static ITextureProvider TextureProvider { get; private set; } = null!;
     [PluginService] internal static ITargetManager TargetManager { get; private set; } = null!;
+#if RSC_DEVELOPMENT
+    // The weapon visibility probe's console command only (Debug).
+    [PluginService] internal static ICommandManager CommandManager { get; private set; } = null!;
+#endif
 
     public Plugin()
     {
@@ -51,6 +55,9 @@ public sealed class Plugin : IDalamudPlugin
                 TargetManager,
                 ObjectTable,
                 PlayerState,
+#if RSC_DEVELOPMENT
+                CommandManager,
+#endif
                 message => Log.Information(message));
             Connection = connection;
             Observations.Record("bootstrap.connection-ready");

@@ -16,7 +16,9 @@ namespace RSyncStageCraft;
 /// The human looks' composition root: the local catalogue's capture and
 /// listing, and the shared human run (HV-6), which is also the shared human
 /// host. Its only trigger is the Appearances tab, through
-/// <see cref="RequestStep"/>; there is no console command.
+/// <see cref="RequestStep"/>; there is no console command. (A Debug build
+/// loaded as a dev plugin also composes the weapon visibility probe, which
+/// has its own console command; see <c>WeaponProbeRun</c>.)
 /// <list type="bullet">
 /// <item><c>capture &lt;label&gt;</c>: reads the owner's own character, read
 /// only (capture reads C1 to C7 and C9), stores its files and one immutable
@@ -80,6 +82,10 @@ internal sealed class HumanCatalogueRun
     // Coexistence (HV-6 only): the creature host's current places, counted as that host admits against them (owned plus unresolved).
     private readonly Func<int> creaturePlaces;
     private readonly HumanSharedActorRun? shared;
+#if RSC_DEVELOPMENT
+    // The weapon visibility probe (probe plan r2): Debug only, composed only for a dev plugin.
+    private readonly WeaponProbeRun? probe;
+#endif
     private readonly string? journalRefusal;
     private readonly object gate = new();
     private readonly CancellationTokenSource stopping = new();
@@ -107,7 +113,11 @@ internal sealed class HumanCatalogueRun
         string catalogueRoot,
         Func<int> creaturePlaces,
         Action<string> log,
-        HumanSharedServices? sharedServices = null)
+        HumanSharedServices? sharedServices = null
+#if RSC_DEVELOPMENT
+        , ICommandManager? weaponProbeCommands = null
+#endif
+        )
     {
         this.pluginInterface = pluginInterface ?? throw new ArgumentNullException(nameof(pluginInterface));
         this.framework = framework ?? throw new ArgumentNullException(nameof(framework));
@@ -163,10 +173,20 @@ internal sealed class HumanCatalogueRun
             shared = new HumanSharedActorRun(pluginInterface, framework, data, playerState, SharedSceneExit, Store, CurrentVersions, sharedRoot, process,
                 sharedServices, this.log, sharedRefusal ?? journalRefusal, creaturePlaces);
         }
+#if RSC_DEVELOPMENT
+        // The probe's holds and journal are in its own folder in the settings folder; the load refusal above refuses it too.
+        if (weaponProbeCommands is not null)
+            probe = new WeaponProbeRun(pluginInterface, weaponProbeCommands, framework, data, playerState, Store, CurrentVersions,
+                GameStateExit, sharedServices, () => shared?.Busy == true, creaturePlaces, configDirectory, process, journalRefusal, this.log);
+#endif
         log("RSC HV-5 runner loaded: human looks are available in Appearances." +
             (shared is null ? " Shared humans are unavailable." : string.Empty));
         if (journalRefusal is not null)
             log("RSC HV-5: " + journalRefusal + ".");
+#if RSC_DEVELOPMENT
+        // Before the last step: the probe's command and plugin-list subscription.
+        probe?.Start();
+#endif
         // Last: the shared run's plugin-list subscription, so a constructor that throws leaves none behind.
         shared?.Subscribe();
     }
@@ -195,6 +215,9 @@ internal sealed class HumanCatalogueRun
         }
         if (step is not null)
             Run(step, stepRunning, ticket);
+#if RSC_DEVELOPMENT
+        probe?.Tick();
+#endif
         if (!Debug.TakeStatusRequest())
             return;
         bool pendingAction;
@@ -242,7 +265,11 @@ internal sealed class HumanCatalogueRun
             Refused($"RSC HV-5 refused: {journalRefusal}.");
             return;
         }
-        if (HumanCatalogueCaptureCommand.TryParse(chosen, out _, out HumanCatalogueProfileMode _) && shared?.Busy == true)
+        if (HumanCatalogueCaptureCommand.TryParse(chosen, out _, out HumanCatalogueProfileMode _) && (shared?.Busy == true
+#if RSC_DEVELOPMENT
+            || probe?.Busy == true
+#endif
+            ))
         {
             Refused("RSC HV-5 refused: a spawn is being prepared, an actor exists, or stored files are held; capture after the removal.");
             return;
@@ -279,6 +306,10 @@ internal sealed class HumanCatalogueRun
         // One bound for the whole unload: the shared run's cleanup first (it changes the game), then the capture's step with what is left.
         var clock = Stopwatch.StartNew();
         TimeSpan Remaining() => UnloadWait - clock.Elapsed;
+#if RSC_DEVELOPMENT
+        // The probe first: its command, then its actor's cleanup, within the same bound.
+        probe?.Shutdown(Remaining);
+#endif
         shared?.Shutdown(Remaining);
         Task? task;
         lock (gate)
@@ -472,6 +503,10 @@ internal sealed class HumanCatalogueRun
             return "the plugin is unloading";
         if (shared?.Busy == true)
             return "a human actor is shown or being prepared, or stored files are held";
+#if RSC_DEVELOPMENT
+        if (probe?.Busy == true)
+            return "a weapon visibility probe actor is shown or being prepared, or its files are held";
+#endif
         if (CaptureSceneExit() is { } exit)
             return exit;
         if (appearance.PenumbraState() != AppearanceApiState.Ready)

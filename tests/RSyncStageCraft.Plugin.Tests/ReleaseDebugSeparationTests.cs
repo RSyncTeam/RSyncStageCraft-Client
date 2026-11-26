@@ -14,9 +14,11 @@ namespace RSyncStageCraft.Tests;
 /// Candidate P: the human product path (saved looks, the shared human run and
 /// its checks) is the same in both builds and runs without the dev-plugin
 /// condition. No build holds a developer runner, console command or the T3-1
-/// puppet host (checked as positive absence below). A Debug build loaded as a
-/// dev plugin differs from a Release build only in the creature actors'
-/// development diagnostics.
+/// puppet host (checked as positive absence below), apart from the weapon
+/// visibility probe: Debug only, composed only for a dev plugin, with its own
+/// command (probe plan r2). A Debug build loaded as a dev plugin differs from a
+/// Release build only in the creature actors' development diagnostics and that
+/// probe.
 ///
 /// Every test runs in both CI jobs, so presence and absence are checked in both builds.
 /// </summary>
@@ -218,8 +220,18 @@ public sealed class ReleaseDebugSeparationTests
         Assert.DoesNotContain(Plugin.TypeNames, name => name.Contains("HumanPuppet", StringComparison.Ordinal));
         foreach (var command in new[] { "/rsct31", "/rschv1", "/rschv2", "/rschv3", "/rschv4", "/rschv5" })
             Assert.DoesNotContain(Plugin.UserStrings, value => value.Contains(command, StringComparison.Ordinal));
+#if RSC_DEVELOPMENT
+        // The weapon visibility probe (Debug only) is the one command: only it registers, removes or builds a command.
+        Assert.Contains("Dalamud.Plugin.Services.ICommandManager", Plugin.ReferencedTypeNames);
+        Assert.Contains("Dalamud.Game.Command.CommandInfo", Plugin.ReferencedTypeNames);
+        var commandCalls = Plugin.ReferenceCallers(target =>
+            target.Type is "Dalamud.Plugin.Services.ICommandManager" or "Dalamud.Game.Command.CommandInfo").ToArray();
+        Assert.NotEmpty(commandCalls);
+        Assert.All(commandCalls, caller => Assert.True(InWeaponProbe(caller), caller.ToString()));
+#else
         Assert.DoesNotContain("Dalamud.Plugin.Services.ICommandManager", Plugin.ReferencedTypeNames);
         Assert.DoesNotContain("Dalamud.Game.Command.CommandInfo", Plugin.ReferencedTypeNames);
+#endif
         // T3-1's collection reads are gone; the parent maps are read and written only by the product adapters.
         foreach (var subscriber in new[] { "GetCollection", "GetCollections" })
             Assert.DoesNotContain("Penumbra.Api.IpcSubscribers." + subscriber, Plugin.ReferencedTypeNames);
@@ -341,11 +353,12 @@ public sealed class ReleaseDebugSeparationTests
         Assert.NotNull(client.GetType(HumanPuppetNamespace + "IHumanActorBackend"));
         Assert.True(Plugin.HasType(Hv1NativeType));
         Assert.True(Plugin.HasType(SkeletonNativeType));
-        Assert.Equal(new[] { new MethodName(Hv6RunType, ".ctor") },
-            Plugin.Callers(target => target.Type == Hv1NativeType && target.Name == ".ctor").Distinct().ToArray());
+        // Debug: the weapon visibility probe composes its own, once, in its constructor.
+        Assert.Equal(WithProbe(new MethodName(Hv6RunType, ".ctor")),
+            Sorted(Plugin.Callers(target => target.Type == Hv1NativeType && target.Name == ".ctor")));
         // C20: one baseline per human pipeline, composed only by the shared run's Compose.
-        Assert.Equal(new[] { new MethodName(Hv6RunType, "Compose") },
-            Plugin.ReferenceCallers(target => target.Type == Hv1BaselineType && target.Name == ".ctor").Distinct().ToArray());
+        Assert.Equal(WithProbe(new MethodName(Hv6RunType, "Compose")),
+            Sorted(Plugin.ReferenceCallers(target => target.Type == Hv1BaselineType && target.Name == ".ctor")));
         foreach (var reader in new[] { "HumanDrawObject", "SkeletonSummary", "SkeletonFiles", "SkeletonBoneNames", "Hash" })
             Assert.True(Plugin.HasMethod(SkeletonNativeType, reader), reader);
     }
@@ -377,12 +390,9 @@ public sealed class ReleaseDebugSeparationTests
             Assert.Contains("Penumbra.Api.IpcSubscribers." + subscriber, Plugin.ReferencedTypeNames);
         // Neither build subscribes to Penumbra's redraw event: nothing waits on a redraw queued in Penumbra.
         Assert.DoesNotContain(Plugin.ReferencedTypeNames, name => name.StartsWith("Penumbra.Api.IpcSubscribers.GameObjectRedrawn", StringComparison.Ordinal));
-        Assert.Equal(new[] { new MethodName(Hv5RunType, ".ctor"), new MethodName(Hv6RunType, ".ctor") },
-            Plugin.Callers(target => target.Type == Hv2PenumbraType && target.Name == ".ctor").Distinct()
-                .OrderBy(caller => caller.Type, StringComparer.Ordinal).ToArray());
-        // C20: each pipeline's own stage, composed only by the shared run's Compose.
-        Assert.Equal(new[] { new MethodName(Hv6RunType, "Compose") },
-            Plugin.ReferenceCallers(target => target.Type == Hv2StageType && target.Name == ".ctor").Distinct().ToArray());
+        Assert.Equal(AdapterComposers(), Sorted(Plugin.Callers(target => target.Type == Hv2PenumbraType && target.Name == ".ctor")));
+        // C20: each pipeline's own stage, composed only by the shared run's Compose (and, Debug only, the probe's constructor).
+        Assert.Equal(StageComposers(), Sorted(Plugin.ReferenceCallers(target => target.Type == Hv2StageType && target.Name == ".ctor")));
         var metaCallers = Plugin.ReferenceCallers(target => target.Type == "Penumbra.Api.IpcSubscribers.GetMetaManipulations").ToArray();
         Assert.NotEmpty(metaCallers);
         Assert.All(metaCallers, caller => Assert.True(InHv2Adapter(caller), caller.ToString()));
@@ -503,12 +513,9 @@ public sealed class ReleaseDebugSeparationTests
         Assert.True(Plugin.HasType(Hv3GlamourerType));
         foreach (var subscriber in Hv3GlamourerCalls)
             Assert.Contains("Glamourer.Api.IpcSubscribers." + subscriber, Plugin.ReferencedTypeNames);
-        Assert.Equal(new[] { new MethodName(Hv5RunType, ".ctor"), new MethodName(Hv6RunType, ".ctor") },
-            Plugin.Callers(target => target.Type == Hv3GlamourerType && target.Name == ".ctor").Distinct()
-                .OrderBy(caller => caller.Type, StringComparer.Ordinal).ToArray());
-        // C20: each pipeline's own stage, composed only by the shared run's Compose.
-        Assert.Equal(new[] { new MethodName(Hv6RunType, "Compose") },
-            Plugin.ReferenceCallers(target => target.Type == Hv3StageType && target.Name == ".ctor").Distinct().ToArray());
+        Assert.Equal(AdapterComposers(), Sorted(Plugin.Callers(target => target.Type == Hv3GlamourerType && target.Name == ".ctor")));
+        // C20: each pipeline's own stage, composed only by the shared run's Compose (and, Debug only, the probe's constructor).
+        Assert.Equal(StageComposers(), Sorted(Plugin.ReferenceCallers(target => target.Type == Hv3StageType && target.Name == ".ctor")));
         Assert.DoesNotContain(Plugin.ReferenceCallers(target => target.Type.StartsWith("Glamourer.", StringComparison.Ordinal) &&
             (target.Type.Contains("Base64", StringComparison.Ordinal) || target.Type.Contains("Design", StringComparison.Ordinal))), InHv3Adapter);
     }
@@ -533,12 +540,9 @@ public sealed class ReleaseDebugSeparationTests
         Assert.True(Plugin.HasType(Hv4CustomizePlusType));
         foreach (var label in Hv4CustomizePlusLabels)
             Assert.Contains(label, Plugin.UserStrings);
-        Assert.Equal(new[] { new MethodName(Hv5RunType, ".ctor"), new MethodName(Hv6RunType, ".ctor") },
-            Plugin.Callers(target => target.Type == Hv4CustomizePlusType && target.Name == ".ctor").Distinct()
-                .OrderBy(caller => caller.Type, StringComparer.Ordinal).ToArray());
-        // C20: each pipeline's own stage, composed only by the shared run's Compose.
-        Assert.Equal(new[] { new MethodName(Hv6RunType, "Compose") },
-            Plugin.ReferenceCallers(target => target.Type == Hv4StageType && target.Name == ".ctor").Distinct().ToArray());
+        Assert.Equal(AdapterComposers(), Sorted(Plugin.Callers(target => target.Type == Hv4CustomizePlusType && target.Name == ".ctor")));
+        // C20: each pipeline's own stage, composed only by the shared run's Compose (and, Debug only, the probe's constructor).
+        Assert.Equal(StageComposers(), Sorted(Plugin.ReferenceCallers(target => target.Type == Hv4StageType && target.Name == ".ctor")));
     }
 
     private const string Hv5RunType = "RSyncStageCraft.HumanCatalogueRun";
@@ -666,7 +670,9 @@ public sealed class ReleaseDebugSeparationTests
         Assert.True(Plugin.HasMethod(SkeletonNativeType, "HumanDrawObject"));
         var drawReaders = Plugin.Callers(target => target.Type == SkeletonNativeType && target.Name == "HumanDrawObject").ToArray();
         Assert.NotEmpty(drawReaders);
-        Assert.All(drawReaders, caller => Assert.True(caller.Type.StartsWith(Hv6RunType, StringComparison.Ordinal), caller.ToString()));
+        // Debug: and the weapon visibility probe's plan (a Release build has no probe type, as its own test checks).
+        Assert.All(drawReaders, caller => Assert.True(caller.Type.StartsWith(Hv6RunType, StringComparison.Ordinal) || InWeaponProbe(caller),
+            caller.ToString()));
         // The entry's structured state is read back only through the Glamourer stage, and the adapter's key-0 read.
         Assert.Equal(new[] { new MethodName(Hv3GlamourerType, "StateJson") },
             Plugin.Callers(target => target.Type == Hv3GlamourerType && target.Name == "GetStateJson").Distinct().ToArray());
@@ -692,8 +698,9 @@ public sealed class ReleaseDebugSeparationTests
         var writer = Assert.Single(Client.Callers(target => target.Name == "WriteHomeWorld"));
         Assert.StartsWith(Hv1BaselineType, writer.Type, StringComparison.Ordinal);
         Assert.StartsWith("<Spawn>", writer.Name, StringComparison.Ordinal);
-        Assert.Equal(new[] { new MethodName(Hv6RunType, ".ctor") },
-            Plugin.Callers(target => target.Type == Hv4WorldDataType && target.Name == ".ctor").Distinct().ToArray());
+        // Debug: and the weapon visibility probe's constructor.
+        Assert.Equal(WithProbe(new MethodName(Hv6RunType, ".ctor")),
+            Sorted(Plugin.Callers(target => target.Type == Hv4WorldDataType && target.Name == ".ctor")));
     }
 
     [Fact]
@@ -1368,6 +1375,75 @@ public sealed class ReleaseDebugSeparationTests
     [InlineData("Observation run: ")]
     public void NoDevelopmentUiTextExists(string text) =>
         Assert.DoesNotContain(Plugin.UserStrings, value => value.Contains(text, StringComparison.OrdinalIgnoreCase));
+
+    private const string WeaponProbeRunType = "RSyncStageCraft.WeaponProbeRun";
+
+    /// <summary>The weapon visibility probe's types (Debug only), in the plugin's own namespace.</summary>
+    private static readonly string[] WeaponProbeTypes =
+    [
+        WeaponProbeRunType, "RSyncStageCraft.WeaponProbeCommand", "RSyncStageCraft.WeaponProbeStep", "RSyncStageCraft.WeaponProbeMode",
+        "RSyncStageCraft.WeaponVisibilityEdit", "RSyncStageCraft.WeaponVisibilityCopy",
+    ];
+
+    /// <summary>The caller is a weapon visibility probe type, or a type the compiler nests in one.</summary>
+    private static bool InWeaponProbe(MethodName caller) =>
+        WeaponProbeTypes.Any(type => caller.Type == type || caller.Type.StartsWith(type + "+", StringComparison.Ordinal));
+
+    private static MethodName[] Sorted(IEnumerable<MethodName> methods) =>
+        methods.Distinct().OrderBy(method => method.Type, StringComparer.Ordinal).ThenBy(method => method.Name, StringComparer.Ordinal).ToArray();
+
+    /// <summary><paramref name="composers"/>, and in a Debug build also the weapon visibility probe's constructor, sorted.</summary>
+    private static MethodName[] WithProbe(params MethodName[] composers) =>
+#if RSC_DEVELOPMENT
+        Sorted(composers.Append(new MethodName(WeaponProbeRunType, ".ctor")));
+#else
+        Sorted(composers);
+#endif
+
+    /// <summary>The provider adapters' composers: the catalogue run and the shared run, and (Debug only) the probe.</summary>
+    private static MethodName[] AdapterComposers() => WithProbe(new MethodName(Hv5RunType, ".ctor"), new MethodName(Hv6RunType, ".ctor"));
+
+    /// <summary>The provider stages' composers: the shared run's Compose, and (Debug only) the probe's constructor.</summary>
+    private static MethodName[] StageComposers() => WithProbe(new MethodName(Hv6RunType, "Compose"));
+
+    [Fact]
+    public void TheWeaponProbeIsDebugOnlyComposedOnlyByTheCatalogueRunAndOffline()
+    {
+#if !RSC_DEVELOPMENT
+        // Release: positive absence of every probe type, field, string and the command.
+        Assert.DoesNotContain(Plugin.TypeNames, name => name.StartsWith("RSyncStageCraft.WeaponProbe", StringComparison.Ordinal) ||
+            name.StartsWith("RSyncStageCraft.WeaponVisibility", StringComparison.Ordinal));
+        Assert.False(Plugin.HasField(Hv5RunType, "probe"));
+        Assert.False(Plugin.HasMethod("RSyncStageCraft.Plugin", "get_CommandManager"));
+        foreach (var text in new[] { "/rscwv", "RSC WV", "wv-probe" })
+            Assert.DoesNotContain(Plugin.UserStrings, value => value.Contains(text, StringComparison.Ordinal));
+        Assert.True(Plugin.HasType(Hv5RunType));
+#else
+        foreach (var type in WeaponProbeTypes)
+            Assert.True(Plugin.HasType(type), type);
+        Assert.True(Plugin.HasField(Hv5RunType, "probe"));
+        // One composition site: the catalogue run's constructor, which the connection gives the command only for a dev plugin.
+        Assert.Equal(new[] { new MethodName(Hv5RunType, ".ctor") }, Sorted(Plugin.Callers(target => target.Type == WeaponProbeRunType && target.Name == ".ctor")));
+        var calls = Plugin.CalledBy(InWeaponProbe).Distinct().ToArray();
+        // It reaches Penumbra, Glamourer and Customize+ only through the adapters, never Redraw my character's redraw.
+        Assert.DoesNotContain(calls, target => target.Type.StartsWith("Penumbra.", StringComparison.Ordinal) ||
+            target.Type.StartsWith("Glamourer.", StringComparison.Ordinal) || target.Type.StartsWith("CustomizePlus", StringComparison.Ordinal) ||
+            target.Type == PlayerRedrawType);
+        // Offline and local: no server send, no upload, no capture, no profile or bone-name read, and no setting saved.
+        Assert.DoesNotContain(calls, target => target.Name is "PlaceHumanAsync" or "SetHumanTransformAsync" or "DeleteHumanAsync" or "PlaceLookAsync" or
+            "SendTransformAsync" or "UploadBundleAsync" or "DownloadBundleAsync" or "ActiveProfile" or "SkeletonBoneNames" or "SavePluginConfig" or "Save" ||
+            target.Type == HumanPuppetNamespace + "HumanCatalogueCapture" || target.Type == HumanPuppetNamespace + "HumanCatalogueProfileReader");
+        // The saved-looks store is only read: its one call is the entry lookup after the removal (the preparation's reads are the Client's).
+        Assert.Equal(new[] { new MethodName(HumanPuppetNamespace + "HumanCatalogueStore", "FindEntry") },
+            Sorted(calls.Where(target => target.Type == HumanPuppetNamespace + "HumanCatalogueStore")));
+        // M1a's payload goes into the existing payload and plan types; the probe makes no Glamourer call itself.
+        Assert.Contains(calls, target => target.Type == HumanPuppetNamespace + "HumanGlamourerPayload" && target.Name == ".ctor");
+        Assert.Contains(calls, target => target.Type == HumanPuppetNamespace + "HumanCatalogueSpawnPreparation" && target.Name == "PrepareAsync");
+        Assert.Contains("/rscwv", Plugin.UserStrings);
+        Assert.Contains("wv-probe", Plugin.UserStrings);
+        Assert.True(Plugin.HasMethod("RSyncStageCraft.Plugin", "get_CommandManager"));
+#endif
+    }
 
     private readonly record struct MethodName(string Type, string Name);
 
