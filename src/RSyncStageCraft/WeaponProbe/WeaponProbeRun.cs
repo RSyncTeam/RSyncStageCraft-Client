@@ -26,6 +26,10 @@ namespace RSyncStageCraft;
 /// way. The choice is for that one spawn, held in memory only.
 /// <c>/rscwv status</c> reports memory only and calls no plugin.
 /// <c>/rscwv remove</c> removes the actor.</item>
+/// <item>A spawn takes the local saved-look gate
+/// (<see cref="WeaponProbeAdmission"/>) when it is queued and keeps it until
+/// its actor is gone, its check has ended and no hold is left, so it never
+/// overlaps a saved-look capture, rename or delete in either order.</item>
 /// <item>Refused while RSC is signed in or connected (or that cannot be
 /// read), while a shared human or a creature actor exists, while the load
 /// found held files of this game process, while holds are retained, after a
@@ -48,7 +52,6 @@ internal sealed class WeaponProbeRun
     internal const string HoldFolder = "wv-probe";
 
     private readonly IDalamudPluginInterface pluginInterface;
-    private readonly ICommandManager commands;
     private readonly IFramework framework;
     private readonly Func<HumanCatalogueStore> store;
     private readonly Func<HumanCatalogueVersions> versions;
@@ -58,6 +61,8 @@ internal sealed class WeaponProbeRun
     private readonly Func<int> creaturePlaces;
     private readonly string? loadRefusal;
     private readonly Action<string> log;
+    private readonly WeaponProbeAdmission admission;
+    private readonly WeaponProbeRegistration registration;
     private readonly HumanActorNativeBackend backend = new();
     private readonly HumanActorPenumbraIpc penumbraIpc;
     private readonly HumanActorBaseline baseline;
@@ -73,8 +78,6 @@ internal sealed class WeaponProbeRun
     private Prepared? spawned;
     private volatile bool shutDown;
     private long generation;
-    private bool subscribed;
-    private bool commandAdded;
 
     /// <summary>A prepared spawn: the ready entry, the mode, M1a's copy (null for Saved) and the hashes read before the spawn.</summary>
     private sealed record Prepared(
@@ -103,10 +106,11 @@ internal sealed class WeaponProbeRun
         string configDirectory,
         HumanCatalogueProcess process,
         string? loadRefusal,
+        WeaponProbeAdmission admission,
         Action<string> log)
     {
         this.pluginInterface = pluginInterface ?? throw new ArgumentNullException(nameof(pluginInterface));
-        this.commands = commands ?? throw new ArgumentNullException(nameof(commands));
+        ArgumentNullException.ThrowIfNull(commands);
         this.framework = framework ?? throw new ArgumentNullException(nameof(framework));
         ArgumentNullException.ThrowIfNull(data);
         ArgumentNullException.ThrowIfNull(playerState);
@@ -118,7 +122,18 @@ internal sealed class WeaponProbeRun
         this.creaturePlaces = creaturePlaces ?? throw new ArgumentNullException(nameof(creaturePlaces));
         ArgumentException.ThrowIfNullOrWhiteSpace(configDirectory);
         this.loadRefusal = loadRefusal;
+        this.admission = admission ?? throw new ArgumentNullException(nameof(admission));
         this.log = log ?? throw new ArgumentNullException(nameof(log));
+        registration = new WeaponProbeRegistration(
+            () => commands.AddHandler(WeaponProbeCommand.Command, new CommandInfo(OnCommand)
+            {
+                HelpMessage = "Weapon visibility probe (Debug only).",
+                ShowInHelp = false,
+            }),
+            () => commands.RemoveHandler(WeaponProbeCommand.Command),
+            () => pluginInterface.ActivePluginsChanged += OnActivePluginsChanged,
+            () => pluginInterface.ActivePluginsChanged -= OnActivePluginsChanged,
+            line => log(LogPrefix + line + "."));
         penumbraIpc = new HumanActorPenumbraIpc(pluginInterface);
         var glamourerIpc = new HumanActorGlamourerIpc(pluginInterface, () => Interlocked.Read(ref generation));
         var customizePlusIpc = new HumanActorCustomizePlusIpc(pluginInterface, () => Interlocked.Read(ref generation));
@@ -143,30 +158,38 @@ internal sealed class WeaponProbeRun
     }
 
     /// <summary>
-    /// The console command and the plugin-list subscription, called last by
-    /// <see cref="HumanCatalogueRun"/>'s constructor, so a constructor that
-    /// throws leaves neither behind.
+    /// The console command, then the plugin-list subscription, all or nothing
+    /// (<see cref="WeaponProbeRegistration"/>): called by
+    /// <see cref="HumanCatalogueRun"/>'s constructor just before its last
+    /// step, which calls <see cref="AbandonStartup"/> if that step throws.
+    /// If this throws, nothing is left registered.
     /// </summary>
     internal void Start()
     {
-        if (!commandAdded)
-        {
-            commandAdded = commands.AddHandler(WeaponProbeCommand.Command, new CommandInfo(OnCommand)
-            {
-                HelpMessage = "Weapon visibility probe (Debug only).",
-                ShowInHelp = false,
-            });
-        }
-        if (!subscribed)
-        {
-            pluginInterface.ActivePluginsChanged += OnActivePluginsChanged;
-            subscribed = true;
-        }
-        log(commandAdded
+        var added = registration.Start();
+        log(added
             ? LogPrefix + $"probe loaded (Debug only, offline, local actors only): {WeaponProbeCommand.Usage}."
             : LogPrefix + "probe loaded without its console command; nothing can be drawn.");
         if (loadRefusal is not null)
             log(LogPrefix + $"spawns are refused: {loadRefusal}.");
+    }
+
+    /// <summary>
+    /// A later step of the composing constructor failed (or the connection
+    /// that holds the catalogue run did not finish): the command and the
+    /// subscription are undone and nothing more is accepted. Nothing was
+    /// drawn yet, so there is nothing else to clean up.
+    /// </summary>
+    internal void AbandonStartup()
+    {
+        lock (gate)
+        {
+            shutDown = true;
+            pendingStep = null;
+        }
+        stopping.Cancel();
+        registration.Undo();
+        admission.ReleaseIfIdle(LocalLookWork.Probe, false);
     }
 
     /// <summary>True while a spawn is being prepared, an actor exists, a check runs, or any hold is active or retained.</summary>
@@ -208,6 +231,15 @@ internal sealed class WeaponProbeRun
             spawned = null;
             AfterRemoval(done);
         }
+        // The gate is released only once nothing of a spawn is left: no step queued, no preparation, no actor, no check, no hold.
+        // The game-thread parts are read first; the queued parts under the lock the command handler queues under.
+        var drawn = spawned is not null || session.Current is not null || baseline.LiveCount != 0 || holds.Active + holds.Retained > 0;
+        lock (gate)
+        {
+            var busy = drawn || pendingStep is not null || preparing is { IsCompleted: false } || prepared is not null ||
+                checking is { IsCompleted: false };
+            admission.ReleaseIfIdle(LocalLookWork.Probe, busy);
+        }
     }
 
     /// <summary>
@@ -222,19 +254,13 @@ internal sealed class WeaponProbeRun
     {
         ArgumentNullException.ThrowIfNull(remaining);
         if (shutDown)
-            return;
-        if (commandAdded)
         {
-            try
-            {
-                commands.RemoveHandler(WeaponProbeCommand.Command);
-            }
-            catch (Exception exception) when (exception is not OutOfMemoryException)
-            {
-                log(LogPrefix + $"the console command could not be removed ({exception.GetType().Name}).");
-            }
-            commandAdded = false;
+            // After AbandonStartup: anything still registered is undone (idempotent).
+            registration.Undo();
+            return;
         }
+        // The command first (the subscription is kept until the end of the unload).
+        registration.UndoCommand();
         lock (gate)
         {
             shutDown = true;
@@ -273,9 +299,7 @@ internal sealed class WeaponProbeRun
                 holds.Retain("the unload did not finish");
             // Anything still held is unconfirmed: detached, so it stays open until the game exits.
             holds.DetachAll();
-            if (subscribed)
-                pluginInterface.ActivePluginsChanged -= OnActivePluginsChanged;
-            subscribed = false;
+            registration.Undo();
         }
     }
 
@@ -290,20 +314,29 @@ internal sealed class WeaponProbeRun
     {
         if (shutDown)
             return;
-        if (WeaponProbeCommand.TryParse(arguments, out _, out _) == WeaponProbeStep.None)
+        var step = WeaponProbeCommand.TryParse(arguments, out _, out _);
+        if (step == WeaponProbeStep.None)
         {
             log(LogPrefix + $"unknown step; use {WeaponProbeCommand.Usage}.");
             return;
         }
+        string? refused = null;
         lock (gate)
         {
             if (pendingStep is null)
             {
-                pendingStep = arguments.Trim();
-                return;
+                // A spawn takes the local saved-look gate when it is queued, before anything runs.
+                refused = step == WeaponProbeStep.Spawn ? admission.TryEnter(LocalLookWork.Probe) : null;
+                if (refused is null)
+                {
+                    pendingStep = arguments.Trim();
+                    return;
+                }
             }
         }
-        log(LogPrefix + "refused: a step is already waiting for the next update.");
+        log(LogPrefix + (refused is null
+            ? "refused: a step is already waiting for the next update."
+            : $"spawn refused: {refused}. Nothing was created."));
     }
 
     /// <summary>Game thread: one console step.</summary>
@@ -376,6 +409,9 @@ internal sealed class WeaponProbeRun
             return "the plugin is unloading";
         if (loadRefusal is not null)
             return loadRefusal;
+        // Checked again here, so at the spawn itself (Begin): the gate taken when the spawn was queued must still be the probe's.
+        if (!admission.IsHeldBy(LocalLookWork.Probe))
+            return "the local saved-look gate is not held by this spawn";
         if (baseline.LiveCount != 0)
             return "an actor already exists; remove it first";
         if (holds.Active + holds.Retained > 0)
@@ -522,6 +558,13 @@ internal sealed class WeaponProbeRun
             $"; deformer {(ready.Deformer ? "equal to the player's current one" : "none, on the entry or the player")}; " +
             $"by role: skeleton {counts.Skeleton}, physics {counts.Physics}, deformer {counts.Deformer}, other {counts.Other}; " +
             $"Customize+ {(profile is not null ? $"entry profile, {profile.Description}" : "detach only")}.");
+        // The final check, at the spawn itself.
+        if (!admission.IsHeldBy(LocalLookWork.Probe))
+        {
+            ready.Abandon();
+            log(LogPrefix + "spawn refused: the local saved-look gate is not held by this spawn. Nothing was created.");
+            return;
+        }
         spawned = next;
         session.Start(ready, plan);
     }

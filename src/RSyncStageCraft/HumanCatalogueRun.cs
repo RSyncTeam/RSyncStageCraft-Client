@@ -85,6 +85,8 @@ internal sealed class HumanCatalogueRun
 #if RSC_DEVELOPMENT
     // The weapon visibility probe (probe plan r2): Debug only, composed only for a dev plugin.
     private readonly WeaponProbeRun? probe;
+    // Its gate with the catalogue's capture, rename and delete (probe brief r2): null when the probe is not composed.
+    private readonly WeaponProbeAdmission? admission;
 #endif
     private readonly string? journalRefusal;
     private readonly object gate = new();
@@ -176,20 +178,48 @@ internal sealed class HumanCatalogueRun
 #if RSC_DEVELOPMENT
         // The probe's holds and journal are in its own folder in the settings folder; the load refusal above refuses it too.
         if (weaponProbeCommands is not null)
+        {
+            admission = new WeaponProbeAdmission();
             probe = new WeaponProbeRun(pluginInterface, weaponProbeCommands, framework, data, playerState, Store, CurrentVersions,
-                GameStateExit, sharedServices, () => shared?.Busy == true, creaturePlaces, configDirectory, process, journalRefusal, this.log);
+                GameStateExit, sharedServices, () => shared?.Busy == true, creaturePlaces, configDirectory, process, journalRefusal, admission, this.log);
+        }
 #endif
         log("RSC HV-5 runner loaded: human looks are available in Appearances." +
             (shared is null ? " Shared humans are unavailable." : string.Empty));
         if (journalRefusal is not null)
             log("RSC HV-5: " + journalRefusal + ".");
 #if RSC_DEVELOPMENT
-        // Before the last step: the probe's command and plugin-list subscription.
-        probe?.Start();
-#endif
+        try
+        {
+            // Before the last step: the probe's command and plugin-list subscription (all or nothing), undone if anything after throws.
+            probe?.Start();
+            // Last: the shared run's plugin-list subscription, so a constructor that throws leaves none behind.
+            shared?.Subscribe();
+        }
+        catch
+        {
+            probe?.AbandonStartup();
+            throw;
+        }
+#else
         // Last: the shared run's plugin-list subscription, so a constructor that throws leaves none behind.
         shared?.Subscribe();
+#endif
     }
+
+#if RSC_DEVELOPMENT
+    /// <summary>
+    /// The connection could not finish composing after this run was built:
+    /// the probe's command and subscription are undone (the probe draws
+    /// nothing before its first command).
+    /// </summary>
+    internal void AbandonWeaponProbe() => probe?.AbandonStartup();
+
+    /// <summary>A capture, rename or delete of a saved look: the steps that share the local saved-look gate with the probe.</summary>
+    private static bool IsLocalLookWork(string step) =>
+        HumanCatalogueCaptureCommand.TryParse(step, out _, out HumanCatalogueProfileMode _) ||
+        HumanCatalogueManageCommand.TryParseRename(step, out _, out _) || HumanCatalogueManageCommand.TryParseDelete(step, out _, out _);
+#endif
 
     /// <summary>HV-6's shared human host, ticked by the connection with the desired shared humans; null when HV-6 is not composed.</summary>
     internal IHumanActorHostPort? SharedHost => shared;
@@ -216,6 +246,12 @@ internal sealed class HumanCatalogueRun
         if (step is not null)
             Run(step, stepRunning, ticket);
 #if RSC_DEVELOPMENT
+        // The catalogue's hold on the local saved-look gate ends once no step is queued or running.
+        if (admission is not null)
+        {
+            lock (gate)
+                admission.ReleaseIfIdle(LocalLookWork.Catalogue, pending is not null || running is { IsCompleted: false });
+        }
         probe?.Tick();
 #endif
         if (!Debug.TakeStatusRequest())
@@ -280,6 +316,14 @@ internal sealed class HumanCatalogueRun
             Refused($"RSC HV-5 refused: {exit}.");
             return;
         }
+#if RSC_DEVELOPMENT
+        // The final check before the task starts: the gate taken when the step was queued must still be the catalogue's.
+        if (admission is not null && IsLocalLookWork(chosen) && !admission.IsHeldBy(LocalLookWork.Catalogue))
+        {
+            Refused("RSC HV-5 refused: the local saved-look gate is not held by this step.");
+            return;
+        }
+#endif
         var token = stopping.Token;
         var task = chosen == "list" ? Task.Run(() => { List(); }, token)
             : renaming || HumanCatalogueManageCommand.TryParseDelete(chosen, out _, out _) ? Task.Run(() => ManageAsync(chosen, token), token)
@@ -360,16 +404,30 @@ internal sealed class HumanCatalogueRun
             Debug.SaveEnded(saveTicket, false, null, "RSC HV-5 unknown step.");
             return;
         }
+#if RSC_DEVELOPMENT
+        string? gated = null;
+#endif
         lock (gate)
         {
             if (pending is null)
             {
-                pending = step;
-                pendingTicket = ticket;
-                return;
+#if RSC_DEVELOPMENT
+                // A capture, rename or delete takes the local saved-look gate when it is queued, before anything runs.
+                gated = admission is not null && IsLocalLookWork(step) ? admission.TryEnter(LocalLookWork.Catalogue) : null;
+                if (gated is null)
+#endif
+                {
+                    pending = step;
+                    pendingTicket = ticket;
+                    return;
+                }
             }
         }
+#if RSC_DEVELOPMENT
+        var waiting = gated is not null ? $"RSC HV-5 refused: {gated}." : "RSC HV-5 refused: a step is already waiting for the next update.";
+#else
         const string waiting = "RSC HV-5 refused: a step is already waiting for the next update.";
+#endif
         log(waiting);
         Debug.SaveEnded(ticket, false, null, waiting);
     }

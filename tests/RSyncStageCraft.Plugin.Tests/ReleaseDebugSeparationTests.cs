@@ -1382,8 +1382,12 @@ public sealed class ReleaseDebugSeparationTests
     private static readonly string[] WeaponProbeTypes =
     [
         WeaponProbeRunType, "RSyncStageCraft.WeaponProbeCommand", "RSyncStageCraft.WeaponProbeStep", "RSyncStageCraft.WeaponProbeMode",
-        "RSyncStageCraft.WeaponVisibilityEdit", "RSyncStageCraft.WeaponVisibilityCopy",
+        "RSyncStageCraft.WeaponVisibilityEdit", "RSyncStageCraft.WeaponVisibilityCopy", WeaponProbeAdmissionType, WeaponProbeRegistrationType,
+        "RSyncStageCraft.LocalLookWork",
     ];
+
+    private const string WeaponProbeAdmissionType = "RSyncStageCraft.WeaponProbeAdmission";
+    private const string WeaponProbeRegistrationType = "RSyncStageCraft.WeaponProbeRegistration";
 
     /// <summary>The caller is a weapon visibility probe type, or a type the compiler nests in one.</summary>
     private static bool InWeaponProbe(MethodName caller) =>
@@ -1412,8 +1416,10 @@ public sealed class ReleaseDebugSeparationTests
 #if !RSC_DEVELOPMENT
         // Release: positive absence of every probe type, field, string and the command.
         Assert.DoesNotContain(Plugin.TypeNames, name => name.StartsWith("RSyncStageCraft.WeaponProbe", StringComparison.Ordinal) ||
-            name.StartsWith("RSyncStageCraft.WeaponVisibility", StringComparison.Ordinal));
+            name.StartsWith("RSyncStageCraft.WeaponVisibility", StringComparison.Ordinal) || name == "RSyncStageCraft.LocalLookWork");
         Assert.False(Plugin.HasField(Hv5RunType, "probe"));
+        Assert.False(Plugin.HasField(Hv5RunType, "admission"));
+        Assert.False(Plugin.HasMethod(Hv5RunType, "AbandonWeaponProbe"));
         Assert.False(Plugin.HasMethod("RSyncStageCraft.Plugin", "get_CommandManager"));
         foreach (var text in new[] { "/rscwv", "RSC WV", "wv-probe" })
             Assert.DoesNotContain(Plugin.UserStrings, value => value.Contains(text, StringComparison.Ordinal));
@@ -1444,6 +1450,53 @@ public sealed class ReleaseDebugSeparationTests
         Assert.True(Plugin.HasMethod("RSyncStageCraft.Plugin", "get_CommandManager"));
 #endif
     }
+
+#if RSC_DEVELOPMENT
+    /// <summary>The methods whose IL calls <paramref name="type"/>.<paramref name="name"/>, sorted.</summary>
+    private static MethodName[] CallersOf(string type, string name) =>
+        Sorted(Plugin.Callers(target => target.Type == type && target.Name == name));
+
+    [Fact]
+    public void TheLocalSavedLookGateIsTakenWhenQueuedCheckedAtTheFinalStepAndReleasedOnlyWhenIdleOnBothSides()
+    {
+        // Probe brief r2, correction 2. The catalogue: taken in RequestStep, checked before the task starts in Run, released in Tick.
+        // The probe: taken in OnCommand, checked in Refusal (Request and Begin) and again in Begin at the spawn, released in Tick and when startup is abandoned.
+        Assert.Equal(Sorted([new MethodName(Hv5RunType, "RequestStep"), new MethodName(WeaponProbeRunType, "OnCommand")]),
+            CallersOf(WeaponProbeAdmissionType, "TryEnter"));
+        Assert.Equal(Sorted([new MethodName(Hv5RunType, "Run"), new MethodName(WeaponProbeRunType, "Begin"), new MethodName(WeaponProbeRunType, "Refusal")]),
+            CallersOf(WeaponProbeAdmissionType, "IsHeldBy"));
+        Assert.Equal(Sorted([new MethodName(Hv5RunType, "Tick"), new MethodName(WeaponProbeRunType, "AbandonStartup"), new MethodName(WeaponProbeRunType, "Tick")]),
+            CallersOf(WeaponProbeAdmissionType, "ReleaseIfIdle"));
+        Assert.Equal(new[] { new MethodName(Hv5RunType, ".ctor") }, CallersOf(WeaponProbeAdmissionType, ".ctor"));
+        Assert.Contains(new MethodName(WeaponProbeRunType, "Request"), CallersOf(WeaponProbeRunType, "Refusal"));
+        Assert.Contains(new MethodName(WeaponProbeRunType, "Begin"), CallersOf(WeaponProbeRunType, "Refusal"));
+    }
+
+    [Fact]
+    public void TheProbesStartupIsAllOrNothingAndUndoneWhenALaterStepThrows()
+    {
+        // Probe brief r2, correction 3: the registrations only through WeaponProbeRegistration, built once by the probe's constructor.
+        Assert.Equal(new[] { new MethodName(WeaponProbeRunType, ".ctor") }, CallersOf(WeaponProbeRegistrationType, ".ctor"));
+        Assert.Equal(new[] { new MethodName(WeaponProbeRunType, "Start") }, CallersOf(WeaponProbeRegistrationType, "Start"));
+        // The registration's own Start undoes on a throw, and its Undo removes the command last.
+        Assert.Equal(Sorted([new MethodName(WeaponProbeRunType, "AbandonStartup"), new MethodName(WeaponProbeRunType, "Shutdown"),
+                new MethodName(WeaponProbeRegistrationType, "Start")]),
+            CallersOf(WeaponProbeRegistrationType, "Undo"));
+        Assert.Equal(Sorted([new MethodName(WeaponProbeRunType, "Shutdown"), new MethodName(WeaponProbeRegistrationType, "Undo")]),
+            CallersOf(WeaponProbeRegistrationType, "UndoCommand"));
+        // The probe adds and removes its command and subscription nowhere else (only the registration's delegates, which the compiler nests in the probe).
+        var registering = Plugin.ReferenceCallers(target => target.Type == "Dalamud.Plugin.Services.ICommandManager" ||
+            (target.Type == "Dalamud.Plugin.IDalamudPluginInterface" && target.Name is "add_ActivePluginsChanged" or "remove_ActivePluginsChanged"))
+            .Where(InWeaponProbe).ToArray();
+        Assert.NotEmpty(registering);
+        Assert.All(registering, caller => Assert.StartsWith(WeaponProbeRunType + "+", caller.Type, StringComparison.Ordinal));
+        // The composing constructor starts the probe and abandons it when its last step throws; the connection abandons it when a later step throws.
+        Assert.Equal(new[] { new MethodName(Hv5RunType, ".ctor") }, CallersOf(WeaponProbeRunType, "Start"));
+        Assert.Equal(Sorted([new MethodName(Hv5RunType, ".ctor"), new MethodName(Hv5RunType, "AbandonWeaponProbe")]),
+            CallersOf(WeaponProbeRunType, "AbandonStartup"));
+        Assert.Equal(new[] { new MethodName("RSyncStageCraft.PluginConnection", ".ctor") }, CallersOf(Hv5RunType, "AbandonWeaponProbe"));
+    }
+#endif
 
     private readonly record struct MethodName(string Type, string Name);
 

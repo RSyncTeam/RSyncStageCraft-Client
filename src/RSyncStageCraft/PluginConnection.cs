@@ -268,6 +268,10 @@ internal sealed class PluginConnection
             }
             catch (Exception exception)
             {
+#if RSC_DEVELOPMENT
+                // The probe's command and subscription are not left behind by a later step that threw.
+                hv5?.AbandonWeaponProbe();
+#endif
                 hv5 = null;
                 log($"RSC HV-5 runner not loaded ({exception.GetType().Name}).");
             }
