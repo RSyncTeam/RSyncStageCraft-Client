@@ -152,6 +152,8 @@ internal sealed class StorageSection
     {
         var storage = connection.Storage;
         ImGui.TextUnformatted(CompressionTitle);
+        // Owner request (2026-11-26): the explanation is a word-wrapped tooltip on a small info marker beside the title.
+        HumanLookControls.Info(CompressionNote);
         var compressNew = connection.Configuration.CompressNewFiles;
         if (ImGui.Checkbox("Compress new files##storage-compress-new", ref compressNew))
         {
@@ -206,7 +208,6 @@ internal sealed class StorageSection
         }
         if (compressionMessage is { } said)
             ImGui.TextColored(Waiting, said);
-        ImGui.TextDisabled(CompressionNote);
     }
 
     /// <summary>Opens the folder in the system's file browser. Nothing in it is read or changed.</summary>

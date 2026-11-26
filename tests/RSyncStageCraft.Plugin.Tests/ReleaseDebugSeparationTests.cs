@@ -1286,6 +1286,18 @@ public sealed class ReleaseDebugSeparationTests
     }
 
     [Fact]
+    public void TheCompressionNoteIsATooltipOnAnInfoMarker()
+    {
+        // Owner request (2026-11-26): the compression explanation is shown by the shared info marker's tooltip beside the
+        // section's title, not as a paragraph; it is the only info marker Settings, Storage draws.
+        const string controls = "RSyncStageCraft.Ui.HumanLookControls";
+        Assert.Equal(new[] { new MethodName("RSyncStageCraft.Ui.StorageSection", "DrawCompression") },
+            Plugin.Callers(target => target.Type == controls && target.Name == "Info")
+                .Where(caller => caller.Type.StartsWith("RSyncStageCraft.Ui.StorageSection", StringComparison.Ordinal)).Distinct().ToArray());
+        Assert.Contains("Compression (NTFS, optional)", Plugin.UserStrings);
+    }
+
+    [Fact]
     public void AStorageMoveStartsOnlyAtLoadAndSettingsOnlyRecordsAPendingChoice()
     {
         // S1: the location is resolved, and a move's worker begun, only while the connection is composed at load.
