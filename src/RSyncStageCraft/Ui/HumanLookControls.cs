@@ -235,6 +235,9 @@ internal sealed class HumanLookControls
                     ImGui.SetNextItemWidth(240);
                     using (ImRaii.Disabled(saveTicket != 0))
                         ImGui.InputText("Look label", ref lookLabel, 64);
+                    // Candidate S: no Customize+ choice; the step reads the current profile and stores it when there is one.
+                    // The marker follows the label box, not a wrapped refusal, so it is never pushed past the fixed width.
+                    Info((SaveReadsHeading, SaveReads), (SaveProfileHeading, SaveProfile), (SaveLimitsHeading, SaveLimits));
                     // U-T1-1: why the last save was not written, directly below the label box, in short form.
                     if (saveRefusal is { } refusal)
                     {
@@ -243,8 +246,6 @@ internal sealed class HumanLookControls
                         ImGui.PopTextWrapPos();
                     }
                     var validLook = HumanCatalogueLabel.Normalize(lookLabel, out var lookRefusal) is not null;
-                    // Candidate S: no Customize+ choice; the step reads the current profile and stores it when there is one.
-                    Info((SaveReadsHeading, SaveReads), (SaveProfileHeading, SaveProfile), (SaveLimitsHeading, SaveLimits));
                     // The runner keeps its own checks (game state, no human shown or prepared, no held files, the player re-checked).
                     var saveBlock = saveTicket != 0 ? SavingNote
                         : view.SharedBusy ? SaveNeedsIdle
