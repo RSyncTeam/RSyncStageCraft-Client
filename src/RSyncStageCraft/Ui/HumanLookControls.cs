@@ -222,7 +222,8 @@ internal sealed class HumanLookControls
         // Owner request (2026-11-26): the width stays fixed, so text wraps inside it, and the height (0) is fitted to the
         // contents at every frame, so a wrapped refusal, the notes and the buttons always fit with no scrolling or resizing.
         ImGui.SetNextWindowSize(new Vector2(ImGui.GetFontSize() * 30f, 0f), ImGuiCond.Always);
-        using (var popup = ImRaii.PopupModal(SavePopup))
+        // Owner request (2026-11-26): no resize grip, since the size is set every frame and a drag would be undone.
+        using (var popup = ImRaii.PopupModal(SavePopup, ImGuiWindowFlags.NoResize))
         {
             if (popup.Success)
             {
