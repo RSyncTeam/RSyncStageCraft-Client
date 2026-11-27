@@ -1004,7 +1004,18 @@ public sealed class ReleaseDebugSeparationTests
         const string actors = "RSyncStageCraft.Ui.ActorWindow";
         const string session = "RSyncStageCraft.Core.Furniture.EditCommitSession";
         const string history = "RSyncStageCraft.Core.Furniture.TransformHistory";
+        // No editor has an Apply button: in Release no method loads "Apply"; in Debug only the weapon visibility probe's
+        // edit loads it, as the name of Glamourer's JSON property, never as a label.
+        var applyLoaders = Sorted(Plugin.StringLoaders("Apply"));
+#if RSC_DEVELOPMENT
+        const string edit = "RSyncStageCraft.WeaponVisibilityEdit";
+        Assert.NotEmpty(applyLoaders);
+        Assert.All(applyLoaders, loader => Assert.True(loader.Type == edit ||
+            loader.Type.StartsWith(edit + "+", StringComparison.Ordinal), loader.ToString()));
+#else
+        Assert.Empty(applyLoaders);
         Assert.DoesNotContain("Apply", Plugin.UserStrings);
+#endif
         Assert.DoesNotContain("Reset", Plugin.UserStrings);
         Assert.DoesNotContain("Not applied yet.", Plugin.UserStrings);
         Assert.Contains("Undo", Plugin.UserStrings);
@@ -1510,6 +1521,7 @@ public sealed class ReleaseDebugSeparationTests
 
         private readonly List<(MethodName Method, MethodName[] Calls)> bodies = [];
         private readonly List<(MethodName Method, MethodName[] Calls)> referenceBodies = [];
+        private readonly List<(MethodName Method, string[] Strings)> stringBodies = [];
         private readonly HashSet<string> types = new(StringComparer.Ordinal);
         private readonly HashSet<MethodName> methods = [];
         private readonly Dictionary<MethodName, string> fields = [];
@@ -1550,8 +1562,10 @@ public sealed class ReleaseDebugSeparationTests
                     if (method.RelativeVirtualAddress != 0)
                     {
                         var il = pe.GetMethodBody(method.RelativeVirtualAddress).GetILBytes()!;
-                        bodies.Add((name, Calls(reader, il, Resolve)));
+                        var loaded = new List<string>();
+                        bodies.Add((name, Calls(reader, il, Resolve, loaded)));
                         referenceBodies.Add((name, Calls(reader, il, ResolveWithReferences)));
+                        stringBodies.Add((name, loaded.ToArray()));
                     }
                 }
             }
@@ -1586,7 +1600,12 @@ public sealed class ReleaseDebugSeparationTests
         public IEnumerable<MethodName> ReferenceCallers(Func<MethodName, bool> target) =>
             referenceBodies.Where(body => body.Calls.Any(target)).Select(body => body.Method).Distinct();
 
-        private static MethodName[] Calls(MetadataReader reader, byte[] il, Func<MetadataReader, EntityHandle, MethodName?> resolve)
+        /// <summary>Methods whose IL loads exactly <paramref name="value"/> as a string literal (ldstr).</summary>
+        public IEnumerable<MethodName> StringLoaders(string value) =>
+            stringBodies.Where(body => body.Strings.Contains(value, StringComparer.Ordinal)).Select(body => body.Method).Distinct();
+
+        private static MethodName[] Calls(MetadataReader reader, byte[] il, Func<MetadataReader, EntityHandle, MethodName?> resolve,
+            List<string>? strings = null)
         {
             var calls = new List<MethodName>();
             var offset = 0;
@@ -1602,6 +1621,11 @@ public sealed class ReleaseDebugSeparationTests
                         var token = BitConverter.ToInt32(il, offset);
                         if (resolve(reader, MetadataTokens.EntityHandle(token)) is { } called)
                             calls.Add(called);
+                        offset += 4;
+                        break;
+                    case OperandType.InlineString:
+                        // The token's low 24 bits are the literal's offset in the user-string heap.
+                        strings?.Add(reader.GetUserString(MetadataTokens.UserStringHandle(BitConverter.ToInt32(il, offset) & 0x00FFFFFF)));
                         offset += 4;
                         break;
                     case OperandType.InlineNone:

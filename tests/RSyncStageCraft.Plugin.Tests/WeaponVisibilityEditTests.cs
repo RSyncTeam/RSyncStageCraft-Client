@@ -37,6 +37,12 @@ public sealed class WeaponVisibilityEditTests
 
     private static string State(string json) => State(Encoding.UTF8.GetBytes(json));
 
+    /// <summary>
+    /// A complete gzip member of empty input: the 10-byte header, one final fixed-Huffman block holding only its end
+    /// code, then CRC-32 0 and size 0. GZipStream writes nothing at all for empty input, so this is built by hand.
+    /// </summary>
+    private static readonly byte[] EmptyGzipMember = [0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 0xFF, 0x03, 0x00, 0, 0, 0, 0, 0, 0, 0, 0];
+
     /// <summary>The copy's payload as text: base64 of plain UTF-8 JSON (no version byte, no gzip).</summary>
     private static string Decoded(string payload) => new UTF8Encoding(false, true).GetString(Convert.FromBase64String(payload));
 
@@ -138,7 +144,10 @@ public sealed class WeaponVisibilityEditTests
         // A plain JSON payload (first decoded byte '{') is not a stored state.
         Assert.Equal("has version byte 123, not 6", WeaponVisibilityEdit.DecodeState(Convert.ToBase64String(Encoding.UTF8.GetBytes(Json)), out _));
         Assert.Equal("does not decompress", WeaponVisibilityEdit.DecodeState(Convert.ToBase64String(new byte[] { 6, 1, 2, 3, 4, 5, 6, 7, 8, 9 }), out _));
-        Assert.Equal("decompresses to nothing", WeaponVisibilityEdit.DecodeState(State(Array.Empty<byte>()), out _));
+        // A valid version byte and a valid gzip member that decompresses to zero bytes.
+        var empty = new[] { WeaponVisibilityEdit.StateVersion }.Concat(EmptyGzipMember).ToArray();
+        Assert.Equal("decompresses to nothing", WeaponVisibilityEdit.DecodeState(Convert.ToBase64String(empty), out var json));
+        Assert.Empty(json);
     }
 
     [Fact]
