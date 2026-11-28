@@ -780,9 +780,9 @@ public sealed class ReleaseDebugSeparationTests
     private const string UnavailableHostType = "RSyncStageCraft.Core.Actors.UnavailableHumanActorHost";
 
     [Fact]
-    public void TheProtocol7HumanHostPortIsBoundToTheSharedHostInBothBuilds()
+    public void TheProtocol8HumanHostPortIsBoundToTheSharedHostInBothBuilds()
     {
-        // Both builds receive protocol 7's shared humans into the desired set and tick a host. The connection binds
+        // Both builds receive protocol 8's shared humans into the desired set and tick a host. The connection binds
         // the unavailable host first (it draws nothing, and stays bound if the shared host cannot be composed) and
         // then the shared run's host; the editor's human sends exist in both builds.
         var client = typeof(RSyncStageCraft.Core.RSyncStageCraftRuntime).Assembly;
@@ -796,6 +796,7 @@ public sealed class ReleaseDebugSeparationTests
         var editor = client.GetType("RSyncStageCraft.Core.Furniture.FurnitureEditor")!;
         Assert.NotNull(editor.GetMethod("PlaceHumanAsync"));
         Assert.NotNull(editor.GetMethod("SetHumanTransformAsync"));
+        Assert.NotNull(editor.GetMethod("SetHumanDisplayAsync"));
         Assert.True(Plugin.HasType(Hv6RunType));
         Assert.True(Plugin.HasMethod(Hv5RunType, "get_SharedHost"));
     }
@@ -1004,18 +1005,14 @@ public sealed class ReleaseDebugSeparationTests
         const string actors = "RSyncStageCraft.Ui.ActorWindow";
         const string session = "RSyncStageCraft.Core.Furniture.EditCommitSession";
         const string history = "RSyncStageCraft.Core.Furniture.TransformHistory";
-        // No editor has an Apply button: in Release no method loads "Apply"; in Debug only the weapon visibility probe's
-        // edit loads it, as the name of Glamourer's JSON property, never as a label.
-        var applyLoaders = Sorted(Plugin.StringLoaders("Apply"));
-#if RSC_DEVELOPMENT
-        const string edit = "RSyncStageCraft.WeaponVisibilityEdit";
-        Assert.NotEmpty(applyLoaders);
-        Assert.All(applyLoaders, loader => Assert.True(loader.Type == edit ||
-            loader.Type.StartsWith(edit + "+", StringComparison.Ordinal), loader.ToString()));
-#else
-        Assert.Empty(applyLoaders);
+        // No editor has an Apply button: in both builds no plugin method loads "Apply". Protocol 8: M1a's edit moved
+        // from the Debug-only probe to the Client, where "Apply" is the name of Glamourer's JSON property (as in the
+        // Client's other Glamourer readers), never a label.
+        Assert.Empty(Plugin.StringLoaders("Apply"));
         Assert.DoesNotContain("Apply", Plugin.UserStrings);
-#endif
+        const string edit = "RSyncStageCraft.Core.Actors.Humans.WeaponVisibilityEdit";
+        Assert.Contains(Client.StringLoaders("Apply"), loader => loader.Type == edit ||
+            loader.Type.StartsWith(edit + "+", StringComparison.Ordinal));
         Assert.DoesNotContain("Reset", Plugin.UserStrings);
         Assert.DoesNotContain("Not applied yet.", Plugin.UserStrings);
         Assert.Contains("Undo", Plugin.UserStrings);
@@ -1393,7 +1390,7 @@ public sealed class ReleaseDebugSeparationTests
     private static readonly string[] WeaponProbeTypes =
     [
         WeaponProbeRunType, "RSyncStageCraft.WeaponProbeCommand", "RSyncStageCraft.WeaponProbeStep", "RSyncStageCraft.WeaponProbeMode",
-        "RSyncStageCraft.WeaponVisibilityEdit", "RSyncStageCraft.WeaponVisibilityCopy", WeaponProbeAdmissionType, WeaponProbeRegistrationType,
+        WeaponProbeAdmissionType, WeaponProbeRegistrationType,
         "RSyncStageCraft.LocalLookWork",
     ];
 
@@ -1435,6 +1432,8 @@ public sealed class ReleaseDebugSeparationTests
         foreach (var text in new[] { "/rscwv", "RSC WV", "wv-probe" })
             Assert.DoesNotContain(Plugin.UserStrings, value => value.Contains(text, StringComparison.Ordinal));
         Assert.True(Plugin.HasType(Hv5RunType));
+        // Protocol 8: M1a's edit is production code in the Client, used by the shared run's weapon display.
+        Assert.True(Client.HasType("RSyncStageCraft.Core.Actors.Humans.WeaponVisibilityEdit"));
 #else
         foreach (var type in WeaponProbeTypes)
             Assert.True(Plugin.HasType(type), type);

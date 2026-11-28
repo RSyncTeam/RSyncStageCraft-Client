@@ -6,17 +6,23 @@ namespace RSyncStageCraft.Core.Scenes;
 public static class SceneFormat
 {
     /// <summary>
-    /// Scene format 2 (protocol 7) adds the <c>human</c> record. A server
-    /// always writes the current format; it still reads format 1, which can
-    /// hold no human record. Older servers refuse a format-2 file whole.
+    /// Scene format 2 (protocol 7) adds the <c>human</c> record. Scene format 3
+    /// (protocol 8) adds the human's required <c>weaponVisibility</c>. A server
+    /// always writes the current format and still reads formats 1 and 2; its
+    /// scene-file reader holds every document it reads as the current format,
+    /// so every document in memory and on the wire is format 3. Older servers
+    /// refuse a newer file whole.
     /// </summary>
-    public const int CurrentVersion = 2;
+    public const int CurrentVersion = 3;
 
     /// <summary>The oldest format still read.</summary>
     public const int FirstReadableVersion = 1;
 
     /// <summary>The first format that may hold a <c>human</c> record.</summary>
     public const int HumanRecordVersion = 2;
+
+    /// <summary>The first format whose <c>human</c> record carries <c>weaponVisibility</c>.</summary>
+    public const int WeaponVisibilityVersion = 3;
 
     public static bool IsReadable(int version) =>
         version is >= FirstReadableVersion and <= CurrentVersion;

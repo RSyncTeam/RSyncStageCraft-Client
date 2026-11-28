@@ -468,7 +468,7 @@ public sealed class HumanActorsIntegrationTests : IDisposable
     }
 
     private static HumanActorState Human(RscUserId owner, RscSceneId? scene, float yaw = 0f, int revision = 1, Guid? id = null) =>
-        new(new RscObjectId(id ?? Guid.NewGuid()), new ObjectRevision(revision), owner, scene, new string('a', 64), new Vector3State(1, 2, 3), yaw);
+        new(new RscObjectId(id ?? Guid.NewGuid()), new ObjectRevision(revision), owner, scene, new string('a', 64), new Vector3State(1, 2, 3), yaw, HumanWeaponVisibility.Hidden);
 
     [Fact]
     public void TheScenesHumansFollowTheHostsSceneRuleAndOwnershipIsByStableId()

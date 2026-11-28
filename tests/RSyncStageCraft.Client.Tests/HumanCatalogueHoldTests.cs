@@ -891,9 +891,12 @@ internal sealed class HumanCatalogueFixture
     /// <summary>
     /// HV-5 M3: with <paramref name="profile"/>, the entry is captured with the flag and holds that profile.
     /// HV-6: without <paramref name="swap"/>, the capture has no path swap (a shared package carries none).
+    /// Protocol 8: <paramref name="glamourerState"/> and <paramref name="glamourerReference"/> replace the synthetic
+    /// stored state (not a Glamourer export) and the reference, for a look M1a can edit.
     /// </summary>
     public static HumanCatalogueFixture Create(string? customizePlus = CustomizePlusVersion, bool deformer = true, bool hair = false,
-        IReadOnlyList<string>? summary = null, HumanCatalogueProfileRead? profile = null, bool swap = true)
+        IReadOnlyList<string>? summary = null, HumanCatalogueProfileRead? profile = null, bool swap = true, string? glamourerState = null,
+        string? glamourerReference = null)
     {
         var fixture = new HumanCatalogueFixture(Path.Combine(Path.GetTempPath(), "rsc-hv5-spawn", Guid.NewGuid().ToString("N")),
             Versions with { CustomizePlus = customizePlus });
@@ -912,8 +915,8 @@ internal sealed class HumanCatalogueFixture
             resources.Add(new(fixture.WriteMod("Body/fx.avfx", RandomNumberGenerator.GetBytes(300)), ["vfx/common/eff/sample_a1.avfx"]));
         fixture.Resources = resources;
         // The capture's identity is Glamourer's structured state: Hyur, Midlander, male, body 1, as the game object reads.
-        var read = new HumanCatalogueRead(fixture.Mods, resources, Convert.ToBase64String(Encoding.UTF8.GetBytes("synthetic glamourer state")),
-            CustomizeReferences.For(CustomizeReferences.TestPlayer()), "synthetic-manipulations", new AppearanceCharacterRace(1, 1, 0), 1, summary ?? Summary,
+        var read = new HumanCatalogueRead(fixture.Mods, resources, glamourerState ?? Convert.ToBase64String(Encoding.UTF8.GetBytes("synthetic glamourer state")),
+            glamourerReference ?? CustomizeReferences.For(CustomizeReferences.TestPlayer()), "synthetic-manipulations", new AppearanceCharacterRace(1, 1, 0), 1, summary ?? Summary,
             fixture.RecordedVersions, "0:1:2", profile);
         var result = HumanCatalogueCapture.CaptureAsync(Label, new HumanCatalogueStore(fixture.Root),
             _ => Task.FromResult(new HumanCatalogueReadResult(read, null)), () => new DateTimeOffset(2026, 11, 3, 0, 0, 0, TimeSpan.Zero),

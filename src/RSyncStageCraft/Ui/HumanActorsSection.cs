@@ -26,6 +26,11 @@ namespace RSyncStageCraft.Ui;
 /// under the selected heading); the selected human's heading names its look,
 /// Move to me, Delete (Confirm delete), Undo and Redo stay under it, and
 /// the gizmo and typed fields are in a collapsed Details section.
+/// Protocol 8: the selected human's settings hold its weapon visibility, the
+/// Show sheathed weapon checkbox and Use saved look's setting, under Move to
+/// me and Delete; another owner's human shows the setting read-only. A change
+/// is one display update from the shown revision, allowed while the human is
+/// spawned; every client then redraws it briefly at the same place.
 /// </summary>
 internal sealed class HumanActorsSection
 {
@@ -223,6 +228,7 @@ internal sealed class HumanActorsSection
         {
             DrawHeading(selected, status);
             ImGui.TextDisabled($"Owned by {HumanActorsHere.OwnerLabel(selected)}: read-only (only its owner can change it).");
+            ImGui.TextDisabled(HumanWeaponDisplay.Describe(selected.WeaponVisibility, run.SavedWeaponOf(selected.AppearanceBundleId)));
             return true;
         }
         DrawProperties(run, gizmo, view, connected, selected, player, status, place);
@@ -267,6 +273,7 @@ internal sealed class HumanActorsSection
                 Send(run.DeleteHumanAsync(human), "Deleted the human actor. Its look stays in your catalogue.");
             }
         }
+        DrawWeapon(run, human, locked);
         EditControls.DrawHistory(connection, human, locked, DiscardEdits, (target, origin) =>
             gizmo.Apply(human, target.Position, target.Yaw, origin));
         EditControls.DrawNotice(connection, human.ObjectId);
@@ -307,6 +314,44 @@ internal sealed class HumanActorsSection
             }
             ImGui.TextDisabled(EditControls.EditHint);
         }
+    }
+
+    /// <summary>
+    /// Protocol 8, the owner's human: Show sheathed weapon (on As saved look it
+    /// shows the saved look's own value, with a note) and Use saved look's
+    /// setting. Each sends one display update from the shown revision; nothing
+    /// is recaptured and the look is not changed.
+    /// </summary>
+    private void DrawWeapon(HumanSharedActorRun run, HumanActorState human, bool locked)
+    {
+        var saved = run.SavedWeaponOf(human.AppearanceBundleId);
+        var ticked = HumanWeaponDisplay.Ticked(human.WeaponVisibility, saved);
+        using (ImRaii.Disabled(locked))
+        {
+            var shown = ticked;
+            if (ImGui.Checkbox(HumanWeaponDisplay.CheckboxLabel + "##human-weapon", ref shown) && shown != ticked)
+            {
+                DiscardEdits();
+                var value = HumanWeaponDisplay.Toggled(ticked);
+                Send(run.SendDisplayAsync(human, value),
+                    value == HumanWeaponVisibility.Shown ? "The sheathed weapon is shown." : "The sheathed weapon is hidden.");
+            }
+            if (HumanWeaponDisplay.Note(human.WeaponVisibility, saved) is { } note)
+            {
+                ImGui.SameLine();
+                ImGui.TextDisabled(note);
+            }
+            ImGui.SameLine();
+            using (ImRaii.Disabled(human.WeaponVisibility == HumanWeaponVisibility.AsSavedLook))
+            {
+                if (ImGui.Button(HumanWeaponDisplay.UseSavedLabel + "##human-weapon-saved"))
+                {
+                    DiscardEdits();
+                    Send(run.SendDisplayAsync(human, HumanWeaponVisibility.AsSavedLook), "The human uses its saved look's weapon setting.");
+                }
+            }
+        }
+        ImGui.TextDisabled(HumanWeaponDisplay.RedrawNotice);
     }
 
     /// <summary>UI 3 r1: cancellation first (context, then Escape), then completion, which makes the one apply call.</summary>

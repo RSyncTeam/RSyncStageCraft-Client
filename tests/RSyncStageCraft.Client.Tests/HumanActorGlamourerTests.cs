@@ -767,6 +767,9 @@ public sealed class FakeHumanActorGlamourer : IHumanActorGlamourer
         public uint LockKey { get; set; } = lockKey;
         public Dictionary<string, ulong> Items { get; } = new(StringComparer.Ordinal);
         public bool Reverted { get; set; }
+
+        /// <summary>Protocol 8: the JSON of the state applied (a Glamourer export decoded, or plain base64 JSON).</summary>
+        public string? Json { get; set; }
     }
 
     public (int Major, int Minor)? Api { get; set; } = (1, 8);
@@ -834,7 +837,7 @@ public sealed class FakeHumanActorGlamourer : IHumanActorGlamourer
             return ApplyAnswer.Value;
         if (IdentityAt(objectIndex) is not { } identity)
             return HumanActorGlamourerStage.ActorNotFound;
-        var state = new State((flags & HumanActorGlamourerStage.Lock) != 0 ? key : 0);
+        var state = new State((flags & HumanActorGlamourerStage.Lock) != 0 ? key : 0) { Json = Applied(base64State) };
         foreach (var (slot, item) in HumanActorGlamourerStage.Slots)
             state.Items[slot] = item;
         States[identity] = state;
@@ -864,6 +867,29 @@ public sealed class FakeHumanActorGlamourer : IHumanActorGlamourer
 
     /// <summary>HV-5: the whole state's JSON the readback returns for an identity with a state.</summary>
     public string StateJson { get; set; } = "{}";
+
+    /// <summary>
+    /// Protocol 8: the readback returns the JSON of the state applied to that
+    /// identity (as Glamourer reads back what it applied) when it decodes as
+    /// JSON; otherwise <see cref="StateJson"/>.
+    /// </summary>
+    public bool ReadbackFromApplied { get; set; }
+
+    /// <summary>A Glamourer export (version byte 6, then gzip) or plain base64 JSON, as text; null when it is neither.</summary>
+    private static string? Applied(string base64State)
+    {
+        if (WeaponVisibilityEdit.DecodeState(base64State, out var exported) is null)
+            return Encoding.UTF8.GetString(exported);
+        try
+        {
+            var text = new UTF8Encoding(false, true).GetString(Convert.FromBase64String(base64State));
+            return text.StartsWith('{') ? text : null;
+        }
+        catch (Exception exception) when (exception is FormatException or DecoderFallbackException or ArgumentNullException)
+        {
+            return null;
+        }
+    }
     public int? GetJsonAnswer { get; set; }
 
     public (int Code, string? Json) GetStateJson(int objectIndex, uint key)
@@ -881,7 +907,9 @@ public sealed class FakeHumanActorGlamourer : IHumanActorGlamourer
         // Actor-state lock r2: as in Glamourer 1.7.1.3, a locked state is read only under its own key.
         if (States.TryGetValue(identity, out var state) && state.LockKey != 0 && state.LockKey != key)
             return (HumanActorGlamourerStage.InvalidKey, null);
-        return (HumanActorGlamourerStage.Success, state is not null ? StateJson : "{}");
+        if (state is null)
+            return (HumanActorGlamourerStage.Success, "{}");
+        return (HumanActorGlamourerStage.Success, ReadbackFromApplied && state.Json is { } applied ? applied : StateJson);
     }
 
     public int RevertState(int objectIndex, uint key, ulong flags)

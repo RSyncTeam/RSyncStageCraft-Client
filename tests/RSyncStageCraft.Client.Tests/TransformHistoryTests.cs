@@ -801,7 +801,7 @@ public sealed class HumanGizmoReceiptTests
 {
     private static HumanActorState Human(long revision, float x, float yaw = 0.5f, RscObjectId? id = null) =>
         new(id ?? Id, new ObjectRevision(revision), new RscUserId("a"), TestLocations.SharedScene,
-            new string('a', 64), new Vector3State(x, 2, 3), yaw);
+            new string('a', 64), new Vector3State(x, 2, 3), yaw, HumanWeaponVisibility.Hidden);
 
     private static readonly RscObjectId Id = new(Guid.NewGuid());
 

@@ -128,7 +128,9 @@ public readonly record struct SceneReadCompletion(
             normalized = this;
             return true;
         }
+        // Protocol 8: a document on the wire is always the current scene format.
         if (Document is null || Document.SceneId != SceneId ||
+            Document.FormatVersion != SceneFormat.CurrentVersion ||
             !Document.TryCanonicalize(out var document)) return false;
         normalized = this with { Document = document };
         return true;

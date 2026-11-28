@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Numerics;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
@@ -68,6 +69,16 @@ internal sealed record HumanSharedServices(
 /// immutable status snapshot (<see cref="HostStatus"/>) built only from the
 /// state above. None of these changes the spawn, confirmation or cleanup
 /// sequence.</item>
+/// <item>Protocol 8: each human is drawn with its weapon visibility. As saved
+/// look applies the stored Glamourer state unchanged; Hidden and Shown apply
+/// M1a's in-memory copy (<see cref="HumanWeaponDisplay.Payload"/>), made in
+/// the background preparation with C20's limits and slots unchanged. The
+/// value a pipeline was admitted with is fixed for it. A later revision with
+/// another value takes the existing removal path, and the human is admitted
+/// again through <see cref="HumanSharedAdmission"/> with a fresh preparation:
+/// a brief local redraw at the same shared object, place and facing. A
+/// preparation result for a pipeline that has left (a success or a failure)
+/// is never applied, and a display change clears that human's refusal.</item>
 /// </list>
 /// Its records go to the Dalamud log with no name, address, path, key, full
 /// hash or receipt: objects and bundles by their first 8 hex characters only.
@@ -106,6 +117,18 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     // C20: one pipeline per human object id; written on the game thread under the gate.
     private readonly Dictionary<RscObjectId, Pipeline> pipelines = [];
     private readonly Dictionary<RscObjectId, string> refused = [];
+    // Protocol 8: the weapon visibility each refusal was latched for; a desired human with another value is tried again.
+    private readonly Dictionary<RscObjectId, HumanWeaponVisibility> refusedFor = [];
+
+    /// <summary>
+    /// Protocol 8 (game thread): humans whose pipeline left for a new weapon
+    /// setting and that are not admitted again yet. Admission considers them
+    /// first, so a redraw takes back the place it held instead of losing it to
+    /// a human that was waiting.
+    /// </summary>
+    private readonly HashSet<RscObjectId> redrawing = [];
+    // Protocol 8: each bundle's saved weapon setting, read from its reference in a preparation (bundles are immutable); for the UI only.
+    private readonly ConcurrentDictionary<string, HumanSavedWeapon> savedWeapons = new(StringComparer.Ordinal);
     // I1: humans this host drew and removed for the scene rule, while that rule still holds (status only).
     private readonly Dictionary<RscObjectId, string> removed = [];
     // C20: desired humans of this scene not yet admitted, with the reason (status only).
@@ -139,6 +162,12 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     /// </summary>
     internal const int PreparationSlots = 2;
 
+    /// <summary>Protocol 8: at most this many bundles' saved weapon settings are kept for the UI in one load.</summary>
+    internal const int SavedWeaponEntries = 256;
+
+    /// <summary>Protocol 8: why a drawn human leaves for its redraw.</summary>
+    internal const string DisplayChanged = "its weapon setting changed; it is drawn again";
+
     /// <summary>
     /// C20: one shared human's own pipeline: its preparation and cancellation,
     /// its baseline (puppet and slot), its Penumbra stage (collection and mod),
@@ -151,6 +180,13 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     {
         public HumanActorState State { get; set; } = state;
         public long Admission { get; } = admission;
+
+        /// <summary>
+        /// Protocol 8: the weapon visibility this pipeline was admitted, prepared
+        /// and spawned with. It never changes: <see cref="State"/> follows later
+        /// revisions, so it cannot hold the applied value.
+        /// </summary>
+        public HumanWeaponVisibility Visibility { get; } = state.WeaponVisibility;
         public CancellationTokenSource Cancel { get; } = cancel;
         public bool Started { get; set; }
 
@@ -159,6 +195,9 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
 
         /// <summary>Set by the preparation, under the host's gate.</summary>
         public HumanCatalogueSpawnReady? Prepared { get; set; }
+
+        /// <summary>Protocol 8: the Glamourer payload for <see cref="Visibility"/>, set and cleared with <see cref="Prepared"/>.</summary>
+        public HumanGlamourerPayload? PreparedGlamourer { get; set; }
 
         public string? PreparationRefused { get; set; }
 
@@ -413,7 +452,20 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         // A refusal holds only while its human stays desired here: leaving the scene (or GPose, a cutscene, a loading
         // screen) and coming back tries again, so a transient failure is not permanent.
         foreach (var gone in refused.Keys.Where(id => !wanted.ContainsKey(id)).ToArray())
+        {
             refused.Remove(gone);
+            refusedFor.Remove(gone);
+        }
+        redrawing.RemoveWhere(id => !wanted.ContainsKey(id));
+        // Protocol 8: a display change clears that human's refusal, so it is tried again with the new value.
+        foreach (var (id, value) in refusedFor.ToArray())
+        {
+            if (wanted.TryGetValue(id, out var now) && now.WeaponVisibility != value)
+            {
+                refused.Remove(id);
+                refusedFor.Remove(id);
+            }
+        }
         Report(exit);
         if (exit is null)
             removed.Clear();
@@ -421,11 +473,14 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         foreach (var pipeline in Ordered())
         {
             HumanCatalogueSpawnReady? ready;
+            HumanGlamourerPayload? glamourer;
             string? refusal;
             lock (gate)
             {
                 ready = pipeline.Prepared;
+                glamourer = pipeline.PreparedGlamourer;
                 pipeline.Prepared = null;
+                pipeline.PreparedGlamourer = null;
                 refusal = pipeline.PreparationRefused;
                 pipeline.PreparationRefused = null;
             }
@@ -437,6 +492,11 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
                     removed[pipeline.ObjectId] = exit;
                 pipeline.Leaving = exit ?? "it is no longer shared in this scene";
             }
+            // Protocol 8: another weapon visibility, at any stage: this pipeline leaves by the existing removal path
+            // (a release step once spawned) and the human is admitted again, with a fresh preparation, on a later tick.
+            // Its prepared result or refusal, if any, is stale and is dropped below.
+            if (pipeline.Leaving is null && target is not null && target.WeaponVisibility != pipeline.Visibility)
+                pipeline.Leaving = DisplayChanged;
             if (pipeline.Leaving is not null)
             {
                 ready?.Abandon();
@@ -449,20 +509,30 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
                 End(pipeline, refusal, "no longer prepared");
                 continue;
             }
+            if (ready is not null && glamourer is null && !pipeline.Started)
+            {
+                // Never set apart from its payload; refused rather than left waiting.
+                ready.Abandon();
+                End(pipeline, "its weapon setting could not be applied", "no longer prepared");
+                continue;
+            }
             if (ready is not null)
             {
                 if (pipeline.Started)
                     ready.Abandon();
                 else if (scheduler.Request(pipeline.ObjectId.Value, HumanStepClass.Progress))
                 {
-                    Start(pipeline, ready, target!);
+                    Start(pipeline, ready, glamourer!, target!);
                     if (!pipelines.ContainsKey(pipeline.ObjectId))
                         continue;
                 }
                 else
                 {
                     lock (gate)
+                    {
                         pipeline.Prepared = ready;
+                        pipeline.PreparedGlamourer = glamourer;
+                    }
                 }
             }
             if (pipeline.Started && pipeline.Baseline.LiveCount == 0)
@@ -515,7 +585,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         lock (gate)
             followed = new HashSet<RscObjectId>(pipelines.Keys);
         var plan = HumanSharedAdmission.Decide(here.Select(human => human.ObjectId).ToArray(), followed, refused.Keys.ToHashSet(),
-            AdmissionBlock(), SafeCreaturePlaces(out var unreadable), Occupied);
+            AdmissionBlock(), SafeCreaturePlaces(out var unreadable), Occupied, redrawing);
         if (unreadable is not null)
         {
             foreach (var human in here.Where(human => !followed.Contains(human.ObjectId) && !refused.ContainsKey(human.ObjectId)))
@@ -523,11 +593,15 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             return;
         }
         foreach (var (id, why) in plan.Refuse)
-            Refuse(id, why);
+        {
+            if (here.FirstOrDefault(human => human.ObjectId == id) is { } human)
+                Refuse(id, why, human.WeaponVisibility);
+        }
         foreach (var (id, why) in plan.Waiting)
             waiting[id] = why;
         foreach (var id in plan.Admit)
         {
+            redrawing.Remove(id);
             if (here.FirstOrDefault(human => human.ObjectId == id) is { } human)
                 Admit(human);
         }
@@ -710,6 +784,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             {
                 pipeline.Prepared?.Abandon();
                 pipeline.Prepared = null;
+                pipeline.PreparedGlamourer = null;
                 pipeline.Cancel.Cancel();
             }
         }
@@ -824,8 +899,8 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             pipelines[target.ObjectId] = pipeline;
             count = pipelines.Count;
         }
-        log(LogPrefix + $"shared human {pipeline.Short} (bundle {ShortBundle(target.AppearanceBundleId)}): admitted ({count} human pipeline(s)); " +
-            "waiting for a download slot.");
+        log(LogPrefix + $"shared human {pipeline.Short} (bundle {ShortBundle(target.AppearanceBundleId)}): admitted ({count} human pipeline(s)), " +
+            $"weapon {Weapon(pipeline.Visibility)}; waiting for a download slot.");
     }
 
     /// <summary>
@@ -862,7 +937,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             log(LogPrefix + $"shared human {next.Short}: fetching and preparing ({PreparationSlots} at a time).");
             var pipeline = next;
             var token = pipeline.Cancel.Token;
-            ports.Background(() => PrepareAsync(pipeline, pipeline.State, read, token));
+            ports.Background(() => PrepareAsync(pipeline, pipeline.State, pipeline.Visibility, read, token));
         }
     }
 
@@ -876,15 +951,37 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         }
     }
 
-    private async Task PrepareAsync(Pipeline pipeline, HumanActorState target, HumanCatalogueSpawnRead read, CancellationToken cancellationToken)
+    /// <summary>
+    /// Off the framework thread, in one of the preparation slots: the bundle's
+    /// download and spawn preparation, then (protocol 8) the Glamourer payload
+    /// for <paramref name="visibility"/>, the value the pipeline was admitted
+    /// with. M1a's bounded decompression and self-check run here, never on the
+    /// game thread. The result reaches only the same pipeline while it is still
+    /// wanted; a stale success or failure is dropped and its holds closed.
+    /// </summary>
+    private async Task PrepareAsync(Pipeline pipeline, HumanActorState target, HumanWeaponVisibility visibility, HumanCatalogueSpawnRead read,
+        CancellationToken cancellationToken)
     {
         string? refusal = null;
         HumanCatalogueSpawnReady? ready = null;
+        HumanGlamourerPayload? glamourer = null;
         try
         {
             try
             {
                 (ready, refusal) = await ports.PrepareAsync(target, read, Say, cancellationToken).ConfigureAwait(false);
+                if (ready is not null)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    RememberSavedWeapon(target.AppearanceBundleId, ready.Entry.GlamourerReference);
+                    glamourer = HumanWeaponDisplay.Payload(ready.Entry.GlamourerState, ready.Entry.GlamourerReference, visibility, out var weaponRefusal);
+                    if (glamourer is null)
+                    {
+                        ready.Abandon();
+                        ready = null;
+                        refusal = weaponRefusal;
+                    }
+                }
             }
             catch (OperationCanceledException)
             {
@@ -901,13 +998,20 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             lock (gate)
             {
                 // C20: applied only to the same pipeline (object id and admission), never to another human or a later admission.
+                // Protocol 8: a pipeline is admitted with one fixed weapon value and leaves (Leaving set) when the setting
+                // changes, so a result for an earlier value finds its pipeline leaving or replaced and is dropped.
                 if (!shutDown && !cancellationToken.IsCancellationRequested &&
                     pipelines.TryGetValue(target.ObjectId, out var now) && ReferenceEquals(now, pipeline) && pipeline.Leaving is null)
                 {
-                    if (ready is not null)
+                    if (ready is not null && glamourer is not null)
+                    {
                         pipeline.Prepared = ready;
+                        pipeline.PreparedGlamourer = glamourer;
+                    }
                     else
+                    {
                         pipeline.PreparationRefused = refusal ?? "it could not be prepared";
+                    }
                     return;
                 }
             }
@@ -921,8 +1025,13 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         }
     }
 
-    /// <summary>Game thread, a granted progress step: the holds are taken, then the baseline spawns with the received entry's plan at the shared placement.</summary>
-    private void Start(Pipeline pipeline, HumanCatalogueSpawnReady ready, HumanActorState target)
+    /// <summary>
+    /// Game thread, a granted progress step: the holds are taken, then the
+    /// baseline spawns with the received entry's plan at the shared placement,
+    /// applying <paramref name="glamourer"/> (protocol 8: the payload for the
+    /// pipeline's own weapon visibility) in its one keyed apply.
+    /// </summary>
+    private void Start(Pipeline pipeline, HumanCatalogueSpawnReady ready, HumanGlamourerPayload glamourer, HumanActorState target)
     {
         var baseline = pipeline.Baseline;
         // C20: holds retained by any pipeline since this one was admitted block its spawn too (the owner's conservative rule).
@@ -940,14 +1049,15 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             End(pipeline, profileRefusal, "no longer prepared");
             return;
         }
-        var plan = ports.Plan(ready, PlacementOf(target), profile, ReadNow, pipeline.Cancel.Token);
+        var plan = ports.Plan(ready, glamourer, PlacementOf(target), profile, ReadNow, pipeline.Cancel.Token);
         var counts = entry.Counts;
         log(LogPrefix + $"spawning shared human {pipeline.Short}: versions as recorded; {ready.Holds.Count} file(s) held and verified in the cache; " +
             $"package {ready.Package.Redirects} redirect(s); skeleton group " +
             (entry.Skeleton is { } group ? $"c{group.RaceCode:D4} ({group.Members.Count}, deformer {(group.Deformer ? "yes" : "no")})" : "none") +
             $"; deformer {(ready.Deformer ? "equal to the player's current one" : "none, on the bundle or the player")}; " +
             $"by role: skeleton {counts.Skeleton}, physics {counts.Physics}, deformer {counts.Deformer}, other {counts.Other}; " +
-            $"Customize+ {(profile is not null ? $"the owner's profile, {profile.Description}" : "detach only")}.");
+            $"Customize+ {(profile is not null ? $"the owner's profile, {profile.Description}" : "detach only")}; " +
+            $"weapon {Weapon(pipeline.Visibility)}.");
         pipeline.State = target;
         pipeline.Started = true;
         if (!pipeline.Session.Start(ready, plan) && baseline.LiveCount == 0)
@@ -983,6 +1093,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         {
             pipeline.Session.Settle();
             Retire(pipeline);
+            Redraw(pipeline);
             log(LogPrefix + $"shared human {pipeline.Short} {(pipeline.Started ? "removed" : "no longer prepared")}: {pipeline.Leaving}.");
             return;
         }
@@ -996,7 +1107,15 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         pipeline.Baseline.Remove();
         pipeline.Session.Settle();
         Retire(pipeline);
+        Redraw(pipeline);
         log(LogPrefix + $"shared human {pipeline.Short} removed: {pipeline.Leaving}.");
+    }
+
+    /// <summary>Protocol 8, game thread: a pipeline that left for a new weapon setting is admitted again first.</summary>
+    private void Redraw(Pipeline pipeline)
+    {
+        if (pipeline.Leaving == DisplayChanged)
+            redrawing.Add(pipeline.ObjectId);
     }
 
     /// <summary>Game thread: the actor ended without a drop (a stop or a refused spawn): the object is not retried until it is shared again.</summary>
@@ -1015,7 +1134,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         Retire(pipeline);
         if (ended is not null)
             log(LogPrefix + $"shared human {pipeline.Short} {ended}.");
-        Refuse(pipeline.ObjectId, why);
+        Refuse(pipeline.ObjectId, why, pipeline.Visibility);
     }
 
     /// <summary>
@@ -1034,17 +1153,52 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             pipelines.Remove(pipeline.ObjectId);
             endedUnresolved += pipeline.Unresolved;
             hostStop ??= pipeline.Baseline.Stop;
+            // Protocol 8: a result stored after Tick last looked (a weapon change can retire a pipeline mid-preparation)
+            // is released here, never left holding its cache files.
+            pipeline.Prepared?.Abandon();
+            pipeline.Prepared = null;
+            pipeline.PreparedGlamourer = null;
         }
         // C20 r1 (F3): its hold set refuses every later take; an empty one is unregistered, one still holding stays.
         retention.Retire(pipeline.Holds);
     }
 
-    /// <summary>Latches a refusal for one object (logged once) while it stays desired here.</summary>
-    private void Refuse(RscObjectId objectId, string why)
+    /// <summary>
+    /// Latches a refusal for one object (logged once) while it stays desired
+    /// here with the same weapon visibility (protocol 8: another value clears it).
+    /// </summary>
+    private void Refuse(RscObjectId objectId, string why, HumanWeaponVisibility visibility)
     {
+        redrawing.Remove(objectId);
         if (refused.TryAdd(objectId, why))
+        {
+            refusedFor[objectId] = visibility;
             log(LogPrefix + $"shared human {ShortId(objectId)} is not drawn: {why}. Nothing was created.");
+        }
     }
+
+    /// <summary>
+    /// Protocol 8 (any thread): the saved weapon setting of
+    /// <paramref name="bundleId"/>'s look, once one of its preparations on this
+    /// client has read it; <see cref="HumanSavedWeapon.NotYetKnown"/> before.
+    /// </summary>
+    internal HumanSavedWeapon SavedWeaponOf(string bundleId) =>
+        bundleId is not null && savedWeapons.TryGetValue(bundleId, out var saved) ? saved : HumanSavedWeapon.NotYetKnown;
+
+    /// <summary>Protocol 8, off the framework thread: the bundle's saved weapon setting, kept for the UI (bounded).</summary>
+    private void RememberSavedWeapon(string bundleId, string reference)
+    {
+        if (savedWeapons.ContainsKey(bundleId) || savedWeapons.Count >= SavedWeaponEntries)
+            return;
+        savedWeapons.TryAdd(bundleId, HumanWeaponDisplay.SavedOf(reference));
+    }
+
+    private static string Weapon(HumanWeaponVisibility visibility) => visibility switch
+    {
+        HumanWeaponVisibility.Hidden => "hidden",
+        HumanWeaponVisibility.Shown => "shown",
+        _ => "as saved look",
+    };
 
     internal string StatusText
     {
@@ -1247,6 +1401,23 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         return result;
     }
 
+    /// <summary>
+    /// Protocol 8, the selected actor's settings: one human display update
+    /// (the weapon visibility only) from the shown revision. Every client,
+    /// this one included, redraws the human when the new revision arrives.
+    /// </summary>
+    internal async Task<ServerCommandResult> SendDisplayAsync(HumanActorState basis, HumanWeaponVisibility visibility)
+    {
+        ArgumentNullException.ThrowIfNull(basis);
+        if (shutDown)
+            return new ServerCommandResult(ServerCommandStatus.Invalid, Detail: "The plugin is unloading.");
+        var result = await services.Editor.SetHumanDisplayAsync(basis, visibility, stopping.Token).ConfigureAwait(false);
+        Say(result.Completed
+            ? $"weapon (Actors): shared human {ShortId(basis.ObjectId)} set to {Weapon(visibility)}."
+            : $"weapon (Actors) refused: {Describe(result)}.");
+        return result;
+    }
+
     /// <summary>I1, the Actors tab's Delete: the human actor only (its look stays in the catalogue).</summary>
     internal async Task<ServerCommandResult> DeleteHumanAsync(HumanActorState human)
     {
@@ -1437,14 +1608,14 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             return await HumanSharedSpawnPreparation.PrepareAsync(manifest, services.Cache, read, cancellationToken).ConfigureAwait(false);
         }
 
-        public HumanActorSpawnPlan Plan(HumanCatalogueSpawnReady ready, HumanActorPlacement placement, HumanCustomizePlusPayload? profile,
-            Func<HumanCatalogueSpawnRead?> readNow, CancellationToken cancellationToken)
+        public HumanActorSpawnPlan Plan(HumanCatalogueSpawnReady ready, HumanGlamourerPayload glamourer, HumanActorPlacement placement,
+            HumanCustomizePlusPayload? profile, Func<HumanCatalogueSpawnRead?> readNow, CancellationToken cancellationToken)
         {
             var entry = ready.Entry;
             return new HumanActorSpawnPlan(entry.Race, entry.Tribe, entry.Sex, entry.BodyType, ready.PhaseOneRequired,
                 address => HumanCatalogueSkeletonSummary.BaseMismatch(entry.SkeletonSummary, ActorSkeleton(address)),
                 address => HumanCatalogueSkeletonSummary.Mismatch(entry.SkeletonSummary, ActorSkeleton(address)),
-                new HumanGlamourerPayload(entry.GlamourerState, HumanActorGlamourerStage.EquipmentAndCustomization, entry.GlamourerReference),
+                glamourer,
                 ready.Deformer, TestScale: false, new HumanCatalogueDeformerRecheck(entry, readNow, cancellationToken), HumanSkeletonNative.HumanDrawObject,
                 profile, placement,
                 SkeletonDiagnostic: halted => HumanSkeletonDiagnostic.Collect(halted, entry.SkeletonSummary,
@@ -1490,7 +1661,12 @@ internal interface IHumanSharedHostPorts
     Task<(HumanCatalogueSpawnReady? Ready, string? Refusal)> PrepareAsync(HumanActorState target, HumanCatalogueSpawnRead read, Action<string> say,
         CancellationToken cancellationToken);
 
-    /// <summary>Game thread: the spawn plan of a prepared entry at <paramref name="placement"/>.</summary>
-    HumanActorSpawnPlan Plan(HumanCatalogueSpawnReady ready, HumanActorPlacement placement, HumanCustomizePlusPayload? profile,
-        Func<HumanCatalogueSpawnRead?> readNow, CancellationToken cancellationToken);
+    /// <summary>
+    /// Game thread: the spawn plan of a prepared entry at
+    /// <paramref name="placement"/>, applying <paramref name="glamourer"/>
+    /// (protocol 8: the stored state, or M1a's copy for the human's weapon
+    /// visibility, made in the preparation).
+    /// </summary>
+    HumanActorSpawnPlan Plan(HumanCatalogueSpawnReady ready, HumanGlamourerPayload glamourer, HumanActorPlacement placement,
+        HumanCustomizePlusPayload? profile, Func<HumanCatalogueSpawnRead?> readNow, CancellationToken cancellationToken);
 }

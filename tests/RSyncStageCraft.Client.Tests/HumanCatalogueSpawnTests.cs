@@ -444,6 +444,9 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
         Assert.Equal(Key, glamourer.States[Identity].LockKey);
         Assert.Contains(lines, line => line.StartsWith(Prefix + "glamourer: read back again after the redraw (no apply)", StringComparison.Ordinal) &&
             line.Contains("still locked under this spawn's key;", StringComparison.Ordinal));
+        // Protocol 8: the scoped weapon read-back follows the reread too (this entry's reference has no Equipment.Weapon).
+        Assert.Contains(Prefix + "glamourer: weapon read back again (Equipment.Weapon only): the reference has no Equipment.Weapon, " +
+            "the readback has no Equipment.Weapon.", lines);
     }
 
     [Theory]

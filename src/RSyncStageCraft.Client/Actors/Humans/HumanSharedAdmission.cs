@@ -22,6 +22,13 @@ public sealed record HumanAdmissionPlan(
 /// pipeline's places plus those admitted on this tick, below the actor limit.
 /// The first that does not fit waits, and so does every later one, so none
 /// jumps ahead.</item>
+/// <item>Protocol 8: a human being redrawn for a new weapon setting
+/// (<c>redrawing</c>) is considered first. Its place stayed counted while it
+/// left, so on the normal path it takes that place back on the same tick,
+/// before any human that was waiting. It never exceeds the limit: when no
+/// place is free (the scene count was unreadable that tick and a creature
+/// took the place, or ended residue holds it) it waits, still ahead of the
+/// humans that were waiting before it.</item>
 /// </list>
 /// </summary>
 public static class HumanSharedAdmission
@@ -32,7 +39,8 @@ public static class HumanSharedAdmission
         IReadOnlySet<RscObjectId> refused,
         string? block,
         int creaturePlaces,
-        int humanPlaces)
+        int humanPlaces,
+        IReadOnlySet<RscObjectId>? redrawing = null)
     {
         ArgumentNullException.ThrowIfNull(desiredHere);
         ArgumentNullException.ThrowIfNull(followed);
@@ -41,7 +49,7 @@ public static class HumanSharedAdmission
         var waiting = new Dictionary<RscObjectId, string>();
         var refuse = new Dictionary<RscObjectId, string>();
         string? full = null;
-        foreach (var id in desiredHere.Distinct().OrderBy(value => value.Value))
+        foreach (var id in desiredHere.Distinct().OrderBy(value => redrawing?.Contains(value) == true ? 0 : 1).ThenBy(value => value.Value))
         {
             if (followed.Contains(id) || refused.Contains(id))
                 continue;

@@ -63,6 +63,25 @@ public sealed class HumanSharedAdmissionTests
     }
 
     [Fact]
+    public void AHumanBeingRedrawnTakesItsPlaceBackBeforeAWaitingHumanWithALowerId()
+    {
+        // Protocol 8: 19 places held (creatures and followed humans); human 9 left for a new weapon setting and human 2,
+        // shared later, waits. The one free place is 9's: it is taken back first, and 2 keeps waiting.
+        var redrawing = new HashSet<RscObjectId> { Id(9) };
+        var plan = HumanSharedAdmission.Decide([Id(9), Id(2)], None, None, null, creaturePlaces: 6, humanPlaces: 13, redrawing);
+        Assert.Equal([Id(9)], plan.Admit);
+        Assert.Equal([Id(2)], plan.Waiting.Keys);
+        // Without a redraw, object-id order is unchanged.
+        Assert.Equal([Id(2)], HumanSharedAdmission.Decide([Id(9), Id(2)], None, None, null, creaturePlaces: 6, humanPlaces: 13).Admit);
+        // A redraw never exceeds the limit: with no free place it waits too.
+        var full = HumanSharedAdmission.Decide([Id(9), Id(2)], None, None, null, creaturePlaces: 6, humanPlaces: 14, redrawing);
+        Assert.Empty(full.Admit);
+        Assert.Equal(2, full.Waiting.Count);
+        // A block refuses a redraw like any new human.
+        Assert.Equal([Id(9)], HumanSharedAdmission.Decide([Id(9)], None, None, "blocked", 0, 0, redrawing).Refuse.Keys);
+    }
+
+    [Fact]
     public void ALastingBlockRefusesEveryNewHumanAndLeavesTheFollowedOnesAlone()
     {
         const string held = "3 hold(s) are retained after an unconfirmed cleanup; no new shared human until unload";

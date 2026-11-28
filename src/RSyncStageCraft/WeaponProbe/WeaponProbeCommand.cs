@@ -1,6 +1,23 @@
 #if RSC_DEVELOPMENT
 namespace RSyncStageCraft;
 
+/// <summary>
+/// The weapon visibility probe's three ways of drawing one saved look (probe
+/// plan r2, section 4), Debug only. Its edit is the production
+/// <see cref="Core.Actors.Humans.WeaponVisibilityEdit"/>.
+/// </summary>
+internal enum WeaponProbeMode
+{
+    /// <summary>The stored state, applied unchanged: today's path.</summary>
+    Saved,
+
+    /// <summary>The temporary copy with <c>Equipment.Weapon</c> set to <c>{"Show":false,"Apply":true}</c>.</summary>
+    Hidden,
+
+    /// <summary>The temporary copy with <c>Equipment.Weapon</c> set to <c>{"Show":true,"Apply":true}</c>.</summary>
+    Shown,
+}
+
 /// <summary>The weapon visibility probe's console steps (probe plan r2, section 2.2).</summary>
 internal enum WeaponProbeStep
 {

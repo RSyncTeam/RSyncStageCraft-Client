@@ -1,3 +1,5 @@
+using System.IO.Compression;
+using System.Text;
 using RSyncStageCraft.Core.Actors.Humans;
 using RSyncStageCraft.Core.Connection;
 using RSyncStageCraft.Core.Furniture;
@@ -17,12 +19,40 @@ namespace RSyncStageCraft.Tests;
 /// object ids, game-object indices, Penumbra collections, Customize+
 /// profiles, Glamourer states, submitted requests and hold handles.
 /// Synthetic identities, fake providers and synthetic files only: no game, no
-/// IPC, no network, no owner data.
+/// IPC, no network, no owner data. Protocol 8: each synthetic look's stored
+/// state is a synthetic Glamourer export (version byte 6, then gzip) of its
+/// reference, which holds <c>Equipment.Weapon</c> shown, so M1a's copy is made
+/// for Hidden and Shown and the fake Glamourer reads back what was applied; a
+/// look made with <c>exportable: false</c> keeps a stored state that is not
+/// an export, so M1a refuses it.
 /// </summary>
 public sealed class HumanSharedHostTests : IDisposable
 {
-    private const string EntryState = "c3RhdGU=";
-    private static readonly string Reference = CustomizeReferences.For(CustomizeReferences.TestPlayer());
+    /// <summary>The synthetic saved look's reference: the test player's, with the sheathed weapon shown and applied.</summary>
+    private static readonly string Reference = CustomizeReferences.For(CustomizeReferences.TestPlayer()).Replace(
+        "\"Equipment\":{\"Body\":{\"ItemId\":7,\"Apply\":true}}",
+        "\"Equipment\":{\"Body\":{\"ItemId\":7,\"Apply\":true},\"Weapon\":{\"Show\":true,\"Apply\":true}}", StringComparison.Ordinal);
+
+    /// <summary>Base64 of the version byte, then gzip of <paramref name="json"/>, as Glamourer 1.7.1.3 exports a state.</summary>
+    private static string Export(string json)
+    {
+        using var output = new MemoryStream();
+        output.WriteByte(WeaponVisibilityEdit.StateVersion);
+        using (var gzip = new GZipStream(output, CompressionLevel.Optimal, leaveOpen: true))
+            gzip.Write(Encoding.UTF8.GetBytes(json));
+        return Convert.ToBase64String(output.ToArray());
+    }
+
+    /// <summary>The synthetic look's stored state.</summary>
+    private static readonly string Exported = Export(Reference);
+
+    /// <summary>M1a's copy of the synthetic look for <paramref name="value"/> (Hidden or Shown), made as the host makes it.</summary>
+    private static HumanGlamourerPayload Copy(HumanWeaponVisibility value)
+    {
+        var payload = HumanWeaponDisplay.Payload(Exported, Reference, value, out var refusal);
+        Assert.Null(refusal);
+        return payload!;
+    }
     private static readonly HumanCatalogueProcess Game = new(4242, 638_000_000_000_000_000);
     private static readonly RscUserId Me = new("alice");
     private static readonly RscUserId Other = new("bob");
@@ -44,6 +74,9 @@ public sealed class HumanSharedHostTests : IDisposable
     private readonly HumanSharedActorRun host;
     private string? exit;
     private long version;
+
+    /// <summary>C20: the creature host's places, as the shared host reads them (base-game actors in the same scene).</summary>
+    private int creatures;
 
     public HumanSharedHostTests()
     {
@@ -73,7 +106,7 @@ public sealed class HumanSharedHostTests : IDisposable
         // The host test never reaches the transfer client or the blob cache: the bundle download is the ports'.
         var services = new HumanSharedServices(null!, null!, editor, () => Me, () => Place);
         host = new HumanSharedActorRun(ports, () => exit, () => new HumanCatalogueStore(root.Root), () => HumanCatalogueFixture.Versions, retention,
-            services, lines.Add);
+            services, lines.Add, creaturePlaces: () => creatures);
     }
 
     public void Dispose()
@@ -91,29 +124,39 @@ public sealed class HumanSharedHostTests : IDisposable
         }
     }
 
-    /// <summary>A synthetic catalogue entry with its own files; with <paramref name="profile"/>, the synthetic stored Customize+ profile.</summary>
-    private HumanCatalogueFixture NewFixture(bool profile = false)
+    /// <summary>
+    /// A synthetic catalogue entry with its own files; with <paramref name="profile"/>, the synthetic stored
+    /// Customize+ profile. Protocol 8: its stored state is <see cref="Exported"/>, or with <paramref name="exportable"/>
+    /// false a state that is not a Glamourer export (M1a refuses Hidden and Shown for it).
+    /// </summary>
+    private HumanCatalogueFixture NewFixture(bool profile = false, bool exportable = true)
     {
-        var fixture = HumanCatalogueFixture.Create(profile: profile ? ProfileSample.Read() : null);
+        var fixture = HumanCatalogueFixture.Create(profile: profile ? ProfileSample.Read() : null, glamourerState: exportable ? Exported : null,
+            glamourerReference: Reference);
         folders.Add(fixture.Folder);
         return fixture;
     }
 
     private static RscObjectId Id(int value) => new(new Guid($"00000000-0000-0000-0000-{value:D12}"));
 
-    private static string Bundle(int value, bool profile) => value.ToString("x2").PadLeft(64, profile ? 'c' : 'b');
+    private static string Bundle(int value, bool profile, bool exportable = true) =>
+        value.ToString("x2").PadLeft(64, exportable ? (profile ? 'c' : 'b') : (profile ? 'e' : 'd'));
 
     /// <summary>
     /// A desired human: object <paramref name="id"/>, a look of bundle
     /// <paramref name="bundle"/> (its own synthetic files; with
     /// <paramref name="profile"/>, its stored Customize+ profile), here.
+    /// Protocol 8: As saved look unless <paramref name="visibility"/> says
+    /// otherwise; with <paramref name="exportable"/> false, a look whose stored
+    /// state M1a refuses.
     /// </summary>
-    private HumanActorState Human(int id, int bundle, int revision = 1, RscUserId? owner = null, bool profile = false)
+    private HumanActorState Human(int id, int bundle, int revision = 1, RscUserId? owner = null, bool profile = false,
+        HumanWeaponVisibility visibility = HumanWeaponVisibility.AsSavedLook, bool exportable = true)
     {
-        var bundleId = Bundle(bundle, profile);
+        var bundleId = Bundle(bundle, profile, exportable);
         if (!bundles.ContainsKey(bundleId))
-            bundles[bundleId] = NewFixture(profile);
-        return new HumanActorState(Id(id), new ObjectRevision(revision), owner ?? Me, Scene, bundleId, new Vector3State(id, 0, 0), 0f);
+            bundles[bundleId] = NewFixture(profile, exportable);
+        return new HumanActorState(Id(id), new ObjectRevision(revision), owner ?? Me, Scene, bundleId, new Vector3State(id, 0, 0), 0f, visibility);
     }
 
     private HumanActorDesiredView View(IEnumerable<HumanActorState> humans) => new(null, ++version, humans.ToArray());
@@ -611,6 +654,312 @@ public sealed class HumanSharedHostTests : IDisposable
     private static ServerCommandResult Completed(ObjectMutationCompletionKind kind) =>
         new(ServerCommandStatus.Completed, new ObjectMutationCompletion(Guid.NewGuid(), kind, false, new ServerSequence(2), null, null));
 
+    // ---------------- Protocol 8: weapon visibility ----------------
+
+    private string WeaponRefusal => "its weapon setting could not be applied: the stored state has version byte";
+
+    [Fact]
+    public void AFailedRedrawIsRefusedForThatValueAloneAndAChangeBackClearsItsRefusal()
+    {
+        var human = Human(1, 1, exportable: false);
+        UntilVisible([human]);
+        var first = Assert.Single(Actors());
+        var place = ports.Scene.At(first).Position;
+        var stored = Assert.Single(ports.Planned);
+        Assert.Equal(HumanActorGlamourerStage.EquipmentAndCustomization, stored.Flags);
+
+        // Hidden at a later revision: the drawn human leaves by the existing removal path and is admitted again with a
+        // fresh preparation of the same object. This look's stored state is not a Glamourer export, so M1a refuses it
+        // there: nothing is drawn, nothing is applied, and its holds are closed.
+        var hidden = human with { Revision = new ObjectRevision(2), WeaponVisibility = HumanWeaponVisibility.Hidden };
+        Until([hidden], () => host.HostStatus.Find(Id(1))?.Reason?.StartsWith(WeaponRefusal, StringComparison.Ordinal) == true);
+        Assert.Contains(lines, line => line.EndsWith($"removed: {HumanSharedActorRun.DisplayChanged}.", StringComparison.Ordinal));
+        Assert.Equal([Id(1), Id(1)], ports.Pending.Select(pending => pending.Id));
+        Assert.Empty(Actors());
+        Assert.Single(ports.Planned);
+        Assert.Equal((0, 0), (retention.Active, retention.Retained));
+        // The refusal holds while the setting stays the same: nothing is retried.
+        for (var tick = 0; tick < 20; tick++)
+            Tick([hidden]);
+        Assert.Equal(2, ports.Pending.Count);
+
+        // As saved look clears the refusal: drawn again, at the same shared place, from the stored state.
+        var saved = hidden with { Revision = new ObjectRevision(3), WeaponVisibility = HumanWeaponVisibility.AsSavedLook };
+        UntilVisible([saved]);
+        Assert.Equal(3, ports.Pending.Count);
+        Assert.Equal(place, ports.Scene.At(Assert.Single(Actors())).Position);
+        Assert.Equal([stored, stored], ports.Planned);
+        Assert.DoesNotContain(lines, line => line.Contains("CLEANUP FAILURE", StringComparison.Ordinal));
+    }
+
+    private const string WeaponShown = "\"Weapon\":{\"Show\":true,\"Apply\":true}";
+    private const string WeaponHidden = "\"Weapon\":{\"Show\":false,\"Apply\":true}";
+
+    /// <summary>The JSON of RSC's temporary Customize+ profiles now, in receipt order.</summary>
+    private string[] RscProfileJson() => ports.CustomizePlus.Profiles.Where(pair => pair.Key != HostPorts.ForeignReceipt)
+        .OrderBy(pair => pair.Key).Select(pair => pair.Value.Json).ToArray();
+
+    /// <summary>The shared object id each drawn actor stands for: the synthetic placement puts object n at x = n.</summary>
+    private int ObjectAt(int index) => (int)MathF.Round(ports.Scene.At(index).Position.X);
+
+    [Theory]
+    [InlineData(HumanWeaponVisibility.Hidden, false)]
+    [InlineData(HumanWeaponVisibility.Hidden, true)]
+    [InlineData(HumanWeaponVisibility.Shown, false)]
+    [InlineData(HumanWeaponVisibility.Shown, true)]
+    public void AHiddenOrShownHumanIsDrawnFromM1asCopyReadBackAsSetAndCleanedUp(HumanWeaponVisibility value, bool profile)
+    {
+        var human = Human(1, 1, profile: profile, visibility: value);
+        UntilVisible([human]);
+
+        // The plan carries M1a's copy, made in the preparation: the stored state edited at Equipment.Weapon only (as
+        // plain JSON) and the reference with the same edit, in the one keyed apply. The stored look is unchanged.
+        var copy = Copy(value);
+        Assert.Equal(value == HumanWeaponVisibility.Shown ? Reference : Reference.Replace(WeaponShown, WeaponHidden, StringComparison.Ordinal),
+            copy.Reference);
+        Assert.Equal(HumanActorGlamourerStage.EquipmentAndCustomization, copy.Flags);
+        Assert.NotEqual(Exported, copy.State);
+        Assert.Equal([copy], ports.Planned);
+        Assert.Equal(copy.State, ports.Glamourer.LastPayload);
+        var ready = Assert.Single(ports.Pending).Ready!;
+        Assert.Equal((Exported, Reference), (ready.Entry.GlamourerState, ready.Entry.GlamourerReference));
+        // Glamourer's readback equals the edited reference (the spawn's strict comparison), and the scoped line says so.
+        Assert.Contains(lines, line => line.EndsWith("glamourer: weapon read back (Equipment.Weapon only): " +
+            (value == HumanWeaponVisibility.Shown ? "shown" : "hidden") + ", applied, as the reference applies it.", StringComparison.Ordinal));
+        var index = Assert.Single(Actors());
+        Assert.Equal(1, ObjectAt(index));
+        // The stored Customize+ profile is applied as for any saved look.
+        var receipts = ProfilesBefore(Actors(), profile);
+        Assert.Equal(profile, ports.PlannedProfiles.Single() is not null);
+        var holds = ready.Holds.ToArray();
+        Assert.All(holds, hold => Assert.True(hold.Stream.CanRead));
+
+        // Removed: everything is released as for any human.
+        Until([], () => Actors().Count == 0 && host.Occupied == 0);
+        Assert.Contains($"delete {index}", ports.Scene.Calls);
+        Assert.Empty(ports.Penumbra.Live);
+        Assert.All(receipts.Values, receipt => Assert.False(ports.CustomizePlus.Profiles.ContainsKey(receipt)));
+        Assert.Empty(RscProfiles());
+        UnrelatedProfilesIntact();
+        Assert.All(ports.Glamourer.States.Values, state => Assert.True(state.Reverted));
+        Assert.All(holds, hold => Assert.False(hold.Stream.CanRead));
+        Assert.Equal((0, 0, 0), (retention.Active, retention.Retained, retention.Registered));
+        Assert.DoesNotContain(lines, line => line.Contains("CLEANUP FAILURE", StringComparison.Ordinal));
+        Assert.Null(host.StopReason);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ASuccessfulToggleRedrawsTheSameHumanAtItsPlaceWithItsStoredProfileAndTheNewCopy(bool profile)
+    {
+        var human = Human(1, 1, profile: profile);
+        UntilVisible([human]);
+        var place = ports.Scene.At(Assert.Single(Actors())).Position;
+        var stored = Assert.Single(ports.Planned);
+        Assert.Equal(new HumanGlamourerPayload(Exported, HumanActorGlamourerStage.EquipmentAndCustomization, Reference), stored);
+        Assert.Contains(lines, line => line.EndsWith("glamourer: weapon read back (Equipment.Weapon only): shown, applied, as the reference applies it.",
+            StringComparison.Ordinal));
+        var profileJson = RscProfileJson();
+        Assert.Equal(profile ? 1 : 0, profileJson.Length);
+
+        var revision = 1;
+        var redraws = 0;
+        foreach (var value in new[] { HumanWeaponVisibility.Hidden, HumanWeaponVisibility.Shown, HumanWeaponVisibility.AsSavedLook,
+                     HumanWeaponVisibility.Hidden })
+        {
+            human = human with { Revision = new ObjectRevision(++revision), WeaponVisibility = value };
+            var plans = ports.Planned.Count;
+            Until([human], () => ports.Planned.Count == plans + 1 && host.HostStatus.Find(Id(1))?.Kind == HumanHostStatusKind.Visible);
+            redraws++;
+
+            // The same shared object, drawn again by the removal path and a fresh preparation, at its shared place.
+            Assert.Equal(redraws, lines.Count(line => line.EndsWith($"removed: {HumanSharedActorRun.DisplayChanged}.", StringComparison.Ordinal)));
+            Assert.Equal(new HumanHostObjectStatus(Id(1), HumanHostStatusKind.Visible, null), Assert.Single(host.HostStatus.Objects) with { Reason = null });
+            var index = Assert.Single(Actors());
+            Assert.Equal(place, ports.Scene.At(index).Position);
+            Assert.All(ports.Pending, pending => Assert.Equal(Id(1), pending.Id));
+            // From the payload for the new value: M1a's copy, or for As saved look the stored state unchanged.
+            Assert.Equal(value == HumanWeaponVisibility.AsSavedLook ? stored : Copy(value), ports.Planned[^1]);
+            Assert.Equal(ports.Planned[^1].State, ports.Glamourer.LastPayload);
+            Assert.Single(ports.Glamourer.States.Values, state => !state.Reverted);
+            // Its stored Customize+ profile is applied again unchanged; the earlier receipt is gone.
+            Assert.Equal(profileJson, RscProfileJson());
+            UnrelatedProfilesIntact();
+            // Only the current preparation's holds stay open.
+            var current = ports.Pending[^1].Ready!.Holds;
+            Assert.All(current, hold => Assert.True(hold.Stream.CanRead));
+            Assert.All(ports.Pending.Take(ports.Pending.Count - 1).SelectMany(pending => pending.Ready?.Holds ?? []),
+                hold => Assert.False(hold.Stream.CanRead));
+            Assert.Equal(current.Count(), retention.Active);
+        }
+        Assert.Equal(5, ports.Pending.Count);
+        Assert.DoesNotContain(lines, line => line.Contains("CLEANUP FAILURE", StringComparison.Ordinal) ||
+            line.Contains("is not drawn", StringComparison.Ordinal));
+        Assert.Null(host.StopReason);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(6)]
+    public void SuccessfulTogglesAtTwentyActorsKeepTheirPlacesWithinBothLimits(int creatureCount)
+    {
+        // C20 with base-game actors in the same scene: the creature host holds creatureCount places, humans the rest.
+        creatures = creatureCount;
+        var count = ActorCapacityPolicy.ActiveMaximumActorsPerScene - creatureCount;
+        var humans = Enumerable.Range(2, count).Select(id => Human(id, id)).ToList();
+        UntilVisible(humans);
+        Assert.Equal(count, Actors().Count);
+
+        // Human 1, shared later, waits: the scene is full. It has the lowest object id.
+        humans.Insert(0, Human(1, 1));
+        Tick(humans);
+        Assert.Equal(new HumanHostObjectStatus(Id(1), HumanHostStatusKind.Waiting, HumanHostStatus.WaitingForPlace), host.HostStatus.Find(Id(1)));
+
+        // Three humans are set Hidden at once. Each leaves, keeps its counted place while it leaves, and takes it back
+        // before human 1; at most two prepare at a time and the scene never holds more than twenty actors.
+        HashSet<int> toggled = [3, 8, 12];
+        var untouched = Actors().Where(index => !toggled.Contains(ObjectAt(index))).ToDictionary(index => index, index => ObjectAt(index));
+        foreach (var id in toggled)
+            humans[id - 1] = humans[id - 1] with { Revision = new ObjectRevision(2), WeaponVisibility = HumanWeaponVisibility.Hidden };
+        var plans = ports.Planned.Count;
+        ports.MaxInFlight = ports.InFlight;
+        Until(humans, () =>
+        {
+            Assert.True(host.Occupied + creatures <= ActorCapacityPolicy.ActiveMaximumActorsPerScene, $"{host.Occupied} + {creatures} places");
+            Assert.Equal(HumanHostStatusKind.Waiting, host.HostStatus.Find(Id(1))?.Kind);
+            return ports.Planned.Count == plans + toggled.Count &&
+                toggled.All(id => host.HostStatus.Find(Id(id))?.Kind == HumanHostStatusKind.Visible);
+        });
+        // Measured over the toggles alone (the Tick helper also checks both slot counts on every tick).
+        Assert.InRange(ports.MaxInFlight, 1, HumanSharedActorRun.PreparationSlots);
+        Assert.Equal(Enumerable.Repeat(Copy(HumanWeaponVisibility.Hidden), toggled.Count), ports.Planned.Skip(plans));
+        Assert.Equal(count, Actors().Count);
+        Assert.Equal(new[] { 3, 8, 12 }, Actors().Select(index => ObjectAt(index)).Where(id => toggled.Contains(id)).Order().ToArray());
+        // Every other human stayed drawn as it was, on the same actor.
+        Assert.All(untouched, pair => Assert.Equal(pair.Value, ObjectAt(pair.Key)));
+        Assert.Equal(new HumanHostObjectStatus(Id(1), HumanHostStatusKind.Waiting, HumanHostStatus.WaitingForPlace), host.HostStatus.Find(Id(1)));
+        Assert.DoesNotContain(ports.Pending, pending => pending.Id == Id(1));
+
+        // A place frees (a creature leaves, or with none, a human is no longer shared): human 1 is admitted and drawn.
+        if (creatureCount > 0)
+            creatures--;
+        else
+            humans.RemoveAt(humans.Count - 1);
+        UntilVisible(humans);
+        Assert.Equal(ActorCapacityPolicy.ActiveMaximumActorsPerScene, Actors().Count + creatures);
+        Assert.DoesNotContain(lines, line => line.Contains("is not drawn", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AResultPreparedForAnEarlierWeaponSettingIsDroppedAndNeverApplied(bool lateReady)
+    {
+        var human = Human(1, 1);
+        Tick([human], complete: false);
+        var stale = ports.Pending[0];
+        ports.HonourCancellation = false;
+
+        // Shown while it is still preparing: it leaves at once (nothing was created) and is admitted again, its new
+        // preparation in the second slot while the stale task keeps the first.
+        var shown = human with { Revision = new ObjectRevision(2), WeaponVisibility = HumanWeaponVisibility.Shown };
+        Tick([shown], complete: false);
+        Assert.True(stale.Token.IsCancellationRequested);
+        Assert.Equal([Id(1), Id(1)], ports.Pending.Select(pending => pending.Id));
+        Assert.Equal(2, host.Preparing);
+
+        // The stale success or failure arrives: dropped, its holds closed, no refusal latched, nothing applied.
+        if (lateReady)
+            ports.Complete(stale);
+        else
+            ports.Fail(stale, "the bundle could not be fetched (ServiceUnavailable)");
+        if (lateReady)
+            Assert.All(stale.Ready!.Holds, hold => Assert.False(hold.Stream.CanRead));
+        Tick([shown], complete: false);
+        Assert.Equal(1, host.Preparing);
+        Assert.Equal(HumanHostStatusKind.Preparing, host.HostStatus.Find(Id(1))!.Kind);
+        Assert.DoesNotContain(lines, line => line.Contains("is not drawn", StringComparison.Ordinal));
+        Assert.Empty(ports.Planned);
+        Assert.Equal(0, retention.Active);
+
+        // The replacement's own result is for Shown: drawn once, from M1a's Shown copy, and read back as shown.
+        ports.HonourCancellation = true;
+        ports.Complete(ports.Pending[1]);
+        UntilVisible([shown]);
+        Assert.Equal([Copy(HumanWeaponVisibility.Shown)], ports.Planned);
+        Assert.Single(Actors());
+        Assert.Equal(Copy(HumanWeaponVisibility.Shown).State, ports.Glamourer.LastPayload);
+        Assert.Equal(2, ports.Pending.Count);
+        Assert.Equal(0, host.Preparing);
+    }
+
+    [Fact]
+    public void ARedrawThatM1aRefusesGivesUpItsPlaceAndComesBackOnlyThroughTheCombinedLimit()
+    {
+        // Only this failure path gives a place up: a successful redraw keeps it (the tests that follow).
+        var humans = Enumerable.Range(1, 21).Select(id => Human(id, id, exportable: id != 5)).ToList();
+        Until(humans, () => humans.Take(20).All(human => host.HostStatus.Find(human.ObjectId)?.Kind == HumanHostStatusKind.Visible));
+        Assert.Equal(new HumanHostObjectStatus(Id(21), HumanHostStatusKind.Waiting, HumanHostStatus.WaitingForPlace), host.HostStatus.Find(Id(21)));
+
+        // Human 5 is set Hidden: it leaves and is admitted again first. M1a refuses its look's stored state, which is
+        // not a Glamourer export, so 5 holds no place afterwards and 21 takes it.
+        humans[4] = humans[4] with { Revision = new ObjectRevision(2), WeaponVisibility = HumanWeaponVisibility.Hidden };
+        Until(humans, () =>
+        {
+            Assert.True(host.Occupied <= ActorCapacityPolicy.ActiveMaximumActorsPerScene, $"{host.Occupied} places");
+            return host.HostStatus.Find(Id(5))?.Reason?.StartsWith(WeaponRefusal, StringComparison.Ordinal) == true &&
+                host.HostStatus.Find(Id(21))?.Kind == HumanHostStatusKind.Visible;
+        });
+        Assert.Equal(2, ports.Pending.Count(pending => pending.Id == Id(5)));
+
+        // Back to As saved look: its refusal is cleared, and it waits for a free place like any other human.
+        humans[4] = humans[4] with { Revision = new ObjectRevision(3), WeaponVisibility = HumanWeaponVisibility.AsSavedLook };
+        for (var tick = 0; tick < 50; tick++)
+        {
+            Tick(humans);
+            Assert.True(host.Occupied <= ActorCapacityPolicy.ActiveMaximumActorsPerScene, $"{host.Occupied} places");
+        }
+        Assert.Equal(new HumanHostObjectStatus(Id(5), HumanHostStatusKind.Waiting, HumanHostStatus.WaitingForPlace), host.HostStatus.Find(Id(5)));
+        Assert.Equal(20, Actors().Count);
+        Assert.Equal(2, ports.Pending.Count(pending => pending.Id == Id(5)));
+
+        // A place frees: 5 is admitted, prepared afresh and drawn.
+        humans.RemoveAt(20);
+        Until(humans, () => humans.All(human => host.HostStatus.Find(human.ObjectId)?.Kind == HumanHostStatusKind.Visible));
+        Assert.Equal(3, ports.Pending.Count(pending => pending.Id == Id(5)));
+        Assert.Equal(20, Actors().Count);
+    }
+
+    [Fact]
+    public async Task TheSettingsSendOneDisplayUpdateFromTheShownRevisionAndANewHumanIsCreatedHidden()
+    {
+        var human = Human(1, 1);
+        UntilVisible([human]);
+
+        var send = host.SendDisplayAsync(human, HumanWeaponVisibility.Hidden);
+        var update = Assert.IsType<UpdateObjectRequest>(Assert.Single(sent).Request);
+        Assert.Equal((Id(1), new ObjectRevision(1)), (update.ObjectId, update.BaseRevision));
+        Assert.Equal(new HumanDisplayPatch(HumanWeaponVisibility.Hidden), update.Patch);
+        sent[0].Reply.SetResult(Completed(ObjectMutationCompletionKind.Update));
+        Assert.True((await send.WaitAsync(TimeSpan.FromSeconds(30))).Completed);
+        Assert.Contains(HumanSharedActorRun.LogPrefix + $"weapon (Actors): shared human {Id(1).Value.ToString("N")[..8]} set to hidden.", lines);
+
+        // The value it already has sends nothing, and nothing is redrawn until the new revision arrives.
+        Assert.False((await host.SendDisplayAsync(human, HumanWeaponVisibility.AsSavedLook).WaitAsync(TimeSpan.FromSeconds(30))).Completed);
+        Assert.Single(sent);
+        for (var tick = 0; tick < 10; tick++)
+            Tick([human]);
+        Assert.Single(Actors());
+        Assert.Single(ports.Pending);
+
+        var place = host.PlaceLookAsync(Place, human.AppearanceBundleId, new System.Numerics.Vector3(1, 2, 3), 0.5f);
+        var create = Assert.IsType<CreateObjectRequest>(sent[^1].Request);
+        Assert.Equal(HumanWeaponVisibility.Hidden, Assert.IsType<HumanActorCreatePayload>(create.Payload).WeaponVisibility);
+        sent[^1].Reply.SetResult(Completed(ObjectMutationCompletionKind.Create));
+        await place.WaitAsync(TimeSpan.FromSeconds(30));
+    }
+
     // ---------------- F3: bounded bookkeeping under churn ----------------
 
     [Fact]
@@ -643,7 +992,8 @@ public sealed class HumanSharedHostTests : IDisposable
             Scene = new FakeHumanActorScene();
             Scene.Player.World = 9000;
             Penumbra = new FakeHumanActorPenumbra(Scene);
-            Glamourer = new FakeHumanActorGlamourer(Scene) { StateJson = Reference };
+            // Protocol 8: Glamourer reads back the state that was applied (the stored export, or M1a's copy).
+            Glamourer = new FakeHumanActorGlamourer(Scene) { StateJson = Reference, ReadbackFromApplied = true };
             CustomizePlus = new FakeHumanActorCustomizePlus(Scene) { OwnerFingerprint = OwnerProfiles };
             // R1: another plugin's temporary profile on another identity, which RSC must never touch.
             CustomizePlus.Profiles[ForeignReceipt] = (ForeignTarget, "{}");
@@ -668,7 +1018,7 @@ public sealed class HumanSharedHostTests : IDisposable
         public FakeHumanActorWorldSource Worlds { get; } = new();
         public List<PendingPreparation> Pending { get; } = [];
         public int InFlight { get; private set; }
-        public int MaxInFlight { get; private set; }
+        public int MaxInFlight { get; set; }
 
         /// <summary>False: a cancelled fetch does not end until the test ends it (a request already on the wire).</summary>
         public bool HonourCancellation { get; set; } = true;
@@ -738,10 +1088,21 @@ public sealed class HumanSharedHostTests : IDisposable
             return pending.Reply.Task;
         }
 
-        public HumanActorSpawnPlan Plan(HumanCatalogueSpawnReady ready, HumanActorPlacement placement, HumanCustomizePlusPayload? profile,
-            Func<HumanCatalogueSpawnRead?> readNow, CancellationToken cancellationToken) =>
-            new(1, 1, 0, 1, Group, _ => null, _ => null, new HumanGlamourerPayload(EntryState, 0x06, Reference), true, false, null, _ => 0x7000, profile,
-                placement, NonBaseSkeletonDifference: _ => false);
+        /// <summary>Protocol 8: every Glamourer payload a plan was built with, in order (the host chooses it in the preparation).</summary>
+        public List<HumanGlamourerPayload> Planned { get; } = [];
+
+        /// <summary>Protocol 8: every stored Customize+ profile a plan was built with, in order.</summary>
+        public List<HumanCustomizePlusPayload?> PlannedProfiles { get; } = [];
+
+        public HumanActorSpawnPlan Plan(HumanCatalogueSpawnReady ready, HumanGlamourerPayload glamourer, HumanActorPlacement placement,
+            HumanCustomizePlusPayload? profile, Func<HumanCatalogueSpawnRead?> readNow, CancellationToken cancellationToken)
+        {
+            Planned.Add(glamourer);
+            PlannedProfiles.Add(profile);
+            // The prepared payload itself is what the spawn applies and reads back.
+            return new(1, 1, 0, 1, Group, _ => null, _ => null, glamourer, true, false, null, _ => 0x7000,
+                profile, placement, NonBaseSkeletonDifference: _ => false);
+        }
 
         public HumanCatalogueSpawnReady Complete(PendingPreparation pending)
         {

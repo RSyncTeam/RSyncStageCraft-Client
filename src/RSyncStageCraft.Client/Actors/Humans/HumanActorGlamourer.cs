@@ -502,6 +502,7 @@ public sealed class HumanActorGlamourerStage
             log(prefix + $"glamourer: read back again after the redraw (no apply): equal to the stored reference in every applied field " +
                 $"({HumanGlamourerComparison.Components(read.Json)}; {compared.Unapplied} field(s) the entry does not apply not compared); " +
                 "still locked under this spawn's key; " + WeaponScope(compared));
+            log(prefix + "glamourer: weapon read back again (Equipment.Weapon only): " + HumanGlamourerComparison.WeaponReadback(entry.Reference, read.Json) + ".");
             return null;
         }
         log(prefix + $"glamourer: API {glamourer.ApiVersion?.Major}.{glamourer.ApiVersion?.Minor}, Glamourer {RequiredGlamourerVersion}, " +
@@ -509,6 +510,8 @@ public sealed class HumanActorGlamourerStage
             $"the entry's 0x{entry.Flags:X2} and Glamourer's cooperative lock under this spawn's key); " +
             $"readback equal to the stored reference in every applied field ({HumanGlamourerComparison.Components(read.Json)}; " +
             $"{compared.Unapplied} field(s) the entry does not apply not compared); lock confirmed; " + WeaponScope(compared));
+        // Protocol 8: the scoped read-back of the sheathed weapon, after Glamourer's apply (Show and Apply only).
+        log(prefix + "glamourer: weapon read back (Equipment.Weapon only): " + HumanGlamourerComparison.WeaponReadback(entry.Reference, read.Json) + ".");
         return null;
     }
 
@@ -1014,6 +1017,56 @@ public static class HumanGlamourerComparison
             return "none";
         }
     }
+
+    /// <summary>
+    /// Protocol 8: the post-apply read-back of the sheathed weapon only,
+    /// <c>Equipment.Weapon</c>'s <c>Show</c> and <c>Apply</c> in the readback
+    /// beside the reference's, as logged. No other member is read or printed.
+    /// </summary>
+    public static string WeaponReadback(string reference, string readback)
+    {
+        ArgumentNullException.ThrowIfNull(reference);
+        ArgumentNullException.ThrowIfNull(readback);
+        var mine = Weapon(reference);
+        var theirs = Weapon(readback);
+        if (mine is not { } applied || theirs is not { } read)
+            return $"the reference {Describe(mine)}, the readback {Describe(theirs)}";
+        if (!applied.Apply)
+            return $"not applied by the reference (the game draws it); the readback {Describe(theirs)}";
+        return applied == read
+            ? $"{Describe(theirs)}, as the reference applies it"
+            : $"{Describe(theirs)}, but the reference applies {Describe(mine)}";
+    }
+
+    /// <summary><c>Equipment.Weapon</c>'s two members, or null when the text is not an object holding it.</summary>
+    private static (bool? Show, bool Apply)? Weapon(string json)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 64 });
+            if (document.RootElement.ValueKind != JsonValueKind.Object ||
+                !document.RootElement.TryGetProperty("Equipment", out var equipment) || equipment.ValueKind != JsonValueKind.Object ||
+                !equipment.TryGetProperty("Weapon", out var weapon) || weapon.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+            bool? show = weapon.TryGetProperty("Show", out var value) && value.ValueKind is JsonValueKind.True or JsonValueKind.False
+                ? value.ValueKind == JsonValueKind.True
+                : null;
+            return (show, weapon.TryGetProperty("Apply", out var apply) && apply.ValueKind == JsonValueKind.True);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static string Describe((bool? Show, bool Apply)? weapon) => weapon switch
+    {
+        null => "has no Equipment.Weapon",
+        { Show: null } w => w.Apply ? "with no Show, applied" : "with no Show, not applied",
+        { } w => (w.Show == true ? "shown" : "hidden") + (w.Apply ? ", applied" : ", not applied"),
+    };
 
     /// <summary>An object's properties by name, or null when it is not an object or a name repeats.</summary>
     private static Dictionary<string, JsonElement>? Properties(JsonElement root)

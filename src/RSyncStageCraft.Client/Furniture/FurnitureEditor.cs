@@ -300,7 +300,8 @@ public sealed class FurnitureEditor
         var state = ToState(position);
         if (!ActorLimits.IsValidPosition(state))
             return Task.FromResult(new ServerCommandResult(ServerCommandStatus.Invalid, Detail: "Invalid position."));
-        var payload = new HumanActorCreatePayload(scene, bundleId, state, ActorLimits.NormalizeYaw(yawRadians), location);
+        // Protocol 8: every new human starts with its sheathed weapon hidden.
+        var payload = new HumanActorCreatePayload(scene, bundleId, state, ActorLimits.NormalizeYaw(yawRadians), HumanWeaponVisibility.Hidden, location);
         var request = new CreateObjectRequest(Guid.NewGuid(), payload);
         return request.IsValid
             ? submit(request, cancellationToken)
@@ -328,6 +329,28 @@ public sealed class FurnitureEditor
         if (!minimal.IsValid)
             return Task.FromResult(new ServerCommandResult(ServerCommandStatus.Invalid, Detail: "A human actor value is out of range."));
         var request = new UpdateObjectRequest(Guid.NewGuid(), basis.ObjectId, basis.Revision, minimal);
+        return request.IsValid
+            ? submit(request, cancellationToken)
+            : Task.FromResult(new ServerCommandResult(ServerCommandStatus.Invalid));
+    }
+
+    /// <summary>
+    /// Protocol 8: one shared human display update (the weapon visibility
+    /// only), based on exactly the shown revision. The value it already has
+    /// sends nothing. Not part of Undo and Redo.
+    /// </summary>
+    public Task<ServerCommandResult> SetHumanDisplayAsync(
+        HumanActorState basis,
+        HumanWeaponVisibility visibility,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(basis);
+        if (basis.WeaponVisibility == visibility)
+            return Task.FromResult(new ServerCommandResult(ServerCommandStatus.Invalid, Detail: "Nothing to change."));
+        var patch = new HumanDisplayPatch(visibility);
+        if (!patch.IsValid)
+            return Task.FromResult(new ServerCommandResult(ServerCommandStatus.Invalid, Detail: "Not a weapon setting."));
+        var request = new UpdateObjectRequest(Guid.NewGuid(), basis.ObjectId, basis.Revision, patch);
         return request.IsValid
             ? submit(request, cancellationToken)
             : Task.FromResult(new ServerCommandResult(ServerCommandStatus.Invalid));

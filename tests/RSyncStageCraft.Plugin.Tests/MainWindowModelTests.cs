@@ -387,8 +387,8 @@ public sealed class MainWindowModelTests
     {
         var scene = TestLocations.SharedScene;
         RscObjectId Id(int last) => new(new Guid($"00000000-0000-0000-0000-{last:D12}"));
-        var mine = new HumanActorState(Id(2), new ObjectRevision(1), Me, scene, new string('a', 64), new Vector3State(0, 0, 0), 0);
-        var theirs = new HumanActorState(Id(1), new ObjectRevision(1), Other, scene, new string('b', 64), new Vector3State(0, 0, 0), 0);
+        var mine = new HumanActorState(Id(2), new ObjectRevision(1), Me, scene, new string('a', 64), new Vector3State(0, 0, 0), 0, HumanWeaponVisibility.Hidden);
+        var theirs = new HumanActorState(Id(1), new ObjectRevision(1), Other, scene, new string('b', 64), new Vector3State(0, 0, 0), 0, HumanWeaponVisibility.Hidden);
 
         var humans = SceneHere.HumanRows([mine, theirs], Me, bundle => "Look " + bundle[..1]);
 
