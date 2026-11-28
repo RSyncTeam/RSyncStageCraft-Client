@@ -814,7 +814,7 @@ public sealed class HumanSharedHostTests : IDisposable
         // Human 1, shared later, waits: the scene is full. It has the lowest object id.
         humans.Insert(0, Human(1, 1));
         Tick(humans);
-        Assert.Equal(new HumanHostObjectStatus(Id(1), HumanHostStatusKind.Waiting, HumanHostStatus.WaitingForPlace), host.HostStatus.Find(Id(1)));
+        Assert.Equal(new HumanHostObjectStatus(Id(1), HumanHostStatusKind.Waiting, HumanCoexistence.SceneFull), host.HostStatus.Find(Id(1)));
 
         // Three humans are set Hidden at once. Each leaves, keeps its counted place while it leaves, and takes it back
         // before human 1; at most two prepare at a time and the scene never holds more than twenty actors.
@@ -827,7 +827,7 @@ public sealed class HumanSharedHostTests : IDisposable
         Until(humans, () =>
         {
             Assert.True(host.Occupied + creatures <= ActorCapacityPolicy.ActiveMaximumActorsPerScene, $"{host.Occupied} + {creatures} places");
-            Assert.Equal(HumanHostStatusKind.Waiting, host.HostStatus.Find(Id(1))?.Kind);
+            Assert.Equal(new HumanHostObjectStatus(Id(1), HumanHostStatusKind.Waiting, HumanCoexistence.SceneFull), host.HostStatus.Find(Id(1)));
             return ports.Planned.Count == plans + toggled.Count &&
                 toggled.All(id => host.HostStatus.Find(Id(id))?.Kind == HumanHostStatusKind.Visible);
         });
@@ -838,7 +838,7 @@ public sealed class HumanSharedHostTests : IDisposable
         Assert.Equal(new[] { 3, 8, 12 }, Actors().Select(index => ObjectAt(index)).Where(id => toggled.Contains(id)).Order().ToArray());
         // Every other human stayed drawn as it was, on the same actor.
         Assert.All(untouched, pair => Assert.Equal(pair.Value, ObjectAt(pair.Key)));
-        Assert.Equal(new HumanHostObjectStatus(Id(1), HumanHostStatusKind.Waiting, HumanHostStatus.WaitingForPlace), host.HostStatus.Find(Id(1)));
+        Assert.Equal(new HumanHostObjectStatus(Id(1), HumanHostStatusKind.Waiting, HumanCoexistence.SceneFull), host.HostStatus.Find(Id(1)));
         Assert.DoesNotContain(ports.Pending, pending => pending.Id == Id(1));
 
         // A place frees (a creature leaves, or with none, a human is no longer shared): human 1 is admitted and drawn.
@@ -900,7 +900,7 @@ public sealed class HumanSharedHostTests : IDisposable
         // Only this failure path gives a place up: a successful redraw keeps it (the tests that follow).
         var humans = Enumerable.Range(1, 21).Select(id => Human(id, id, exportable: id != 5)).ToList();
         Until(humans, () => humans.Take(20).All(human => host.HostStatus.Find(human.ObjectId)?.Kind == HumanHostStatusKind.Visible));
-        Assert.Equal(new HumanHostObjectStatus(Id(21), HumanHostStatusKind.Waiting, HumanHostStatus.WaitingForPlace), host.HostStatus.Find(Id(21)));
+        Assert.Equal(new HumanHostObjectStatus(Id(21), HumanHostStatusKind.Waiting, HumanCoexistence.SceneFull), host.HostStatus.Find(Id(21)));
 
         // Human 5 is set Hidden: it leaves and is admitted again first. M1a refuses its look's stored state, which is
         // not a Glamourer export, so 5 holds no place afterwards and 21 takes it.
@@ -920,7 +920,7 @@ public sealed class HumanSharedHostTests : IDisposable
             Tick(humans);
             Assert.True(host.Occupied <= ActorCapacityPolicy.ActiveMaximumActorsPerScene, $"{host.Occupied} places");
         }
-        Assert.Equal(new HumanHostObjectStatus(Id(5), HumanHostStatusKind.Waiting, HumanHostStatus.WaitingForPlace), host.HostStatus.Find(Id(5)));
+        Assert.Equal(new HumanHostObjectStatus(Id(5), HumanHostStatusKind.Waiting, HumanCoexistence.SceneFull), host.HostStatus.Find(Id(5)));
         Assert.Equal(20, Actors().Count);
         Assert.Equal(2, ports.Pending.Count(pending => pending.Id == Id(5)));
 
