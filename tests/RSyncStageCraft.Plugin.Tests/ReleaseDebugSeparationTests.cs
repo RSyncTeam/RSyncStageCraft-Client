@@ -1047,10 +1047,16 @@ public sealed class ReleaseDebugSeparationTests
         First(held, "RSyncStageCraft.Ui.ObjectControlsHold", "Held");
         First(held, "RSyncStageCraft.Ui.ImGuiWindowState", "Mouse");
         First(held, "RSyncStageCraft.Ui.RscWindowTracker", "LastRect");
+        // The rectangle term is off during either gizmo's drag (both phases are read).
+        First(held, "RSyncStageCraft.Core.Furniture.FurnitureGizmoController", "get_View");
+        First(held, HumanPuppetNamespace + "HumanGizmoController", "get_View");
         Assert.DoesNotContain(held, call => call.Name == "get_IsHovered");
         var drawnWindows = First(frame, "Dalamud.Interface.Windowing.WindowSystem", "Draw");
         Assert.True(drawnWindows < First(frame, "RSyncStageCraft.Ui.RscWindowTracker", "ObserveBegun"));
         Assert.True(drawnWindows < First(frame, "RSyncStageCraft.Ui.ImGuiWindowState", "BegunThisFrame"));
+        // Only open windows are observed (Dalamud's fade-out stand-in after a close is not a live window).
+        var openRead = frame.ToList().FindIndex(drawnWindows, call => call.Type == "Dalamud.Interface.Windowing.Window" && call.Name == "get_IsOpen");
+        Assert.True(openRead > drawnWindows && openRead < First(frame, "RSyncStageCraft.Ui.RscWindowTracker", "ObserveBegun"));
 
         // The here rule runs only from the plugin's draw (whether or not a window is open), never from a window's Draw.
         Assert.Equal(new[] { new MethodName(ui, "Draw") },
