@@ -62,7 +62,7 @@ internal sealed class ObjectControlsWindow : Window
     private (RscObjectId Target, Vector2 Position)? prepared;
     private int cameraFrame = -1;
     private RscObjectId? cameraTarget;
-    private (Vector2? Screen, bool Ready, ScreenRect Viewport) projected;
+    private (Vector2? Screen, bool Ready, ScreenRect Viewport, float? Radius) projected;
     private bool scrubHovered;
 
     internal ObjectControlsWindow(PluginConnection connection, SelectionCoordinator selection, ActorWindow actors,
@@ -320,8 +320,8 @@ internal sealed class ObjectControlsWindow : Window
 
     private Vector2 PlaceNow(RscObjectId target)
     {
-        var (screen, ready, viewport) = Project(target);
-        return placement.Place(screen, ready, viewport, PlacementSize(), Held());
+        var (screen, ready, viewport, radius) = Project(target);
+        return placement.Place(screen, ready, viewport, PlacementSize(), Held(), radius);
     }
 
     /// <summary>The size drawn last frame; on the first frame of an opening, the first size (scaled, as Dalamud applies it).</summary>
@@ -345,8 +345,12 @@ internal sealed class ObjectControlsWindow : Window
             ImGuiWindowState.Hovered(own), ImGuiWindowState.ItemActive(own), ImGuiWindowState.PopupOpen(own), gizmoDragging);
     }
 
-    /// <summary>The target's projected point, once per frame and target, with the gizmo overlay's own camera read.</summary>
-    private (Vector2? Screen, bool Ready, ScreenRect Viewport) Project(RscObjectId target)
+    /// <summary>
+    /// The target's projected point and the gizmo's reach around it
+    /// (<see cref="GizmoScreenExtent.Radius"/>, for the widest operation RSC
+    /// draws), once per frame and target, with the gizmo overlay's own camera read.
+    /// </summary>
+    private (Vector2? Screen, bool Ready, ScreenRect Viewport, float? Radius) Project(RscObjectId target)
     {
         var frame = ImGui.GetFrameCount();
         if (frame == cameraFrame && cameraTarget == target)
@@ -356,11 +360,11 @@ internal sealed class ObjectControlsWindow : Window
         var main = ImGui.GetMainViewport();
         var viewport = ScreenRect.Of(main.Pos, main.Size);
         if (!FurnitureGizmoOverlay.TryReadCamera(out var camera))
-            return projected = (null, false, viewport);
+            return projected = (null, false, viewport, null);
         viewport = ScreenRect.Of(camera.ViewportPosition, camera.ViewportSize);
         if (TargetWorld(target) is not { } world || !GizmoCameraMath.TryProject(camera, world, out var screen))
-            return projected = (null, true, viewport);
-        return projected = (screen, true, viewport);
+            return projected = (null, true, viewport, null);
+        return projected = (screen, true, viewport, GizmoScreenExtent.Radius(camera, world, GizmoScreenExtent.AnyOperation));
     }
 
     /// <summary>Where the target is: a drag's preview while it is dragged, else its desired position (a human not drawn yet included).</summary>

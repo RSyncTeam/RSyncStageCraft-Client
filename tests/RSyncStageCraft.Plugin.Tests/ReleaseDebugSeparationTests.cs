@@ -1057,6 +1057,12 @@ public sealed class ReleaseDebugSeparationTests
         // Only open windows are observed (Dalamud's fade-out stand-in after a close is not a live window).
         var openRead = frame.ToList().FindIndex(drawnWindows, call => call.Type == "Dalamud.Interface.Windowing.Window" && call.Name == "get_IsOpen");
         Assert.True(openRead > drawnWindows && openRead < First(frame, "RSyncStageCraft.Ui.RscWindowTracker", "ObserveBegun"));
+        // Codex's clearance review: the placement is given the gizmo's reach, measured with the camera the target was projected with.
+        var project = Plugin.Sequence(new MethodName(ObjectControlsType, "Project"));
+        Assert.True(First(project, "RSyncStageCraft.Core.Furniture.GizmoCameraMath", "TryProject") <
+            First(project, "RSyncStageCraft.Ui.GizmoScreenExtent", "Radius"));
+        var placeNow = Plugin.Sequence(new MethodName(ObjectControlsType, "PlaceNow"));
+        Assert.True(First(placeNow, ObjectControlsType, "Project") < First(placeNow, "RSyncStageCraft.Ui.ObjectControlsPlacement", "Place"));
 
         // The here rule runs only from the plugin's draw (whether or not a window is open), never from a window's Draw.
         Assert.Equal(new[] { new MethodName(ui, "Draw") },

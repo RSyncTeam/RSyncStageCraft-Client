@@ -294,7 +294,8 @@ public sealed class ObjectControlsTests
 
     private static readonly ScreenRect Viewport = new(Vector2.Zero, new Vector2(1920, 1080));
     private static readonly Vector2 Size = new(390, 470);
-    private static readonly float Clearance = 1080 * ObjectControlsPlacement.GizmoRadiusShare + ObjectControlsPlacement.Margin;
+    /// <summary>Without a measured reach: the widest gizmo RSC draws, facing the camera, at 1920 px wide (123.2 px) plus the margin.</summary>
+    private static readonly float Clearance = ObjectControlsPlacement.Clearance(Viewport);
 
     private static void Near(Vector2 expected, Vector2 actual)
     {
@@ -305,13 +306,127 @@ public sealed class ObjectControlsTests
     [Fact]
     public void ObjectControlsSitsRightOfTheGizmosAreaOrLeftWhenTheRightDoesNotFit()
     {
-        Assert.InRange(ObjectControlsPlacement.Clearance(Viewport), 110.39f, 110.41f);
+        Assert.InRange(Clearance, 1920 * 0.06f + 8 + 24 - 0.01f, 1920 * 0.06f + 8 + 24 + 0.01f);
         Near(new Vector2(500 + Clearance, 500 - 235), ObjectControlsPlacement.Beside(new Vector2(500, 500), Viewport, Size));
         Near(new Vector2(1700 - Clearance - 390, 500 - 235), ObjectControlsPlacement.Beside(new Vector2(1700, 500), Viewport, Size));
 
         // Never over the gizmo's area: the window's nearest edge is the clearance away from the target.
         var right = ScreenRect.Of(ObjectControlsPlacement.Beside(new Vector2(500, 500), Viewport, Size), Size);
         Assert.False(right.Contains(new Vector2(500 + Clearance - 1, 500)));
+    }
+
+    // ---- The gizmo's reach (Codex's static review: ImGuizmo's size scales with the width) ----
+
+    /// <summary>
+    /// A camera looking down -Z at the origin with square pixels: X is across
+    /// the screen, Y up it and Z into it. Orthographic, 20 world units wide.
+    /// </summary>
+    private static GizmoCamera Front(float width, float height, Vector2 position = default) => new(
+        Matrix4x4.CreateLookAt(new Vector3(0, 0, 10), Vector3.Zero, Vector3.UnitY),
+        Matrix4x4.CreateOrthographic(20, 20 * height / width, 0.1f, 100f),
+        true, position, new Vector2(width, height));
+
+    private const int Translate = GizmoScreenExtent.TranslateX | GizmoScreenExtent.TranslateY | GizmoScreenExtent.TranslateZ;
+
+    [Theory]
+    [InlineData(1280, 1024)]
+    [InlineData(1920, 1080)]
+    [InlineData(2560, 1080)]
+    [InlineData(3440, 1440)]
+    [InlineData(5120, 1440)]
+    public void TheGizmosReachFollowsImGuizmosWidthBasedSize(float width, float height)
+    {
+        // A screen-facing screen-factor segment is 5% of the width (0.1 clip units over the 2-unit clip width), whatever the height.
+        var unit = width * 0.05f;
+        var camera = Front(width, height);
+        // Arrows: the tip plus the 12 px hit distance; plane handles: the (0.8, 0.8) corner plus its 1 px outline.
+        var arrows = MathF.Max(unit + 12, unit * 0.8f * MathF.Sqrt(2) + 1);
+        // The vertical-axis ring: 1.2 screen factors, seen edge on here (its X extent), plus the 8 px hit distance.
+        var ring = unit * 1.2f + 8;
+
+        Assert.InRange(GizmoScreenExtent.Radius(camera, Vector3.Zero, Translate)!.Value, arrows - 0.05f, arrows + 0.05f);
+        Assert.InRange(GizmoScreenExtent.Radius(camera, Vector3.Zero, GizmoScreenExtent.RotateY)!.Value, ring - 0.05f, ring + 0.05f);
+        var any = MathF.Max(arrows, ring);
+        Assert.InRange(GizmoScreenExtent.Radius(camera, Vector3.Zero, GizmoScreenExtent.AnyOperation)!.Value, any - 0.05f, any + 0.05f);
+        // The same away from the origin and in a viewport that does not start at the screen's corner.
+        Assert.InRange(GizmoScreenExtent.Radius(Front(width, height, new Vector2(100, 50)), new Vector3(3, -2, 1),
+            GizmoScreenExtent.AnyOperation)!.Value, any - 0.05f, any + 0.05f);
+
+        // Without a camera the same parts facing the camera are assumed, at the viewport's width.
+        Assert.InRange(GizmoScreenExtent.Fallback(width, Translate), arrows - 0.01f, arrows + 0.01f);
+        Assert.InRange(GizmoScreenExtent.Fallback(width, GizmoScreenExtent.AnyOperation), any - 0.01f, any + 0.01f);
+        Assert.InRange(ObjectControlsPlacement.Clearance(ScreenRect.Of(Vector2.Zero, new Vector2(width, height))),
+            any + ObjectControlsPlacement.Margin - 0.01f, any + ObjectControlsPlacement.Margin + 0.01f);
+    }
+
+    [Fact]
+    public void OnAWideScreenObjectControlsClearsTheArrowAndTheRing()
+    {
+        // Codex's case: 2560 x 1080, where a height-based 8% plus the margin allowed 110.4 px.
+        var viewport = ScreenRect.Of(Vector2.Zero, new Vector2(2560, 1080));
+        var camera = Front(2560, 1080);
+        var radius = GizmoScreenExtent.Radius(camera, Vector3.Zero, GizmoScreenExtent.AnyOperation);
+        Assert.NotNull(radius);
+        Assert.True(GizmoCameraMath.TryProject(camera, Vector3.Zero, out var point));
+        Near(new Vector2(1280, 540), point);
+        // The horizontal arrow reaches 128 px (plus its 12 px hit area); the ring 153.6 px (plus 8).
+        Assert.True(radius >= 128 + 12 && radius >= 153.6f + 8, $"{radius}");
+
+        var right = ScreenRect.Of(ObjectControlsPlacement.Beside(point, viewport, Size, radius), Size);
+        Assert.True(right.Min.X >= point.X + radius + ObjectControlsPlacement.Margin - 0.01f);
+        // Where the right does not fit: left of the gizmo, by the same reach.
+        var edge = new Vector2(2300, 540);
+        var left = ScreenRect.Of(ObjectControlsPlacement.Beside(edge, viewport, Size, radius), Size);
+        Assert.True(left.Max.X <= edge.X - radius - ObjectControlsPlacement.Margin + 0.01f);
+
+        // The placement uses the measured reach; without one, the width-based reach (never the old height-based 110.4).
+        var placement = new ObjectControlsPlacement();
+        placement.Follow(Chair);
+        Near(new Vector2(1280 + radius!.Value + 24, 540 - 235), placement.Place(point, true, viewport, Size, held: false, radius));
+        Assert.True(ObjectControlsPlacement.Clearance(viewport) >= 153.6f + 8 + 24);
+    }
+
+    [Fact]
+    public void APerspectiveCameraDrawsTheNearerPartsLargerAndTheReachMeasuresThem()
+    {
+        // Looking down at the target from above and in front: the ring's near side is nearer the camera than the target.
+        var camera = new GizmoCamera(
+            Matrix4x4.CreateLookAt(new Vector3(0, 1.5f, 3), Vector3.Zero, Vector3.UnitY),
+            Matrix4x4.CreatePerspectiveFieldOfView(1f, 2560f / 1080f, 0.1f, 100f),
+            false, Vector2.Zero, new Vector2(2560, 1080));
+        var radius = GizmoScreenExtent.Radius(camera, Vector3.Zero, GizmoScreenExtent.AnyOperation);
+        Assert.NotNull(radius);
+        var facing = GizmoScreenExtent.Fallback(2560, GizmoScreenExtent.AnyOperation);
+        Assert.InRange(radius!.Value, facing + 0.5f, facing * 1.1f);
+    }
+
+    [Fact]
+    public void WithoutAReachInFrontOfTheCameraTheWidthBasedReachIsUsed()
+    {
+        var camera = Front(2560, 1080);
+        var perspective = camera with { Projection = Matrix4x4.CreatePerspectiveFieldOfView(1f, 2560f / 1080f, 0.1f, 100f), Orthographic = false };
+        // Behind the camera, or not a point: no reach.
+        Assert.Null(GizmoScreenExtent.Radius(perspective, new Vector3(0, 0, 20), GizmoScreenExtent.AnyOperation));
+        Assert.Null(GizmoScreenExtent.Radius(camera, new Vector3(float.NaN, 0, 0), GizmoScreenExtent.AnyOperation));
+        Assert.Null(GizmoScreenExtent.Radius(camera with { ViewportSize = new Vector2(0, 1080) }, Vector3.Zero, GizmoScreenExtent.AnyOperation));
+
+        var viewport = ScreenRect.Of(Vector2.Zero, new Vector2(2560, 1080));
+        var wide = GizmoScreenExtent.Fallback(2560, GizmoScreenExtent.AnyOperation) + ObjectControlsPlacement.Margin;
+        Assert.Equal(wide, ObjectControlsPlacement.Clearance(viewport, null));
+        Assert.Equal(wide, ObjectControlsPlacement.Clearance(viewport, float.NaN));
+        Assert.Equal(wide, ObjectControlsPlacement.Clearance(viewport, 0f));
+        Assert.Equal(150f + ObjectControlsPlacement.Margin, ObjectControlsPlacement.Clearance(viewport, 150f));
+    }
+
+    [Fact]
+    public void TheRingPointsFollowImGuizmosAxisOrder()
+    {
+        // axisPos = (cos, sin, 0) with its components taken from the axis index: ROTATE_Z (0) in XY, ROTATE_Y (1) in XZ, ROTATE_X (2) in YZ.
+        Assert.Equal(new Vector3(0.6f, 0.8f, 0), GizmoScreenExtent.RingPoint(0, 0.6f, 0.8f));
+        Assert.Equal(new Vector3(0.8f, 0, 0.6f), GizmoScreenExtent.RingPoint(1, 0.6f, 0.8f));
+        Assert.Equal(new Vector3(0, 0.6f, 0.8f), GizmoScreenExtent.RingPoint(2, 0.6f, 0.8f));
+        Assert.Equal(GizmoScreenExtent.RotateZ >> 1, GizmoScreenExtent.RotateY);
+        Assert.Equal(GizmoScreenExtent.RotateZ >> 2, GizmoScreenExtent.RotateX);
     }
 
     [Fact]

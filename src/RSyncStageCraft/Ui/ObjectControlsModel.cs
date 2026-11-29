@@ -22,7 +22,8 @@ internal readonly record struct ScreenRect(Vector2 Min, Vector2 Max)
 /// <summary>
 /// OC (design r2, 3.3): where Object controls is placed each frame, as plain
 /// values. Beside its target's projected screen point and outside the
-/// gizmo's screen area (a radius from the target plus a margin), clamped to
+/// gizmo's screen area (its reach from the target, measured with ImGuizmo's
+/// own projection by <see cref="GizmoScreenExtent"/>, plus a margin), clamped to
 /// the viewport; at the nearest viewport edge when the target is off screen
 /// or behind the camera (<see cref="OffScreen"/>); where it was when the
 /// camera is unavailable. It holds its last position while it is hovered, one
@@ -35,13 +36,6 @@ internal sealed class ObjectControlsPlacement
 {
     /// <summary>Space kept between the gizmo's area and the window.</summary>
     internal const float Margin = 24f;
-
-    /// <summary>
-    /// The gizmo's screen radius as a share of the viewport's height: the
-    /// gizmo is drawn at a fixed share of the clip space (ImGuizmo's default
-    /// size), so this bounds its arrows and ring from the target point.
-    /// </summary>
-    internal const float GizmoRadiusShare = 0.08f;
 
     /// <summary>A window that ends a drag within this distance of where it started was only clicked.</summary>
     internal const float ClickTolerance = 0.5f;
@@ -76,16 +70,27 @@ internal sealed class ObjectControlsPlacement
         OffScreen = false;
     }
 
-    /// <summary>The gizmo's screen radius plus the margin, for a viewport.</summary>
-    internal static float Clearance(ScreenRect viewport) => viewport.Size.Y * GizmoRadiusShare + Margin;
+    /// <summary>
+    /// The gizmo's reach plus the margin. <paramref name="gizmoRadius"/> is
+    /// the reach measured for this frame's camera and target
+    /// (<see cref="GizmoScreenExtent.Radius"/>); without one, the reach of
+    /// the widest gizmo RSC draws, facing the camera, at the viewport's width
+    /// (ImGuizmo's default size scales with the width, not the height).
+    /// </summary>
+    internal static float Clearance(ScreenRect viewport, float? gizmoRadius = null) =>
+        (gizmoRadius is { } radius && float.IsFinite(radius) && radius > 0
+            ? radius
+            : GizmoScreenExtent.Fallback(viewport.Size.X, GizmoScreenExtent.AnyOperation)) + Margin;
 
     /// <summary>
     /// This frame's position. <paramref name="targetScreen"/> is the target's
     /// projected point (null when it is behind the camera or cannot be
     /// projected); <paramref name="held"/> is true while the window is
-    /// hovered, one of its items is active or one of its popups is open.
+    /// hovered, one of its items is active or one of its popups is open;
+    /// <paramref name="gizmoRadius"/> is the gizmo's measured reach, if any.
     /// </summary>
-    internal Vector2 Place(Vector2? targetScreen, bool cameraReady, ScreenRect viewport, Vector2 size, bool held)
+    internal Vector2 Place(Vector2? targetScreen, bool cameraReady, ScreenRect viewport, Vector2 size, bool held,
+        float? gizmoRadius = null)
     {
         if (held && last is { } kept)
             return kept;
@@ -96,13 +101,13 @@ internal sealed class ObjectControlsPlacement
         if (targetScreen is { } point && viewport.Contains(point))
         {
             OffScreen = false;
-            position = offset is { } own ? point + own : Beside(point, viewport, size);
+            position = offset is { } own ? point + own : Beside(point, viewport, size, gizmoRadius);
         }
         else
         {
             OffScreen = true;
             position = targetScreen is { } outside
-                ? Beside(viewport.ClampPoint(outside), viewport, size)
+                ? Beside(viewport.ClampPoint(outside), viewport, size, gizmoRadius)
                 : NearestEdge(last ?? new Vector2(viewport.Max.X, viewport.Center.Y - size.Y / 2), viewport, size);
         }
         position = Clamp(position, viewport, size);
@@ -111,9 +116,9 @@ internal sealed class ObjectControlsPlacement
     }
 
     /// <summary>Right of the gizmo's area, or left of it when the right does not fit; vertically centred on the target.</summary>
-    internal static Vector2 Beside(Vector2 point, ScreenRect viewport, Vector2 size)
+    internal static Vector2 Beside(Vector2 point, ScreenRect viewport, Vector2 size, float? gizmoRadius = null)
     {
-        var clearance = Clearance(viewport);
+        var clearance = Clearance(viewport, gizmoRadius);
         var x = point.X + clearance;
         if (x + size.X > viewport.Max.X)
             x = point.X - clearance - size.X;
