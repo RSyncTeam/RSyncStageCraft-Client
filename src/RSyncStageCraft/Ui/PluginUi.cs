@@ -183,6 +183,10 @@ internal sealed class PluginUi : IDisposable
         }
         // 6. The main window if it is open, then Object controls.
         windows.Draw();
+        // 7. Codex's candidate review, finding 2: a window Dalamud began but did not draw (collapsed) is kept as its
+        // title bar for the next frame's claim.
+        windowTracker.ObserveBegun(RscWindowTracker.Main, ImGuiWindowState.BegunThisFrame(mainWindow.WindowName));
+        windowTracker.ObserveBegun(RscWindowTracker.ObjectControls, ImGuiWindowState.BegunThisFrame(objectControls.WindowName));
     }
 
     /// <summary>
@@ -201,8 +205,9 @@ internal sealed class PluginUi : IDisposable
         if (!ImGuiWindowState.Pressed())
             return false;
         var handles = windowTracker.LastHandles;
-        // A window opened through Dalamud's menu can appear a frame after IsOpen is set; a collapsed one is never
-        // drawn, so only the first frames of an opening claim the whole viewport.
+        // A window opened through Dalamud's menu can appear a frame after IsOpen is set, so the first frames of an
+        // opening claim the whole viewport; a collapsed one is recorded as its title bar after the windows, so it
+        // claims that rectangle afterwards, never the whole viewport.
         var firstFrame = GizmoInputClaim.Opening(mainOpenFrames, windowTracker.DrawnLast(RscWindowTracker.Main)) ||
             GizmoInputClaim.Opening(objectControlsOpenFrames, windowTracker.DrawnLast(RscWindowTracker.ObjectControls));
         return GizmoInputClaim.Claimed(new GizmoClaimInputs(

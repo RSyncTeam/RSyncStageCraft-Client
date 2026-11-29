@@ -1041,6 +1041,16 @@ public sealed class ReleaseDebugSeparationTests
         Assert.Equal(new[] { new MethodName("RSyncStageCraft.Ui.DalamudGizmoNative", "EnableInput") },
             Plugin.ReferenceCallers(target => target.Type == "Dalamud.Bindings.ImGuizmo.ImGuizmo" && target.Name == "Enable").ToArray());
 
+        // Codex's candidate review: the hold reads this frame's observations (never Dalamud's last-frame IsHovered), and
+        // the windows ImGui began but did not draw (collapsed) are recorded after the windows.
+        var held = Plugin.Sequence(new MethodName(ObjectControlsType, "Held"));
+        First(held, "RSyncStageCraft.Ui.ObjectControlsHold", "Held");
+        First(held, "RSyncStageCraft.Ui.ImGuiWindowState", "Mouse");
+        Assert.DoesNotContain(held, call => call.Name == "get_IsHovered");
+        var drawnWindows = First(frame, "Dalamud.Interface.Windowing.WindowSystem", "Draw");
+        Assert.True(drawnWindows < First(frame, "RSyncStageCraft.Ui.RscWindowTracker", "ObserveBegun"));
+        Assert.True(drawnWindows < First(frame, "RSyncStageCraft.Ui.ImGuiWindowState", "BegunThisFrame"));
+
         // The here rule runs only from the plugin's draw (whether or not a window is open), never from a window's Draw.
         Assert.Equal(new[] { new MethodName(ui, "Draw") },
             Plugin.Callers(target => target.Type == SelectionCoordinatorType && target.Name == "ObserveHere").ToArray());

@@ -45,6 +45,19 @@ internal static unsafe class ImGuiWindowState
         return false;
     }
 
+    /// <summary>
+    /// Codex's candidate review, finding 2: the ImGui window of this name if
+    /// it was begun this frame (collapsed included), with its position and
+    /// current size (a collapsed window's is its title bar); otherwise null.
+    /// </summary>
+    internal static (nint Handle, Vector2 Position, Vector2 Size)? BegunThisFrame(string name)
+    {
+        var window = ImGuiP.FindWindowByName(name);
+        if (window.IsNull || window.LastFrameActive != ImGui.GetFrameCount())
+            return null;
+        return ((nint)window.Handle, window.Pos, window.Size);
+    }
+
     /// <summary>Whether ImGui's moving window is this window (the player drags it by its title or background).</summary>
     internal static bool Moving(nint window)
     {

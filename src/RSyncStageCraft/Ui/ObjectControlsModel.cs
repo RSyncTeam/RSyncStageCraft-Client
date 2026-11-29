@@ -165,6 +165,21 @@ internal sealed class ObjectControlsPlacement
 }
 
 /// <summary>
+/// OC (Codex's candidate review, finding 1): whether Object controls holds
+/// its position this frame, from this frame's observations only: the pointer
+/// over the rectangle the player sees now (last frame's, with the claim's
+/// margin) or ImGui's hovered window being it (computed this frame), one of
+/// its items active, or one of its popups open. Dalamud's <c>IsHovered</c> is
+/// last frame's and is not used: a pointer that enters while the target or
+/// the camera moves would otherwise see the window move away under its click.
+/// </summary>
+internal static class ObjectControlsHold
+{
+    internal static bool Held(Vector2 mouse, ScreenRect? shown, bool hoveredNow, bool itemActive, bool popupOpen) =>
+        hoveredNow || itemActive || popupOpen || (shown is { } rect && rect.Expand(GizmoInputClaim.Margin).Contains(mouse));
+}
+
+/// <summary>
 /// OC (design r2, 3.3, Codex finding 1): one frame's inputs to the input
 /// claim, read before the overlays. Every rectangle is from RSC's own
 /// windows in the <c>WindowSystem</c>; the full-viewport gizmo overlays and
@@ -233,7 +248,11 @@ internal static class GizmoInputClaim
 /// <summary>
 /// OC: the rectangles and ImGui window handles RSC's <c>WindowSystem</c>
 /// windows were drawn with, kept for the next frame's claim and placement.
-/// Each window records itself from its own <c>Draw</c>.
+/// Each window records itself from its own <c>Draw</c>. Codex's candidate
+/// review, finding 2: Dalamud skips <c>Draw</c> for a collapsed window, so
+/// after the windows the plugin also records each window ImGui began this
+/// frame and that did not record itself (<see cref="ObserveBegun"/>): a
+/// collapsed window is kept as its title bar, never as the whole viewport.
 /// </summary>
 internal sealed class RscWindowTracker
 {
@@ -252,6 +271,22 @@ internal sealed class RscWindowTracker
 
     internal void Record(string window, nint handle, Vector2 position, Vector2 size) =>
         current[window] = (handle, ScreenRect.Of(position, size));
+
+    /// <summary>Whether the window recorded itself this frame (from its <c>Draw</c>).</summary>
+    internal bool RecordedNow(string window) => current.ContainsKey(window);
+
+    /// <summary>
+    /// After the windows were drawn: a window ImGui began this frame
+    /// (<paramref name="begun"/>: its handle, position and current size, which
+    /// for a collapsed window is its title bar) is recorded if its <c>Draw</c>
+    /// did not run. A window that recorded itself, or was not begun, is left as it is.
+    /// </summary>
+    internal void ObserveBegun(string window, (nint Handle, Vector2 Position, Vector2 Size)? begun)
+    {
+        if (begun is not { } seen || seen.Handle == 0 || RecordedNow(window))
+            return;
+        Record(window, seen.Handle, seen.Position, seen.Size);
+    }
 
     internal bool DrawnLast(string window) => last.ContainsKey(window);
 

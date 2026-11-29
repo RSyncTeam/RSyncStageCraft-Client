@@ -328,14 +328,19 @@ internal sealed class ObjectControlsWindow : Window
     private Vector2 PlacementSize() =>
         windows.LastRect(RscWindowTracker.ObjectControls) is { } rect ? rect.Size : FirstSize * ImGuiHelpers.GlobalScale;
 
-    /// <summary>Hovered (Dalamud's test, last frame), an item of it active, or one of its popups open.</summary>
+    /// <summary>
+    /// This frame's hold (Codex's candidate review, finding 1): the pointer
+    /// over the rectangle shown now or ImGui's hovered window being it, an
+    /// item of it active, or one of its popups open (<see cref="ObjectControlsHold"/>).
+    /// </summary>
     private bool Held()
     {
         var handle = windows.LastHandle(RscWindowTracker.ObjectControls);
         if (handle == 0)
             return false;
         nint[] own = [handle];
-        return IsHovered || ImGuiWindowState.ItemActive(own) || ImGuiWindowState.PopupOpen(own);
+        return ObjectControlsHold.Held(ImGuiWindowState.Mouse(), windows.LastRect(RscWindowTracker.ObjectControls),
+            ImGuiWindowState.Hovered(own), ImGuiWindowState.ItemActive(own), ImGuiWindowState.PopupOpen(own));
     }
 
     /// <summary>The target's projected point, once per frame and target, with the gizmo overlay's own camera read.</summary>

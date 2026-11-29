@@ -519,6 +519,90 @@ public sealed class ObjectControlsTests
         Assert.Empty(tracker.LastHandles);
     }
 
+    [Fact]
+    public void APointerEnteringWhileTheTargetMovesHoldsObjectControlsUnderItsClick()
+    {
+        // Codex's candidate review, finding 1: the hold is this frame's observation, not Dalamud's last-frame IsHovered.
+        var placement = new ObjectControlsPlacement();
+        placement.Follow(Chair);
+        var shown = ScreenRect.Of(placement.Place(new Vector2(500, 500), true, Viewport, Size, held: false), Size);
+
+        // Next frame: the target moved and the pointer has just entered the window (last frame it was elsewhere, so
+        // last frame's hover was false and ImGui's hovered window may not be it yet). The press lands this frame.
+        var mouse = shown.Min + new Vector2(20, 20);
+        var held = ObjectControlsHold.Held(mouse, shown, hoveredNow: false, itemActive: false, popupOpen: false);
+        Assert.True(held);
+        var now = ScreenRect.Of(placement.Place(new Vector2(900, 300), true, Viewport, Size, held), Size);
+
+        // The window stays where the player sees it, and the press inside it is claimed (no gizmo drag starts).
+        Assert.Equal(shown, now);
+        Assert.True(GizmoInputClaim.Claimed(Inputs(mouse: mouse, now: now, last: shown)));
+
+        // Without the hold the window would have moved away from under the click.
+        var unheld = new ObjectControlsPlacement();
+        unheld.Follow(Chair);
+        unheld.Place(new Vector2(500, 500), true, Viewport, Size, held: false);
+        Assert.False(ScreenRect.Of(unheld.Place(new Vector2(900, 300), true, Viewport, Size, held: false), Size).Contains(mouse));
+    }
+
+    [Fact]
+    public void ThisFramesHoverActiveItemOrPopupHoldsAndAPointerBeyondTheMarginDoesNot()
+    {
+        var shown = Controls;
+        var outside = shown.Max + new Vector2(GizmoInputClaim.Margin + 1);
+        Assert.True(ObjectControlsHold.Held(shown.Max + new Vector2(GizmoInputClaim.Margin - 1), shown, false, false, false));
+        Assert.False(ObjectControlsHold.Held(outside, shown, false, false, false));
+        Assert.True(ObjectControlsHold.Held(outside, shown, hoveredNow: true, false, false));
+        Assert.True(ObjectControlsHold.Held(outside, shown, false, itemActive: true, false));
+        Assert.True(ObjectControlsHold.Held(outside, shown, false, false, popupOpen: true));
+        // Not drawn yet (first frame of an opening): nothing to hold.
+        Assert.False(ObjectControlsHold.Held(outside, null, false, false, false));
+    }
+
+    [Fact]
+    public void ACollapsedMainWindowClaimsItsTitleBarAndNotTheWholeViewport()
+    {
+        // Codex's candidate review, finding 2: Dalamud skips Draw for a collapsed window; the plugin records the window
+        // ImGui began, at its current (title-bar) size, after the windows.
+        var titleBar = new ScreenRect(new Vector2(50, 50), new Vector2(450, 72));
+        var tracker = new RscWindowTracker();
+        for (var frame = 1; frame <= GizmoInputClaim.OpeningFrames + 3; frame++)
+        {
+            tracker.BeginFrame();
+            // The opening frames claim the viewport only while the window was not seen last frame.
+            var opening = GizmoInputClaim.Opening(frame, tracker.DrawnLast(RscWindowTracker.Main));
+            Assert.Equal(frame == 1, opening);
+            if (frame > 1)
+            {
+                Assert.Equal(titleBar, tracker.LastRect(RscWindowTracker.Main));
+                var others = tracker.LastRectsExcept(RscWindowTracker.ObjectControls).ToArray();
+                Assert.True(GizmoInputClaim.Claimed(Inputs(mouse: titleBar.Center, others: others)));
+                Assert.False(GizmoInputClaim.Claimed(Inputs(mouse: new Vector2(1500, 900), others: others)));
+                Assert.Equal<nint>([21], tracker.LastHandles);
+            }
+            // Collapsed: no Draw, so no Record; the after-windows observation keeps it.
+            tracker.ObserveBegun(RscWindowTracker.Main, ((nint)21, titleBar.Min, titleBar.Size));
+        }
+    }
+
+    [Fact]
+    public void TheAfterWindowsObservationNeverOverridesADrawnWindowOrKeepsAClosedOne()
+    {
+        var tracker = new RscWindowTracker();
+        tracker.BeginFrame();
+        tracker.Record(RscWindowTracker.Main, 11, MainWindow.Min, MainWindow.Size);
+        tracker.ObserveBegun(RscWindowTracker.Main, ((nint)99, Vector2.Zero, new Vector2(10, 10)));
+        // Not begun this frame (closed) or no handle: nothing is recorded.
+        tracker.ObserveBegun(RscWindowTracker.ObjectControls, null);
+        tracker.ObserveBegun("other", ((nint)0, Vector2.Zero, new Vector2(10, 10)));
+
+        tracker.BeginFrame();
+        Assert.Equal(MainWindow, tracker.LastRect(RscWindowTracker.Main));
+        Assert.Equal((nint)11, tracker.LastHandle(RscWindowTracker.Main));
+        Assert.False(tracker.DrawnLast(RscWindowTracker.ObjectControls));
+        Assert.False(tracker.DrawnLast("other"));
+    }
+
     // ---- The five-row lists -----------------------------------------------
 
     [Fact]
