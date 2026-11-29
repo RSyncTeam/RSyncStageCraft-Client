@@ -17,7 +17,12 @@ namespace RSyncStageCraft.Ui;
 /// </summary>
 internal static class GizmoScreenExtent
 {
-    /// <summary>ImGuizmo's <c>mGizmoSizeClipSpace</c>; RSC never calls <c>SetGizmoSizeClipSpace</c>.</summary>
+    /// <summary>
+    /// ImGuizmo's default <c>mGizmoSizeClipSpace</c>. RSC never calls
+    /// <c>SetGizmoSizeClipSpace</c>; ImGuizmo's context is shared with other
+    /// plugins and has no getter for it, so another plugin's size is an
+    /// assumption this cannot check.
+    /// </summary>
     internal const float SizeClipSpace = 0.1f;
 
     /// <summary>A screen-facing screen-factor segment as a share of the viewport's width (half of the 2-unit clip width).</summary>
@@ -35,8 +40,8 @@ internal static class GizmoScreenExtent
     /// </summary>
     internal const float AxisMargin = 12f;
 
-    /// <summary>Past a plane handle's corner: its hit area is the quad itself, outlined 1 px wide.</summary>
-    internal const float PlaneMargin = 1f;
+    /// <summary>Past a plane handle's corner: its hit area is the quad itself, outlined 1 px wide (with ImGui's anti-aliased fringe).</summary>
+    internal const float PlaneMargin = 2f;
 
     /// <summary>Past the ring: the hit test takes the pointer within 8 px of it, beyond its 2 px line.</summary>
     internal const float RingMargin = 8f;

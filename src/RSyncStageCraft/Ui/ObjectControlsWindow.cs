@@ -348,7 +348,8 @@ internal sealed class ObjectControlsWindow : Window
     /// <summary>
     /// The target's projected point and the gizmo's reach around it
     /// (<see cref="GizmoScreenExtent.Radius"/>, for the widest operation RSC
-    /// draws), once per frame and target, with the gizmo overlay's own camera read.
+    /// draws: a light, which only moves, gets the ring's clearance too), once
+    /// per frame and target, with the gizmo overlay's own camera read.
     /// </summary>
     private (Vector2? Screen, bool Ready, ScreenRect Viewport, float? Radius) Project(RscObjectId target)
     {

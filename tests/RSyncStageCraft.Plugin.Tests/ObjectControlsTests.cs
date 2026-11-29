@@ -329,18 +329,18 @@ public sealed class ObjectControlsTests
     private const int Translate = GizmoScreenExtent.TranslateX | GizmoScreenExtent.TranslateY | GizmoScreenExtent.TranslateZ;
 
     [Theory]
-    [InlineData(1280, 1024)]
-    [InlineData(1920, 1080)]
-    [InlineData(2560, 1080)]
-    [InlineData(3440, 1440)]
-    [InlineData(5120, 1440)]
+    [InlineData(1280f, 1024f)]
+    [InlineData(1920f, 1080f)]
+    [InlineData(2560f, 1080f)]
+    [InlineData(3440f, 1440f)]
+    [InlineData(5120f, 1440f)]
     public void TheGizmosReachFollowsImGuizmosWidthBasedSize(float width, float height)
     {
         // A screen-facing screen-factor segment is 5% of the width (0.1 clip units over the 2-unit clip width), whatever the height.
         var unit = width * 0.05f;
         var camera = Front(width, height);
-        // Arrows: the tip plus the 12 px hit distance; plane handles: the (0.8, 0.8) corner plus its 1 px outline.
-        var arrows = MathF.Max(unit + 12, unit * 0.8f * MathF.Sqrt(2) + 1);
+        // Arrows: the tip plus the 12 px hit distance; plane handles: the (0.8, 0.8) corner plus its outline and fringe (2 px).
+        var arrows = MathF.Max(unit + 12, unit * 0.8f * MathF.Sqrt(2) + 2);
         // The vertical-axis ring: 1.2 screen factors, seen edge on here (its X extent), plus the 8 px hit distance.
         var ring = unit * 1.2f + 8;
 
@@ -370,7 +370,8 @@ public sealed class ObjectControlsTests
         Assert.True(GizmoCameraMath.TryProject(camera, Vector3.Zero, out var point));
         Near(new Vector2(1280, 540), point);
         // The horizontal arrow reaches 128 px (plus its 12 px hit area); the ring 153.6 px (plus 8).
-        Assert.True(radius >= 128 + 12 && radius >= 153.6f + 8, $"{radius}");
+        // (Float rounding puts the ring at 161.59998, so the bound allows 0.01 px.)
+        Assert.True(radius >= 128 + 12 && radius >= 153.6f + 8 - 0.01f, $"{radius}");
 
         var right = ScreenRect.Of(ObjectControlsPlacement.Beside(point, viewport, Size, radius), Size);
         Assert.True(right.Min.X >= point.X + radius + ObjectControlsPlacement.Margin - 0.01f);
@@ -383,7 +384,7 @@ public sealed class ObjectControlsTests
         var placement = new ObjectControlsPlacement();
         placement.Follow(Chair);
         Near(new Vector2(1280 + radius!.Value + 24, 540 - 235), placement.Place(point, true, viewport, Size, held: false, radius));
-        Assert.True(ObjectControlsPlacement.Clearance(viewport) >= 153.6f + 8 + 24);
+        Assert.True(ObjectControlsPlacement.Clearance(viewport) >= 153.6f + 8 + 24 - 0.01f);
     }
 
     [Fact]
@@ -415,6 +416,8 @@ public sealed class ObjectControlsTests
         Assert.Equal(wide, ObjectControlsPlacement.Clearance(viewport, null));
         Assert.Equal(wide, ObjectControlsPlacement.Clearance(viewport, float.NaN));
         Assert.Equal(wide, ObjectControlsPlacement.Clearance(viewport, 0f));
+        Assert.Equal(wide, ObjectControlsPlacement.Clearance(viewport, float.PositiveInfinity));
+        Assert.Equal(wide, ObjectControlsPlacement.Clearance(viewport, -5f));
         Assert.Equal(150f + ObjectControlsPlacement.Margin, ObjectControlsPlacement.Clearance(viewport, 150f));
     }
 
