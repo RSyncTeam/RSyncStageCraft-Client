@@ -114,8 +114,10 @@ public static class HumanLookCatalogue
     /// existing bundle that is the owner's and unnamed gets only the name;
     /// any other identical existing bundle is left exactly as it is.
     /// </summary>
+    /// <para>TP: <paramref name="progress"/> (optional, display only) is told U2 to U4 from the transfer's own phases and file reports.</para>
     public static async Task<HumanLookUploadOutcome> UploadAsync(HumanSharedPackage package, string label, RscUserId self,
-        HumanCatalogueStore store, AppearanceBlobCache cache, AppearanceTransferClient transfer, CancellationToken cancellationToken)
+        HumanCatalogueStore store, AppearanceBlobCache cache, AppearanceTransferClient transfer, CancellationToken cancellationToken,
+        Action<HumanLookUploadProgress>? progress = null)
     {
         ArgumentNullException.ThrowIfNull(package);
         ArgumentNullException.ThrowIfNull(store);
@@ -148,8 +150,24 @@ public static class HumanLookCatalogue
                 if (ContentHash.TryParse(hold.Hash, out var hash))
                     sources[hash] = hold.FilePath;
             }
+            var total = package.Manifest.Blobs.Count;
             upload = await transfer.UploadBundleAsync(package.Manifest, sources, cancellationToken: cancellationToken,
-                phase: phase => reached = phase, missing: count => missing = count).ConfigureAwait(false);
+                phase: phase =>
+                {
+                    // The phase is recorded first and exactly as before: CommitMayHaveHappened reads it.
+                    reached = phase;
+                    AppearanceProgress.Report(progress, new HumanLookUploadProgress(phase switch
+                    {
+                        AppearanceUploadPhase.CheckingServer => HumanLookUploadStage.CheckingServer,
+                        AppearanceUploadPhase.UploadingFiles => HumanLookUploadStage.UploadingFiles,
+                        _ => HumanLookUploadStage.Finishing,
+                    }, total, missing));
+                },
+                missing: count => missing = count,
+                progress: progress is null
+                    ? null
+                    : file => AppearanceProgress.Report(progress,
+                        new HumanLookUploadProgress(HumanLookUploadStage.UploadingFiles, total, missing, file))).ConfigureAwait(false);
         }
         finally
         {
@@ -312,8 +330,10 @@ public static class HumanLookUploadPublish
             AppearanceTransferStatus.NotFound or AppearanceTransferStatus.Forbidden or AppearanceTransferStatus.Refused or
             AppearanceTransferStatus.StillReferenced or AppearanceTransferStatus.InvalidMetadata or AppearanceTransferStatus.ServerBusy;
 
+    /// <para>TP: <paramref name="progress"/> (optional, display only) is told U5a, U5b and U6 at the existing steps; no request is added, reordered or retried.</para>
     public static async Task<HumanLookUploadPublishOutcome> RunAsync(Func<CancellationToken, Task<HumanLookUploadOutcome>> upload, RscUserId self,
-        AppearanceTransferClient transfer, HumanLookSelection selection, Func<bool> current, CancellationToken cancellationToken)
+        AppearanceTransferClient transfer, HumanLookSelection selection, Func<bool> current, CancellationToken cancellationToken,
+        Action<HumanLookUploadProgress>? progress = null)
     {
         ArgumentNullException.ThrowIfNull(upload);
         ArgumentNullException.ThrowIfNull(transfer);
@@ -329,6 +349,7 @@ public static class HumanLookUploadPublish
         if (!current())
             return Obsolete(id, false, $"bundle {shortId} was uploaded, but the connection or account changed, so it was not published or chosen.");
         // The bundle's owner and publication state, read now: only the signed-in account's own bundle is published.
+        AppearanceProgress.Report(progress, new HumanLookUploadProgress(HumanLookUploadStage.CheckingOwnership));
         var list = await transfer.ListBundlesAsync(cancellationToken).ConfigureAwait(false);
         if (!list.Result.Succeeded)
             return new(HumanLookUploadPublishStatus.NotPublished, id, false,
@@ -344,6 +365,7 @@ public static class HumanLookUploadPublish
             if (!current())
                 return Obsolete(id, false, $"bundle {shortId} was uploaded, but the connection or account changed, so it was not published or chosen.");
             sent = true;
+            AppearanceProgress.Report(progress, new HumanLookUploadProgress(HumanLookUploadStage.Publishing));
             var published = await HumanLookCatalogue.PublishAsync(transfer, id, cancellationToken).ConfigureAwait(false);
             if (!published.Succeeded)
                 return PublishDefinitelyRefused(published.Status)
@@ -355,6 +377,7 @@ public static class HumanLookUploadPublish
                         "It was not chosen for Actors; nothing is retried or undone. Press Refresh in My appearances to see its state.");
         }
         var state = sent ? "published" : "already published";
+        AppearanceProgress.Report(progress, new HumanLookUploadProgress(HumanLookUploadStage.Refreshing, AlreadyPublished: !sent));
         // The existing reload and selection path: a newer load (or another account's) is never replaced by this one.
         var ticket = selection.BeginLoad();
         var (loadResult, rows) = await HumanLookCatalogue.LoadAsync(transfer, self, cancellationToken).ConfigureAwait(false);

@@ -891,6 +891,118 @@ public sealed class HumanActorsIntegrationTests : IDisposable
         Assert.Null(selection.Chosen(PlayerA));
     }
 
+    // ---- TP: the Upload & Publish stages (U1 to U6); Ready is only the outcome ----
+
+    private static Task<HumanLookUploadPublishOutcome> UploadPublishStaged(Owner owner, HumanLookSelection selection, List<HumanLookUploadProgress> stages) =>
+        HumanLookUploadPublish.RunAsync(
+            token => HumanLookCatalogue.UploadAsync(owner.Package, HumanCatalogueFixture.Label, PlayerA, owner.Store, owner.Cache, owner.Transfer, token,
+                stage => { lock (stages) stages.Add(stage); }),
+            PlayerA, owner.Transfer, selection, () => true, CancellationToken.None, stage => { lock (stages) stages.Add(stage); });
+
+    private static List<HumanLookUploadStage> Order(List<HumanLookUploadProgress> stages)
+    {
+        var order = new List<HumanLookUploadStage>();
+        foreach (var stage in stages.Select(progress => progress.Stage))
+        {
+            if (order.Count == 0 || order[^1] != stage)
+                order.Add(stage);
+        }
+        return order;
+    }
+
+    [Fact]
+    public async Task UploadAndPublishReportsEachStageInOrderAndNoneSaysReady()
+    {
+        var service = new FakeAppearanceService { AcceptHumanPackages = true };
+        using var owner = NewOwner(service);
+        var stages = new List<HumanLookUploadProgress>();
+
+        var outcome = await UploadPublishStaged(owner, new HumanLookSelection(), stages);
+
+        Assert.Equal(HumanLookUploadPublishStatus.Ready, outcome.Status);
+        Assert.Equal(
+            new[]
+            {
+                HumanLookUploadStage.CheckingServer, HumanLookUploadStage.UploadingFiles, HumanLookUploadStage.Finishing,
+                HumanLookUploadStage.CheckingOwnership, HumanLookUploadStage.Publishing, HumanLookUploadStage.Refreshing,
+            },
+            Order(stages));
+        Assert.All(stages, stage => Assert.DoesNotContain("Ready", stage.Text, StringComparison.Ordinal));
+        var uploading = stages.Where(stage => stage.Stage == HumanLookUploadStage.UploadingFiles && stage.File is not null).ToList();
+        Assert.NotEmpty(uploading);
+        Assert.All(uploading, stage =>
+        {
+            Assert.Equal(owner.Package.Manifest.Blobs.Count, stage.Total);
+            Assert.InRange(stage.FileFraction ?? 0, 0, 1);
+        });
+        Assert.False(stages.Single(stage => stage.Stage == HumanLookUploadStage.Refreshing).AlreadyPublished);
+    }
+
+    [Fact]
+    public async Task NothingMissingSkipsTheFileStagesAndAnAlreadyPublishedLookSendsNoPublication()
+    {
+        var service = new FakeAppearanceService { AcceptHumanPackages = true };
+        using var owner = NewOwner(service);
+        Assert.Equal(HumanLookUploadStatus.Uploaded, (await Upload(owner)).Status);
+        Assert.True((await HumanLookCatalogue.PublishAsync(owner.Transfer, owner.Package.Manifest.BundleId, CancellationToken.None)).Succeeded);
+        var stages = new List<HumanLookUploadProgress>();
+
+        var outcome = await UploadPublishStaged(owner, new HumanLookSelection(), stages);
+
+        Assert.Equal(HumanLookUploadPublishStatus.Ready, outcome.Status);
+        Assert.Equal(new[] { HumanLookUploadStage.CheckingServer, HumanLookUploadStage.CheckingOwnership, HumanLookUploadStage.Refreshing }, Order(stages));
+        Assert.True(stages[^1].AlreadyPublished);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AFailedOrUncertainUploadNeverReachesAPublicationStage(bool answerLost)
+    {
+        var service = new FakeAppearanceService { AcceptHumanPackages = true };
+        using var owner = NewOwner(service);
+        var commits = 0;
+        service.Intercept = (request, _) =>
+            request.Method == HttpMethod.Post && FakeAppearanceService.Relative(request) == "bundles" && Interlocked.Increment(ref commits) == 1
+                ? answerLost
+                    ? Task.FromException<HttpResponseMessage>(new HttpRequestException("the answer was lost"))
+                    : Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden))
+                : null;
+        var stages = new List<HumanLookUploadProgress>();
+
+        var outcome = await UploadPublishStaged(owner, new HumanLookSelection(), stages);
+
+        Assert.NotEqual(HumanLookUploadPublishStatus.Ready, outcome.Status);
+        Assert.Equal(new[] { HumanLookUploadStage.CheckingServer }, Order(stages));
+    }
+
+    [Fact]
+    public void TheUploadViewPublishesTheStageAndTheOutcomeAsOneRecord()
+    {
+        var view = new HumanUploadView();
+        Assert.Null(view.Current.Stage);
+        var sink = view.Begin();
+        Assert.Equal(HumanLookUploadStage.PreparingPackage, view.Current.Stage?.Stage);
+        sink(new HumanLookUploadProgress(HumanLookUploadStage.CheckingServer));
+        Assert.Equal(HumanLookUploadStage.CheckingServer, view.Current.Stage?.Stage);
+
+        view.End("uploaded as bundle 12345678");
+        var ended = view.Current;
+        Assert.Null(ended.Stage);
+        Assert.Equal("uploaded as bundle 12345678", ended.Last);
+        // A report after the end is dropped: no stage beside the new outcome.
+        sink(new HumanLookUploadProgress(HumanLookUploadStage.Refreshing));
+        Assert.Same(ended, view.Current);
+
+        // A new run keeps the last line until it ends, and an old run's sink never writes into it.
+        var next = view.Begin();
+        sink(new HumanLookUploadProgress(HumanLookUploadStage.Publishing));
+        Assert.Equal(HumanLookUploadStage.PreparingPackage, view.Current.Stage?.Stage);
+        Assert.Equal("uploaded as bundle 12345678", view.Current.Last);
+        next(new HumanLookUploadProgress(HumanLookUploadStage.Finishing));
+        Assert.Equal(HumanLookUploadStage.Finishing, view.Current.Stage?.Stage);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

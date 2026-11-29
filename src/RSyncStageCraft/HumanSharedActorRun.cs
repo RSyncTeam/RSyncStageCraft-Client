@@ -136,7 +136,8 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     private HumanHostStatusSnapshot hostStatus = HumanHostStatusSnapshot.Empty;
     private bool statusFailed;
     private int uploadsEnded;
-    private string? lastUpload;
+    // TP: the running upload's stage and the last outcome line, one immutable record.
+    private readonly HumanUploadView uploadView = new();
     private HumanActorDesiredView latest = HumanActorDesiredView.Empty;
     private Task? command;
     private string? waitingReason;
@@ -409,7 +410,10 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     internal int UploadsEnded => Volatile.Read(ref uploadsEnded);
 
     /// <summary>I1 r1 (any thread): the last Upload entry's outcome line, without the log prefix.</summary>
-    internal string? LastUpload => Volatile.Read(ref lastUpload);
+    internal string? LastUpload => uploadView.Last;
+
+    /// <summary>TP (any thread): the running Upload entry's stage (null when none runs) and the last outcome, read as one record.</summary>
+    internal HumanUploadState Upload => uploadView.Current;
     internal bool CommandRunning { get { lock (gate) return command is { IsCompleted: false }; } }
 
     /// <summary>True while a shared human is followed, prepared or drawn, or any hold is active or retained (a capture or an HV-5 spawn is then refused).</summary>
@@ -1300,6 +1304,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         try
         {
             // Candidate S: one use of the local store from the package build until its holds are released, so a saved-look delete waits or is refused.
+            var progress = uploadView.Begin();
             using var use = await store().UseAsync(cancellationToken).ConfigureAwait(false);
             if (Package(label, withProfile, self, running, out var refusal) is not { } package)
             {
@@ -1307,7 +1312,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
                 return;
             }
             var name = HumanCatalogueLabel.Normalize(label, out _) ?? label.Trim();
-            Uploaded((await HumanLookCatalogue.UploadAsync(package, name, self, store(), services.Cache, services.Transfer, cancellationToken)
+            Uploaded((await HumanLookCatalogue.UploadAsync(package, name, self, store(), services.Cache, services.Transfer, cancellationToken, progress)
                 .ConfigureAwait(false)).Line);
         }
         catch (OperationCanceledException)
@@ -1335,6 +1340,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         try
         {
             // Candidate S: one use of the local store from the package build until its holds are released, so a saved-look delete waits or is refused.
+            var progress = uploadView.Begin();
             using var use = await store().UseAsync(cancellationToken).ConfigureAwait(false);
             if (Package(label, withProfile, self, running, out var refusal) is not { } package)
             {
@@ -1343,8 +1349,8 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             }
             var name = HumanCatalogueLabel.Normalize(label, out _) ?? label.Trim();
             Uploaded((await HumanLookUploadPublish.RunAsync(
-                    token => HumanLookCatalogue.UploadAsync(package, name, self, store(), services.Cache, services.Transfer, token),
-                    self, services.Transfer, looks, current, cancellationToken)
+                    token => HumanLookCatalogue.UploadAsync(package, name, self, store(), services.Cache, services.Transfer, token, progress),
+                    self, services.Transfer, looks, current, cancellationToken, progress)
                 .ConfigureAwait(false)).Line);
         }
         catch (OperationCanceledException)
@@ -1363,7 +1369,8 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     private void Uploaded(string line)
     {
         Say(line);
-        Volatile.Write(ref lastUpload, line);
+        // TP: the stage is cleared and the outcome set in one write; the count follows, as before.
+        uploadView.End(line);
         Interlocked.Increment(ref uploadsEnded);
     }
 

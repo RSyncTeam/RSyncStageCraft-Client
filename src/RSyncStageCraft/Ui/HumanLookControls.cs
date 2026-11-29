@@ -355,10 +355,20 @@ internal sealed class HumanLookControls
         }
         // Candidate S r4: the hover names why Upload & Publish is disabled (connection, SyncReady, sign-in, host, choice), or what it does.
         ItemTooltip(view.ActionPending ? PendingNote : uploadBlock ?? UploadNote);
-        if (connection.HumanShared?.LastUpload is { } last)
+        // TP: while a run is going, its current stage (a bar during U3 only); when it ends, the existing "Last upload:" line.
+        if (connection.HumanShared?.Upload is { } upload)
         {
             ImGui.PushTextWrapPos(0f);
-            ImGui.TextUnformatted("Last upload: " + last);
+            if (upload.Stage is { } stage)
+            {
+                ImGui.TextUnformatted(stage.Text);
+                if (stage.Stage == HumanLookUploadStage.UploadingFiles && stage.FileFraction is { } fraction)
+                    ImGui.ProgressBar((float)fraction, new Vector2(-1, 0), $"{(int)Math.Floor(fraction * 100)} %");
+            }
+            else if (upload.Last is { } last)
+            {
+                ImGui.TextUnformatted("Last upload: " + last);
+            }
             ImGui.PopTextWrapPos();
         }
     }
