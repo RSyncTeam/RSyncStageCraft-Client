@@ -73,7 +73,7 @@ public sealed class TransferProgressTests : IDisposable
         var again = await alice.UploadBundleAsync(manifest, sources, phase: phases.Add, missing: count => missing = count, progress: reports.Add);
 
         Assert.True(again.Succeeded);
-        Assert.Equal(new[] { AppearanceUploadPhase.CheckingServer], phases);
+        Assert.Equal(new[] { AppearanceUploadPhase.CheckingServer }, phases);
         Assert.Equal(0, missing);
         Assert.Empty(reports);
     }
@@ -221,8 +221,11 @@ public sealed class TransferProgressTests : IDisposable
         Assert.Equal(0.75, new AppearanceDownloadProgress(AppearanceDownloadStage.Downloading, 2, 2, 1, 0, 50, 100).Fraction);
         // A figure over its declared length is clamped, never above 1.
         Assert.Equal(1.0, new AppearanceDownloadProgress(AppearanceDownloadStage.Downloading, 1, 1, 0, 0, 500, 100).Fraction);
-        // Checking and verifying add nothing of their own.
-        Assert.Equal(0.5, new AppearanceDownloadProgress(AppearanceDownloadStage.Verifying, 2, 2, 1, 0, 100, 100).Fraction);
+        // A received file being verified counts as received (the bar never drops back when verification starts);
+        // checking a cached file adds nothing of its own.
+        Assert.Equal(1.0, new AppearanceDownloadProgress(AppearanceDownloadStage.Verifying, 2, 2, 1, 0, 100, 100).Fraction);
+        Assert.Equal(1.0, new AppearanceDownloadProgress(AppearanceDownloadStage.Verifying, 2, 2, 1, 0, 100, null).Fraction);
+        Assert.Equal(0.5, new AppearanceDownloadProgress(AppearanceDownloadStage.Checking, 2, 2, 1, 0).Fraction);
     }
 
     private static async Task<bool> Prime(AppearanceTransferClient client, byte[] raw)

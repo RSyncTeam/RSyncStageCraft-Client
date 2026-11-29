@@ -1,3 +1,4 @@
+using System.Reflection;
 using RSyncStageCraft.Core.Connection;
 using RSyncStageCraft.Core.Furniture;
 using RSyncStageCraft.Core.Location;
@@ -198,22 +199,18 @@ public sealed class MainWindowModelTests
         Assert.DoesNotContain((RscObjectId?)chosen, selection.Calls);
     }
 
-    [Theory]
-    [InlineData("SceneHere")]
-    [InlineData("FurnitureAndLights")]
-    [InlineData("Actors")]
-    [InlineData("Appearances")]
-    [InlineData("Settings")]
-    public void TheGizmosFollowObjectControlsWhateverTheTabOrTheMainWindow(string tabName)
+    [Fact]
+    public void TheGizmosFollowObjectControlsWhateverTheTabOrTheMainWindow()
     {
-        // OC-1 (design r2, 3.3a): the gizmo is shown while Object controls is open on its target, on any tab,
-        // and with the main window closed; the overlays keep their own checks.
-        var navigation = new MainWindowNavigation(new Selection().Select);
-        navigation.ObserveActive(Enum.Parse<MainTab>(tabName));
-        navigation.Closed();
-
+        // OC-1 (design r2, 3.3a): the gizmo is shown while Object controls is open on its target, on any tab and with
+        // the main window closed; the overlays keep their own checks. The rule takes Object controls' state alone,
+        // and the navigation no longer offers a tab- or window-based rule.
         Assert.True(GizmoVisibility.Shown(objectControlsOpen: true));
         Assert.False(GizmoVisibility.Shown(objectControlsOpen: false));
+        var shown = typeof(GizmoVisibility).GetMethod(nameof(GizmoVisibility.Shown), BindingFlags.Static | BindingFlags.NonPublic)!;
+        Assert.Equal(new[] { typeof(bool) }, shown.GetParameters().Select(parameter => parameter.ParameterType));
+        Assert.DoesNotContain(typeof(MainWindowNavigation).GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic),
+            method => method.Name.Contains("Gizmo", StringComparison.Ordinal));
     }
 
     // ---- Banner ------------------------------------------------------------

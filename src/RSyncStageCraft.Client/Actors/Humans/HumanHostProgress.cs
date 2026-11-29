@@ -25,8 +25,9 @@ public sealed record HumanDownloadStatus(
     /// <summary>
     /// The Download bar's value in [0, 1], or null while there is no reliable
     /// total (before the manifest is read). Files finished, plus the current
-    /// file's part only while it downloads with a declared length. It measures
-    /// the download only: checking and preparing add nothing.
+    /// file's part only while it downloads with a declared length, and the
+    /// whole file once received and being verified (the bar never drops back).
+    /// It measures the download only: checking a cached file and preparing add nothing.
     /// </summary>
     public double? Fraction
     {
@@ -34,7 +35,8 @@ public sealed record HumanDownloadStatus(
         {
             if (FileCount <= 0)
                 return null;
-            var part = Stage == AppearanceDownloadStage.Downloading && FilePercent is { } percent ? percent / 100.0 : 0;
+            var part = Stage == AppearanceDownloadStage.Verifying ? 1
+                : Stage == AppearanceDownloadStage.Downloading && FilePercent is { } percent ? percent / 100.0 : 0;
             return Math.Clamp((Math.Min(Finished, FileCount) + part) / FileCount, 0, 1);
         }
     }

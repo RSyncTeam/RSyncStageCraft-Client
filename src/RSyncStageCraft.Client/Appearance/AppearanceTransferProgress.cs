@@ -51,7 +51,9 @@ public sealed record AppearanceDownloadProgress(
     /// <summary>
     /// The download bar's value in [0, 1], or null while there is no reliable
     /// total (before the manifest). Files finished, plus the current file's
-    /// fraction only while it is received with a declared length.
+    /// fraction only while it is received with a declared length, and the
+    /// whole file once it was received and is being verified (so the bar never
+    /// drops back when verification starts). Checking a cached file adds nothing.
     /// </summary>
     public double? Fraction
     {
@@ -60,7 +62,9 @@ public sealed record AppearanceDownloadProgress(
             if (FileCount <= 0)
                 return Stage == AppearanceDownloadStage.Done ? 1 : null;
             double part = 0;
-            if (Stage == AppearanceDownloadStage.Downloading && TotalBytes is { } total && total > 0)
+            if (Stage == AppearanceDownloadStage.Verifying)
+                part = 1;
+            else if (Stage == AppearanceDownloadStage.Downloading && TotalBytes is { } total && total > 0)
                 part = Math.Clamp((double)ReceivedBytes / total, 0, 1);
             return Math.Clamp((Math.Min(Finished, FileCount) + part) / FileCount, 0, 1);
         }

@@ -942,11 +942,13 @@ public sealed class ReleaseDebugSeparationTests
             caller => caller.Type.StartsWith(scene, StringComparison.Ordinal) && caller.Name.StartsWith("<DrawRows>", StringComparison.Ordinal));
         Assert.Contains(Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.SceneHere" && target.Name == "Split"),
             caller => caller.Type == scene && caller.Name == "Draw");
-        // The tab's lists never reach a gizmo controller directly.
-        Assert.DoesNotContain(Plugin.ReferenceCallers(target => target.Name == "Select" &&
-                target.Type is "RSyncStageCraft.Core.Furniture.FurnitureGizmoController" or HumanPuppetNamespace + "HumanGizmoController"),
-            caller => caller.Type.StartsWith(scene, StringComparison.Ordinal) || caller.Type.StartsWith(furniture, StringComparison.Ordinal) ||
-                caller.Type.StartsWith(actors, StringComparison.Ordinal) || caller.Type.StartsWith("RSyncStageCraft.Ui.HumanActorsSection", StringComparison.Ordinal));
+        // Every select path goes through the coordinator: in the UI only its targets reach a gizmo controller's Select.
+        Assert.All(Plugin.ReferenceCallers(target => target.Name == "Select" &&
+                    target.Type is "RSyncStageCraft.Core.Furniture.FurnitureGizmoController" or HumanPuppetNamespace + "HumanGizmoController")
+                .Where(caller => caller.Type.StartsWith("RSyncStageCraft.Ui.", StringComparison.Ordinal)),
+            caller => Assert.StartsWith("RSyncStageCraft.Ui.ConnectionSelectionTargets", caller.Type, StringComparison.Ordinal));
+        Assert.Contains(Plugin.Callers(target => target.Type == SelectionCoordinatorType && target.Name == "Select"),
+            caller => caller.Type == ObjectControlsType && caller.Name == "CloseNow");
         // The furniture editors are drawn only through DrawSelectedHere (not below the tab's list any more).
         foreach (var target in new[] { "DrawProperties", "DrawLightProperties" })
             Assert.Equal(new[] { new MethodName(furniture, "DrawSelectedHere") },

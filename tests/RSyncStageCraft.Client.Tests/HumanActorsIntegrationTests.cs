@@ -530,11 +530,14 @@ public sealed class HumanActorsIntegrationTests : IDisposable
         Assert.Equal(HumanHostStatusKind.Stopped, stopped.Kind);
         Assert.Equal("Stopped: S3 (phase 1). Nothing is retried until unload; copy the test report.", HumanHostStatus.Notice(stopped));
 
-        // A latched STOP or retained holds refuse a new human: the host reports it waiting, with its reason.
+        // A latched STOP or retained holds refuse a new human: the host reports it waiting and refused (TP r2: "Not drawn",
+        // never queued), with its reason.
         var latched = HumanHostStatus.Build(Inputs(target: First, refused: new() { [First] = "an earlier step stopped; nothing is retried until unload" }))
             .Find(First)!;
         Assert.Equal(HumanHostStatusKind.Waiting, latched.Kind);
-        Assert.Equal("Waiting: an earlier step stopped; nothing is retried until unload.", HumanHostStatus.Notice(latched));
+        Assert.True(latched.Refused);
+        Assert.Null(latched.Queue);
+        Assert.Equal("Not drawn: an earlier step stopped; nothing is retried until unload.", HumanHostStatus.Notice(latched));
 
         var gpose = HumanHostStatus.Build(Inputs(exit: "GPose is active")).Find(First)!;
         Assert.Equal("Waiting: GPose is active.", HumanHostStatus.Notice(gpose));

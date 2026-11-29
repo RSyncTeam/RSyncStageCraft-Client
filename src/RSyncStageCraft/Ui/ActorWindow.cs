@@ -21,12 +21,12 @@ namespace RSyncStageCraft.Ui;
 /// back through the event stream. Controls: the allowlisted loops and
 /// clearing a loop. RSC has no freeze and no look-at.
 /// The main window draws the connection and location banner, clears the
-/// selection when the tab is left, and lists what is not drawn in Scene here.
+/// selection on a change of tab, and lists what is not drawn in Scene here.
 /// <para>
 /// UI 1 layout: one Actors here list on top (humans first, then creatures,
 /// labelled Non-Human) with the combined count against the scene's actor
-/// limit, then the selected actor's properties; then Human actors (Debug
-/// only); then the creature browser under a Non-Human header, initially
+/// limit, then the selected actor's line (OC: "Editing in Object
+/// controls"); then Human actors; then the creature browser under a Non-Human header, initially
 /// collapsed. Selection, ownership, edit, gizmo and placement paths are the
 /// existing ones.
 /// </para>
@@ -36,8 +36,7 @@ namespace RSyncStageCraft.Ui;
 /// actor's heading names it with its catalogue id, Move to me, Delete,
 /// Undo and Redo (UI 3 r1) stay under it and the detailed controls are in a collapsed
 /// Details section; Delete asks for Confirm delete; Place actor here sits
-/// under the search, above the results. Scene here draws the same editor
-/// through <see cref="DrawSelectedHere"/>.
+/// under the search, above the results.
 /// </para>
 /// <para>
 /// OC (design r2): the selected actor's editor is drawn only by Object
@@ -102,7 +101,7 @@ internal sealed class ActorWindow
 
         ImGui.Spacing();
         ImGui.Separator();
-        DrawPlaced(connected, here);
+        DrawPlaced(here);
         ImGui.Spacing();
         ImGui.Separator();
         humans.DrawPlace(connected, here, CreaturesHere(here));
@@ -303,7 +302,7 @@ internal sealed class ActorWindow
 
     // ---- Placed actors and properties ------------------------------------
 
-    private void DrawPlaced(bool connected, SceneLocation? here)
+    private void DrawPlaced(SceneLocation? here)
     {
         ImGui.TextUnformatted(ActorsHereTitle);
         if (here is not { } place)

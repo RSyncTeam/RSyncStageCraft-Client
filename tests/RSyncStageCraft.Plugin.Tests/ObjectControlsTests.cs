@@ -183,6 +183,21 @@ public sealed class ObjectControlsTests
     }
 
     [Fact]
+    public void ARowSelectedInTheEscGapReopensObjectControlsOnTheNewObject()
+    {
+        // The frame between Dalamud's Esc (IsOpen false, selection kept) and OnClose: another row is clicked.
+        var (selection, _, open) = Coordinator();
+        selection.Select(Chair);
+        open.IsOpen = false;
+
+        selection.Select(Lamp);
+
+        Assert.True(open.IsOpen);
+        Assert.Equal(Lamp, selection.Selected);
+        Assert.Equal<bool>([true, true], open.Writes);
+    }
+
+    [Fact]
     public void BringToFrontOnlyBringsObjectControlsForward()
     {
         var (selection, targets, open) = Coordinator();
@@ -387,6 +402,23 @@ public sealed class ObjectControlsTests
     }
 
     [Fact]
+    public void AFieldEditOrAHeldWindowNeverRecordsAnOffset()
+    {
+        // A field edit makes an item active (the window is held) but never makes Object controls ImGui's moving window,
+        // so no drag begins; an end without a begin records nothing, even when the target moved meanwhile.
+        var placement = new ObjectControlsPlacement();
+        placement.Follow(Chair);
+        var at = placement.Place(new Vector2(500, 500), true, Viewport, Size, held: false);
+
+        Assert.Equal(at, placement.Place(new Vector2(700, 400), true, Viewport, Size, held: true));
+        placement.EndDrag(at + new Vector2(80, 0), new Vector2(700, 400));
+
+        Assert.Null(placement.Offset);
+        Assert.Equal(at, placement.Last);
+        Near(new Vector2(700 + Clearance, 165), placement.Place(new Vector2(700, 400), true, Viewport, Size, held: false));
+    }
+
+    [Fact]
     public void ADragEndedWhileTheTargetIsOffScreenKeepsNoOffset()
     {
         var placement = new ObjectControlsPlacement();
@@ -507,7 +539,8 @@ public sealed class ObjectControlsTests
         Assert.Null(follow.Due(3, 9, pitch, 0, visible));
 
         // Partly shown is scrolled to its top.
-        Assert.Equal(4 * pitch, ListFollow.Into(4, pitch, 10, visible));
+        Assert.Equal(4 * pitch, ListFollow.Into(4, pitch, 120, visible));
+        Assert.Null(ListFollow.Into(4, pitch, 10, visible));
         Assert.Equal(0f, ListFollow.Into(0, pitch, 10, visible));
     }
 

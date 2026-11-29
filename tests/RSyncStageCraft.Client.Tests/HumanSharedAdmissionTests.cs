@@ -139,7 +139,7 @@ public sealed class HumanSharedAdmissionTests
         var plan = HumanSharedAdmission.Decide(Ids(3, 21).OrderByDescending(id => id.Value).ToArray(), None, None, null, creaturePlaces: 0, humanPlaces: 20, redrawing);
         Assert.Empty(plan.Admit);
         Assert.Equal(new[] { Id(23), Id(21), Id(22) }, plan.WaitingOrder);
-        Assert.Equal(plan.Waiting.Keys.Order(), plan.WaitingOrder.Order());
+        Assert.Equal(plan.Waiting.Keys.OrderBy(id => id.Value), plan.WaitingOrder.OrderBy(id => id.Value));
     }
 
     [Fact]
@@ -263,9 +263,9 @@ public sealed class HumanSharedAdmissionTests
         Assert.Equal("Download: file 2 of 4, 1 cached, 3.5 MiB received", undeclared.BarLabel);
         Assert.Equal("Downloading the look: file 2 of 4; 1 file(s) already cached.", undeclared.Full);
 
-        // Verifying counts no part of the file, so the bar never runs ahead of the files verified.
+        // A received file being verified counts whole, so the bar never drops back when verification starts.
         var verifying = HumanDownloadStatus.Of(new AppearanceDownloadProgress(AppearanceDownloadStage.Verifying, 2, 4, 1, 0, ReceivedBytes: 1000, TotalBytes: 1000));
-        Assert.Equal(0.25, verifying.Fraction);
+        Assert.Equal(0.5, verifying.Fraction);
         Assert.Equal("checking 2/4", verifying.Short);
 
         var done = HumanDownloadStatus.Of(new AppearanceDownloadProgress(AppearanceDownloadStage.Done, 4, 4, 4, 4));

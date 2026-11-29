@@ -170,7 +170,7 @@ internal sealed class HumanActorsSection
         connection.HumanGizmo is { } gizmo ? humans.FirstOrDefault(human => human.ObjectId == gizmo.View.Selected) : null;
 
     /// <summary>
-    /// One human row of Actors here or Scene here (UI 2: the host's own status
+    /// One human row of the Actors tab's Actors here list (UI 2: the host's own status
     /// as its dot). OC: a click selects through the coordinator; the detail is
     /// the host's compact stage text, or the distance once the human is visible.
     /// </summary>
