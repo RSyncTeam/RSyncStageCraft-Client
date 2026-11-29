@@ -23,11 +23,14 @@ internal enum MainTab
 /// <list type="bullet">
 /// <item>Dalamud "Open" shows the last tab and "Settings" shows Settings.
 /// The last tab is held for the session only and never saved.</item>
-/// <item>Every tab change clears the gizmo selection, which ends any drag.
-/// A Scene here row first switches to the
-/// object's tab, then selects the object.</item>
-/// <item>The gizmo overlay is drawn only on Furniture &amp; lights and Actors,
-/// while the main window is open.</item>
+/// <item>Every tab change clears the selection, which ends any drag and
+/// closes Object controls, except a change made for a pending "Open in its
+/// tab" request with an object: that selects the requested object directly,
+/// so the gizmo controllers never see a clear (OC, design r2, 3.3a).</item>
+/// <item>Closing the main window keeps the selection: Object controls stays
+/// open on its target (OC-1). A pending request is dropped.</item>
+/// <item>The gizmo overlays follow Object controls, not the main window
+/// (<see cref="GizmoVisibility"/>).</item>
 /// </list>
 /// </summary>
 internal sealed class MainWindowNavigation
@@ -36,7 +39,7 @@ internal sealed class MainWindowNavigation
     private MainTab? requestedTab;
     private RscObjectId? requestedObject;
 
-    /// <param name="select">The gizmo selection (<c>FurnitureGizmoController.Select</c>).</param>
+    /// <param name="select">The selection coordinator's <c>Select</c> (<see cref="SelectionCoordinator"/>).</param>
     internal MainWindowNavigation(Action<RscObjectId?> select)
     {
         ArgumentNullException.ThrowIfNull(select);
@@ -59,7 +62,7 @@ internal sealed class MainWindowNavigation
         requestedObject = null;
     }
 
-    /// <summary>A Scene here row: switch to the object's tab, then select it.</summary>
+    /// <summary>"Open in its tab" (Scene here or Object controls): switch to the object's tab, then select it.</summary>
     internal void RequestSelect(MainTab tab, RscObjectId objectId)
     {
         requestedTab = tab;
@@ -68,47 +71,52 @@ internal sealed class MainWindowNavigation
 
     /// <summary>
     /// Reports the tab the tab bar drew as active this frame. A change clears
-    /// the selection; then a pending Scene here selection for that tab is
+    /// the selection, unless a select request with an object is pending for
+    /// the tab entered: then the requested object is selected directly,
+    /// without the clear before it. A pending request for that tab is
     /// applied. Returns true when the shown tab changed.
     /// </summary>
     internal bool ObserveActive(MainTab active)
     {
         var changed = active != Current;
+        var requested = requestedTab == active ? requestedObject : null;
         if (changed)
         {
             Current = active;
-            select(null);
+            if (requested is null)
+                select(null);
         }
         if (requestedTab == active)
         {
             requestedTab = null;
-            if (requestedObject is { } chosen)
-            {
-                requestedObject = null;
+            requestedObject = null;
+            if (requested is { } chosen)
                 select(chosen);
-            }
         }
         return changed;
     }
 
-    /// <summary>Closing the main window does what closing the Furniture or Actors window did: it clears the selection.</summary>
+    /// <summary>
+    /// Closing the main window drops a pending "Open in its tab" request and
+    /// keeps the selection (OC-1): Object controls, its editor and the gizmo
+    /// stay on the selected object.
+    /// </summary>
     internal void Closed()
     {
         requestedTab = null;
         requestedObject = null;
-        select(null);
     }
+}
 
-    /// <summary>
-    /// The gizmo is drawn only on Scene here (UI 2: it edits in place), Furniture &amp; lights and Actors,
-    /// while the window is open.
-    /// </summary>
-    internal bool GizmoVisible(bool windowOpen) =>
-        windowOpen && Current is MainTab.SceneHere or MainTab.FurnitureAndLights or MainTab.Actors;
-
-    /// <summary>UI 2: the human gizmo, on Scene here and Actors only (the tabs that edit humans).</summary>
-    internal bool HumanGizmoVisible(bool windowOpen) =>
-        windowOpen && Current is MainTab.SceneHere or MainTab.Actors;
+/// <summary>
+/// OC-1 (design r2, 3.3a): the selected object's gizmo is shown while Object
+/// controls is open on it, whatever the main window's state and tab. The
+/// overlays keep their own checks (Show gizmo, editable, a human visible, the
+/// camera, saving).
+/// </summary>
+internal static class GizmoVisibility
+{
+    internal static bool Shown(bool objectControlsOpen) => objectControlsOpen;
 }
 
 /// <summary>The one action a banner offers.</summary>
@@ -321,6 +329,30 @@ internal static class SceneHere
 
     // Humans count towards the actor maximum.
     private static bool IsActor(string kind) => kind is ActorKind or HumanKind;
+
+    /// <summary>
+    /// OC (design r2, section 4): Scene here's two lists from its rows, by
+    /// <see cref="SceneHereRow.Tab"/>: Actors (humans first, then
+    /// non-humans, each in the rows' order) and Furnishings &amp; lights.
+    /// </summary>
+    internal static (IReadOnlyList<SceneHereRow> Actors, IReadOnlyList<SceneHereRow> Furnishings) Split(IReadOnlyList<SceneHereRow> rows) =>
+        (rows.Where(row => row.Tab == MainTab.Actors).OrderBy(row => row.Kind == HumanKind ? 0 : 1).ToArray(),
+            rows.Where(row => row.Tab != MainTab.Actors).ToArray());
+
+    /// <summary>OC: the count above Scene here's Actors list, "Actors n of max" (humans included).</summary>
+    internal static string ActorCounts(IReadOnlyList<SceneHereRow> rows, int maximumActors) =>
+        $"Actors {rows.Count(row => IsActor(row.Kind))} of {maximumActors}";
+
+    /// <summary>OC: the count above Scene here's Furnishings &amp; lights list, "Furniture n · Lights n".</summary>
+    internal static string FurnishingCounts(IReadOnlyList<SceneHereRow> rows) =>
+        $"Furniture {rows.Count(row => row.Kind == FurnitureKind)} · Lights {rows.Count(row => row.Kind == LightKind)}";
+
+    /// <summary>
+    /// TP (design r2, section 4): a row's Kind column, with a human's compact
+    /// stage text appended while it is not visible ("Human actor · queued (place) 1/2").
+    /// </summary>
+    internal static string KindText(SceneHereRow row, string? stage) =>
+        row.Kind == HumanKind && stage is not null ? $"{row.Kind} · {stage}" : row.Kind;
 
     /// <summary>Retry is offered when any furniture, light or actor report has failed.</summary>
     internal static bool OffersRetry(IReadOnlyList<FurnitureUnsupportedReport> reports) =>

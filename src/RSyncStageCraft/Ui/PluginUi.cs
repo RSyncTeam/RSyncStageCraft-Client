@@ -26,6 +26,14 @@ internal sealed class PluginUi : IDisposable
     // I1: the human actors' gizmo.
     private readonly HumanGizmoOverlay humanGizmoOverlay;
     private readonly FurnitureLoadingIndicator loadingIndicator;
+    // OC (design r2, section 3): the one selection, the floating Object controls window and the windows' rectangles.
+    private readonly SelectionCoordinator selection;
+    private readonly ObjectControlsWindow objectControls;
+    private readonly RscWindowTracker windowTracker = new();
+    private bool pressClaimed;
+    // OC: how many frames each RSC window has been open (its first frames claim the viewport until it is drawn).
+    private int mainOpenFrames;
+    private int objectControlsOpenFrames;
     private readonly DependencyChangeRefreshGate dependencyChanges;
     private readonly PluginConnection connection;
     private readonly Func<ClientPlace?> location;
@@ -58,30 +66,33 @@ internal sealed class PluginUi : IDisposable
             observations,
             () => DalamudOptionalHostMetadataProbe.Observe(pluginInterface),
             log);
-        // I1: clearing the selection (leaving the tab, closing) clears the human's too.
-        navigation = new MainWindowNavigation(objectId =>
-        {
-            connection.Gizmo.Select(objectId);
-            if (objectId is null)
-                connection.HumanGizmo?.Select(null);
-        });
-        // UI 2: Scene here draws the furniture and actor tabs' own editors.
-        furnitureWindow = new FurnitureWindow(connection, new FurnitureIcons(textures), location, pose);
-        actorWindow = new ActorWindow(connection, location, pose);
+        // OC (design r2, 3.2): every select goes through the coordinator, which routes by kind and clears the other gizmo.
+        selection = new SelectionCoordinator(new ConnectionSelectionTargets(connection, location));
+        navigation = new MainWindowNavigation(selection.Select);
+        // OC (3.4): Object controls draws the furniture and actor tabs' editors; the tabs and Scene here draw their lists.
+        furnitureWindow = new FurnitureWindow(connection, new FurnitureIcons(textures), location, pose, selection);
+        actorWindow = new ActorWindow(connection, location, pose, selection);
         mainWindow = new PluginMainWindow(
             status,
             connection,
             location,
             navigation,
-            new SceneHereTab(connection, location, navigation, furnitureWindow, actorWindow),
+            new SceneHereTab(connection, location, navigation, selection),
             furnitureWindow,
             actorWindow,
-            new AppearanceWindow(connection, log));
-        gizmoOverlay = new FurnitureGizmoOverlay(connection, () => navigation.GizmoVisible(mainWindow.IsOpen));
-        humanGizmoOverlay = new HumanGizmoOverlay(connection, () => navigation.HumanGizmoVisible(mainWindow.IsOpen));
+            new AppearanceWindow(connection, log),
+            windowTracker);
+        objectControls = new ObjectControlsWindow(connection, selection, actorWindow, furnitureWindow, navigation, OpenMain, windowTracker);
+        // Written only on a selection change (a per-frame write would undo Dalamud's Esc close).
+        selection.Attach(open => objectControls.IsOpen = open, objectControls.BringToFront);
+        // OC-1: the gizmos follow Object controls, not the main window; the input claim is fixed before they draw.
+        gizmoOverlay = new FurnitureGizmoOverlay(connection, () => objectControls.GizmoShown, () => pressClaimed);
+        humanGizmoOverlay = new HumanGizmoOverlay(connection, () => objectControls.GizmoShown, () => pressClaimed);
         loadingIndicator = new FurnitureLoadingIndicator(connection, location);
         dependencyChanges = new DependencyChangeRefreshGate(observations);
         windows.AddWindow(mainWindow);
+        // After the main window, so a tab's "Editing in Object controls" decision is made first in each frame.
+        windows.AddWindow(objectControls);
 
         try
         {
@@ -126,15 +137,24 @@ internal sealed class PluginUi : IDisposable
 
         if (dependencyChanges.TryConsume())
             mainWindow.Refresh();
-        // UI 3 r1: a scene, connection or session change clears the history; then any of this
+        // OC: the windows' rectangles and handles from the last frame are kept for this frame's claim and placement.
+        windowTracker.BeginFrame();
+        // OC (design r2, 3.3a): the per-frame checks run here, before any window, whether or not the main window is open.
+        // 1. UI 3 r1: a scene, connection or session change clears the history; then any of this
         // client's history that another change made stale is dropped (nothing is sent for either).
         connection.History.ObserveContext(connection.Service.SessionSerial, location()?.Scene);
         connection.History.Observe(connection.Current, connection.EditInFlight);
-        // UI 2 r1: Confirm delete is disarmed by any selection change, whichever editor (if any) is drawn.
+        // 2. OC (3.2): a selection that is no longer here (by its kind's rule) is dropped, which closes Object controls.
+        selection.ObserveHere();
+        // 3. UI 2 r1: Confirm delete is disarmed by any selection change, whichever editor (if any) is drawn.
         // UI 3 r1: the same per-frame observation cancels an open field edit before any commit.
         actorWindow.ObserveSelection();
         // UI 3: the furniture and light Confirm delete, by the same rule.
         furnitureWindow.ObserveSelection();
+        // 4. OC (3.3): Object controls' rectangle for this frame, then the input claim the overlays apply.
+        objectControls.Prepare();
+        pressClaimed = ClaimPress();
+        // 5. The overlays.
         try
         {
             gizmoOverlay.Draw();
@@ -161,7 +181,40 @@ internal sealed class PluginUi : IDisposable
         {
             // Display only; never take the plugin's windows down with it.
         }
+        // 6. The main window if it is open, then Object controls.
         windows.Draw();
+    }
+
+    /// <summary>
+    /// OC (design r2, 3.3, Codex finding 1): whether this frame's left press
+    /// is claimed by RSC's windows: inside Object controls' rectangle for
+    /// this frame or last frame (with a margin), inside another RSC window's
+    /// rectangle last frame, over an RSC window or its popup (ImGui's hovered
+    /// window by its popup tree root), with an RSC item active, with an RSC
+    /// popup open, or in a frame an RSC window opens. The overlays and the
+    /// loading indicator are not <c>WindowSystem</c> windows and never claim.
+    /// </summary>
+    private bool ClaimPress()
+    {
+        mainOpenFrames = mainWindow.IsOpen ? mainOpenFrames + 1 : 0;
+        objectControlsOpenFrames = objectControls.IsOpen ? objectControlsOpenFrames + 1 : 0;
+        if (!ImGuiWindowState.Pressed())
+            return false;
+        var handles = windowTracker.LastHandles;
+        // A window opened through Dalamud's menu can appear a frame after IsOpen is set; a collapsed one is never
+        // drawn, so only the first frames of an opening claim the whole viewport.
+        var firstFrame = GizmoInputClaim.Opening(mainOpenFrames, windowTracker.DrawnLast(RscWindowTracker.Main)) ||
+            GizmoInputClaim.Opening(objectControlsOpenFrames, windowTracker.DrawnLast(RscWindowTracker.ObjectControls));
+        return GizmoInputClaim.Claimed(new GizmoClaimInputs(
+            true,
+            ImGuiWindowState.Mouse(),
+            ImGuiWindowState.Hovered(handles),
+            ImGuiWindowState.ItemActive(handles),
+            ImGuiWindowState.PopupOpen(handles),
+            firstFrame,
+            objectControls.IsOpen ? objectControls.PreparedRect : null,
+            windowTracker.LastRect(RscWindowTracker.ObjectControls),
+            windowTracker.LastRectsExcept(RscWindowTracker.ObjectControls)));
     }
 
     private void OnActivePluginsChanged(IActivePluginsChangedEventArgs args)
@@ -224,6 +277,7 @@ internal sealed class PluginUi : IDisposable
         private readonly FurnitureWindow furniture;
         private readonly ActorWindow actors;
         private readonly AppearanceWindow appearances;
+        private readonly RscWindowTracker tracker;
         // T-1: Settings, Storage (local storage only; the server's is shown in Appearances).
         private readonly StorageSection storage = new();
         private string endpointDraft;
@@ -239,7 +293,8 @@ internal sealed class PluginUi : IDisposable
             SceneHereTab sceneHere,
             FurnitureWindow furniture,
             ActorWindow actors,
-            AppearanceWindow appearances)
+            AppearanceWindow appearances,
+            RscWindowTracker tracker)
             : base("RSyncStageCraft###RSyncStageCraftStatus")
         {
             this.status = status;
@@ -250,6 +305,7 @@ internal sealed class PluginUi : IDisposable
             this.furniture = furniture;
             this.actors = actors;
             this.appearances = appearances;
+            this.tracker = tracker;
             endpointDraft = connection.Configuration.ServerEndpoint;
             SizeConstraints = new WindowSizeConstraints
             {
@@ -269,8 +325,9 @@ internal sealed class PluginUi : IDisposable
         }
 
         /// <summary>
-        /// Closing the window clears the gizmo selection (ending any drag) and
-        /// does what closing the Appearances window did.
+        /// Closing the window drops a pending "Open in its tab" request and does
+        /// what closing the Appearances window did. OC-1: the selection is kept,
+        /// so Object controls, its editor and the gizmo stay on the object.
         /// </summary>
         public override void OnClose()
         {
@@ -281,6 +338,8 @@ internal sealed class PluginUi : IDisposable
 
         public override void Draw()
         {
+            // OC: this window's rectangle and handle, for the next frame's input claim.
+            tracker.Record(RscWindowTracker.Main, ImGuiWindowState.CurrentWindow(), ImGui.GetWindowPos(), ImGui.GetWindowSize());
             appearances.ProcessCompletions();
             var current = connection.Service.Status;
             var here = location();

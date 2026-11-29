@@ -1,6 +1,5 @@
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
-using Dalamud.Bindings.ImGuizmo;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using RSyncStageCraft.Core.Actors;
@@ -18,17 +17,31 @@ namespace RSyncStageCraft.Ui;
 /// Dalamud's shipped ImGuizmo binding is used. This class never touches a
 /// game object: it reports drag input to the gizmo controller, and the
 /// furniture host applies it on the game thread.
+/// <para>
+/// OC (design r2, 3.3): it is shown while Object controls is open on the
+/// selected object (<see cref="GizmoVisibility"/>). It reaches ImGuizmo only
+/// through <see cref="IGizmoNative"/>, and on a press claimed by RSC's own
+/// windows while it is not dragging it makes no ImGuizmo call at all that
+/// frame (<see cref="GizmoInputClaim"/>); it never disables ImGuizmo, whose
+/// state other plugins share. A drag in progress is never skipped.
+/// </para>
 /// </summary>
 internal sealed unsafe class FurnitureGizmoOverlay
 {
     private readonly PluginConnection connection;
     private readonly Func<bool> windowOpen;
+    private readonly Func<bool> claimedPress;
+    private readonly IGizmoNative native;
     private bool dragging;
 
-    internal FurnitureGizmoOverlay(PluginConnection connection, Func<bool> windowOpen)
+    /// <param name="windowOpen">Whether the gizmo is shown (Object controls open on the selection).</param>
+    /// <param name="claimedPress">Whether this frame's left press is claimed by RSC's windows (the plugin's pre-pass).</param>
+    internal FurnitureGizmoOverlay(PluginConnection connection, Func<bool> windowOpen, Func<bool> claimedPress, IGizmoNative? native = null)
     {
         this.connection = connection;
         this.windowOpen = windowOpen;
+        this.claimedPress = claimedPress;
+        this.native = native ?? DalamudGizmoNative.Instance;
     }
 
     internal void Draw()
@@ -79,6 +92,12 @@ internal sealed unsafe class FurnitureGizmoOverlay
             return;
         }
 
+        // OC (Codex finding 1): a press claimed by RSC's windows while idle makes no ImGuizmo call this frame, so no
+        // drag starts from it; returned before the style push and the next-window calls, so nothing leaks to another
+        // window. Nothing native is disabled. While dragging, a press is never claimed: the drag runs to its end.
+        if (GizmoInputClaim.SkipGizmo(claimedPress(), dragging))
+            return;
+
         var ownPreview = view.Busy == selected;
         var light = state as LightState;
         var position = (ownPreview ? view.PreviewPosition : null) ?? state switch
@@ -97,8 +116,6 @@ internal sealed unsafe class FurnitureGizmoOverlay
                 _ => FurnitureLocalObjectHost.ToQuaternion(((FurnitureState)state).Rotation),
             };
         var matrix = GizmoCameraMath.Compose(position, rotation);
-        var cameraView = camera.View;
-        var cameraProjection = camera.Projection;
 
         using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, Vector2.Zero))
         {
@@ -113,24 +130,15 @@ internal sealed unsafe class FurnitureGizmoOverlay
             {
                 // A stable ID from the full object ID, within this window's ID scope.
                 var gizmoId = (int)ImGui.GetID($"rsc-furniture-{selected.Value:N}");
-                ImGuizmo.SetID(gizmoId);
-                ImGuizmo.SetDrawlist(ImGui.GetBackgroundDrawList());
-                ImGuizmo.SetOrthographic(camera.Orthographic);
-                ImGuizmo.SetRect(camera.ViewportPosition.X, camera.ViewportPosition.Y,
-                    camera.ViewportSize.X, camera.ViewportSize.Y);
-                ImGuizmo.BeginFrame();
-                ImGuizmo.Enable(true);
-
-                if (light is not null)
-                    DrawRangeOutline(camera, position, light.Range);
-
                 var operation = GizmoModes.Operation(view.Mode, canRotate: light is null);
-                var changed = ImGuizmo.Manipulate(
-                    ref cameraView.M11, ref cameraProjection.M11, operation, ImGuizmoMode.World, ref matrix.M11);
-                var inUse = ImGuizmo.IsUsing();
+                // The same calls as before, in the same order, through the seam (the range outline before Manipulate).
+                var pass = GizmoPass.Run(native, gizmoId, (nint)ImGui.GetBackgroundDrawList().Handle, camera, (int)operation, ref matrix,
+                    light is null ? null : () => DrawRangeOutline(camera, position, light.Range));
+                var changed = pass.Changed;
+                var inUse = pass.InUse;
 
                 // Keep the drag from also turning the game camera.
-                if (inUse || ImGuizmo.IsOver())
+                if (pass.UsedOrHovered)
                     ImGui.SetNextFrameWantCaptureMouse(true);
 
                 if ((changed || inUse) && !dragging && view.Phase == FurnitureGizmoPhase.Idle)
@@ -142,8 +150,6 @@ internal sealed unsafe class FurnitureGizmoOverlay
                     gizmo.Drag(newPosition, newRotation);
                 if (dragging && !inUse)
                     StopDragging();
-
-                ImGuizmo.SetID(-1);
             }
             ImGui.End();
         }

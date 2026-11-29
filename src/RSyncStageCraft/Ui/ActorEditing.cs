@@ -105,6 +105,9 @@ internal static class ActorStatusDots
 /// UI 2 r2: the observation also disarms when the armed target is no longer
 /// in the current scene's snapshot, even while the cached selection id is
 /// unchanged (the actor was removed while its editor was hidden).
+/// OC (design r2): a session change (a reconnect or another sign-in, seen as
+/// a new <c>SessionSerial</c>) also disarms, even while the object stays
+/// desired and selected in Object controls.
 /// </summary>
 internal sealed class ActorDeleteConfirmation
 {
@@ -116,6 +119,7 @@ internal sealed class ActorDeleteConfirmation
     private SceneLocation? armedScene;
     private RscObjectId? observed;
     private SceneLocation? observedScene;
+    private long? observedSession;
 
     /// <summary>The object waiting for Confirm delete, if any.</summary>
     internal RscObjectId? Armed => armed;
@@ -132,14 +136,18 @@ internal sealed class ActorDeleteConfirmation
     /// only while the editor is drawn): any change of this gizmo's selection
     /// or of the scene since the last frame disarms, and so does a selected
     /// target that is not in the current scene's snapshot
-    /// (<paramref name="targetHere"/> false).
+    /// (<paramref name="targetHere"/> false). OC: so does a change of
+    /// <paramref name="session"/> (the connection's session serial) since the
+    /// last observation.
     /// </summary>
-    internal void ObserveSelection(RscObjectId? selected, SceneLocation? scene, bool targetHere)
+    internal void ObserveSelection(RscObjectId? selected, SceneLocation? scene, bool targetHere, long session)
     {
-        if (selected != observed || scene != observedScene || !targetHere)
+        if (selected != observed || scene != observedScene || !targetHere ||
+            (observedSession is { } before && before != session))
             Disarm();
         observed = selected;
         observedScene = scene;
+        observedSession = session;
     }
 
     /// <summary>The first click: arms for this object here.</summary>

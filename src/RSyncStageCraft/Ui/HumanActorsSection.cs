@@ -31,6 +31,10 @@ namespace RSyncStageCraft.Ui;
 /// me and Delete; another owner's human shows the setting read-only. A change
 /// is one display update from the shown revision, allowed while the human is
 /// spawned; every client then redraws it briefly at the same place.
+/// OC (design r2): a row selects through the <see cref="SelectionCoordinator"/>
+/// (one selection across both gizmos; it drops a human no longer here), the
+/// row's detail is the host's compact stage text while the human is not
+/// visible, and the selected human's editor is drawn by Object controls.
 /// </summary>
 internal sealed class HumanActorsSection
 {
@@ -40,6 +44,7 @@ internal sealed class HumanActorsSection
 
     private readonly PluginConnection connection;
     private readonly Func<PlayerPose?> pose;
+    private readonly SelectionCoordinator selection;
     private readonly HumanActorDraft draft = new();
     private readonly ActorDeleteConfirmation deletion = new();
     // UI 3 r1: apply-on-release for the selected human's fields.
@@ -49,10 +54,11 @@ internal sealed class HumanActorsSection
     private int pending;
     private int loading;
 
-    internal HumanActorsSection(PluginConnection connection, Func<PlayerPose?> pose)
+    internal HumanActorsSection(PluginConnection connection, Func<PlayerPose?> pose, SelectionCoordinator selection)
     {
         this.connection = connection;
         this.pose = pose;
+        this.selection = selection;
     }
 
     /// <summary>The desired humans in the player's current scene (the host's scene rule).</summary>
@@ -134,34 +140,17 @@ internal sealed class HumanActorsSection
     }
 
     /// <summary>
-    /// The shared selection rules, unchanged: a human picked in Scene here is
-    /// taken over from the creature gizmo, and a selected human no longer here
-    /// is cleared.
-    /// </summary>
-    internal void SyncSelection(IReadOnlyList<HumanActorState> humans)
-    {
-        if (connection.HumanGizmo is not { } gizmo)
-            return;
-        if (connection.Gizmo.View.Selected is { } picked && humans.Any(human => human.ObjectId == picked))
-        {
-            connection.Gizmo.Select(null);
-            gizmo.Select(picked);
-        }
-        if (gizmo.View.Selected is { } chosen && humans.All(human => human.ObjectId != chosen))
-            gizmo.Select(null);
-    }
-
-    /// <summary>
     /// UI 2 r1: the human gizmo's selection-change path for Confirm delete
     /// (see <see cref="ActorWindow.ObserveSelection"/>). UI 2 r2: an armed
     /// human that is no longer among this scene's humans (the same snapshot
-    /// the rows read) also disarms it.
+    /// the rows read) also disarms it. OC: so does a session or account change.
     /// </summary>
     internal void ObserveSelection(SceneLocation? scene)
     {
         var selected = connection.HumanGizmo?.View.Selected;
         deletion.ObserveSelection(selected, scene,
-            deletion.Armed is null || (selected is { } id && Here(scene).Any(human => human.ObjectId == id)));
+            deletion.Armed is null || (selected is { } id && Here(scene).Any(human => human.ObjectId == id)),
+            connection.Service.SessionSerial);
         // UI 3 r1: before any commit, even while the editor is hidden (the same rule as the other editors).
         // UI 3 r2: every frame, so an edit whose editor was not drawn (another tab, collapsed Details, closed, locked) is discarded too.
         if (edits.Observe(EditControls.ContextOf(connection,
@@ -180,29 +169,26 @@ internal sealed class HumanActorsSection
     internal HumanActorState? Selected(IReadOnlyList<HumanActorState> humans) =>
         connection.HumanGizmo is { } gizmo ? humans.FirstOrDefault(human => human.ObjectId == gizmo.View.Selected) : null;
 
-    /// <summary>The human rows of the Actors here list (UI 2: each with the host's own status as its dot).</summary>
-    internal void DrawRows(IReadOnlyList<HumanActorState> humans, PlayerPose? player)
+    /// <summary>
+    /// One human row of Actors here or Scene here (UI 2: the host's own status
+    /// as its dot). OC: a click selects through the coordinator; the detail is
+    /// the host's compact stage text, or the distance once the human is visible.
+    /// </summary>
+    internal void DrawRow(HumanActorState human, PlayerPose? player)
     {
-        if (connection.HumanShared is not { } run || connection.HumanGizmo is not { } gizmo)
+        if (connection.HumanShared is not { } run || connection.HumanGizmo is null)
             return;
-        var view = gizmo.View;
         var self = connection.Service.SelfUserId;
-        var status = run.HostStatus;
-        foreach (var human in humans)
-        {
-            using var id = ImRaii.PushId(human.ObjectId.Value.ToString("N"));
-            var isSelected = view.Selected == human.ObjectId;
-            ActorStatusDots.Draw(ActorStatusDots.ForHuman(status.Find(human.ObjectId)), Row);
-            if (ImGui.Selectable($"{connection.HumanLooks.NameOf(human.AppearanceBundleId)}##human", isSelected, ImGuiSelectableFlags.None,
-                    new Vector2(0, Row)))
-            {
-                gizmo.Select(isSelected ? null : human.ObjectId);
-                connection.Gizmo.Select(null);
-            }
-            ImGui.SameLine();
-            var distance = player is null ? $"facing {HumanActorDraft.FacingOf(human):0} deg" : $"{Vector3.Distance(player.Position, PositionOf(human)):0.0} y away";
-            ImGui.TextDisabled($"Human · {distance}, {Owner(human, self)}");
-        }
+        var status = run.HostStatus.Find(human.ObjectId);
+        using var id = ImRaii.PushId(human.ObjectId.Value.ToString("N"));
+        var isSelected = selection.Selected == human.ObjectId;
+        ActorStatusDots.Draw(ActorStatusDots.ForHuman(status), Row);
+        if (ImGui.Selectable($"{connection.HumanLooks.NameOf(human.AppearanceBundleId)}##human", isSelected, ImGuiSelectableFlags.None,
+                new Vector2(0, Row)))
+            selection.Select(isSelected ? null : human.ObjectId);
+        ImGui.SameLine();
+        var distance = player is null ? $"facing {HumanActorDraft.FacingOf(human):0} deg" : $"{Vector3.Distance(player.Position, PositionOf(human)):0.0} y away";
+        ImGui.TextDisabled($"Human · {HumanHostStatus.Short(status) ?? distance}, {Owner(human, self)}");
     }
 
     /// <summary>

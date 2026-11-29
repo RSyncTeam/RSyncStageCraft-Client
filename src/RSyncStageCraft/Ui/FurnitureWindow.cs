@@ -17,11 +17,11 @@ namespace RSyncStageCraft.Ui;
 /// comes back from the server, for this player exactly as for everyone else.
 /// Lists are virtualized: only visible rows and their icons are drawn. The
 /// main window draws the connection and location banner, clears the
-/// selection when the tab is left, and lists what is not drawn in Scene here.
+/// selection on a change of tab, and lists what is not drawn in Scene here.
 /// UI 2: the placed furniture and lights and the selected one's properties
 /// come first, then Place light, then the catalogue (search, filters,
 /// results and Place where I stand) under an initially collapsed Catalogue
-/// header. Scene here draws the same editor through <see cref="DrawSelectedHere"/>.
+/// header.
 /// UI 3: Place where I stand sits under the catalogue search, above the
 /// results; the selected item's or light's Move to me and Delete come right
 /// under its heading, above the gizmo; Delete asks for Confirm delete (reset
@@ -34,6 +34,12 @@ namespace RSyncStageCraft.Ui;
 /// and filters, then the count and results. A light's Brightness and Range
 /// are value bars with an exact typed value, like Facing. Their behaviour,
 /// gates, limits and validation are unchanged.
+/// OC (design r2): the selected item's or light's editor is drawn only by
+/// Object controls, through <see cref="DrawSelectedHere"/>; while an object
+/// is selected this tab shows "Editing in Object controls" under its list. A
+/// row selects through the <see cref="SelectionCoordinator"/>, which also
+/// drops a selection that is no longer here. The list shows five rows and
+/// scrolls beyond them.
 /// </summary>
 internal sealed class FurnitureWindow
 {
@@ -60,17 +66,22 @@ internal sealed class FurnitureWindow
     private string? draftMessage;
     private volatile string? message;
     private int pending;
+    // OC: the one selection, and the list's scroll to a selection made elsewhere.
+    private readonly SelectionCoordinator selection;
+    private readonly ListFollow follow = new();
 
     internal FurnitureWindow(
         PluginConnection connection,
         FurnitureIcons icons,
         Func<ClientPlace?> location,
-        Func<PlayerPose?> pose)
+        Func<PlayerPose?> pose,
+        SelectionCoordinator selection)
     {
         this.connection = connection;
         this.icons = icons;
         this.location = location;
         this.pose = pose;
+        this.selection = selection;
         browser = new FurnitureCatalogBrowser(connection.Resolver.Catalog);
     }
 
@@ -83,7 +94,7 @@ internal sealed class FurnitureWindow
 
         ImGui.Spacing();
         ImGui.Separator();
-        DrawPlaced(connected, here);
+        DrawPlaced(here);
         ImGui.Spacing();
         ImGui.Separator();
         // Initially collapsed (ImGui keeps it open or closed for the session once toggled).
@@ -93,8 +104,8 @@ internal sealed class FurnitureWindow
     }
 
     /// <summary>
-    /// UI 2: Scene here's editor for the selected furniture item or light at
-    /// this place, the same one this tab draws. False when none here is selected.
+    /// OC (design r2, 3.4): the selected furniture item's or light's editor at
+    /// this place, drawn by Object controls only. False when none here is selected.
     /// </summary>
     internal bool DrawSelectedHere()
     {
@@ -122,7 +133,8 @@ internal sealed class FurnitureWindow
     {
         var scene = location()?.Scene;
         var selected = connection.Gizmo.View.Selected;
-        deletion.ObserveSelection(selected, scene, deletion.Armed is null || PlacedHere(selected, scene));
+        // OC: a session or account change also disarms, even while the object is still desired.
+        deletion.ObserveSelection(selected, scene, deletion.Armed is null || PlacedHere(selected, scene), connection.Service.SessionSerial);
         // UI 3 r1: before any commit, even while the editor is hidden: a selection, scene, connection,
         // session or history change, or a newer revision of the item, cancels an open field edit.
         // UI 3 r2: every frame, so an edit whose editor was not drawn (another tab, closed, locked) is discarded too.
@@ -275,7 +287,7 @@ internal sealed class FurnitureWindow
 
     // ---- Placed furniture and lights, and properties ---------------------
 
-    private void DrawPlaced(bool connected, SceneLocation? here)
+    private void DrawPlaced(SceneLocation? here)
     {
         ImGui.TextUnformatted("Furniture and lights here");
         if (here is not { } place)
@@ -292,25 +304,28 @@ internal sealed class FurnitureWindow
         var lights = placed.Count(state => state is LightState);
         ImGui.TextDisabled(
             $"{placed.Length - lights} item(s), {lights} light(s); {connection.Objects.OwnedCount} drawn on this client.");
-        var gizmo = connection.Gizmo.View;
-        // Every tab change clears the selection; this only drops a
-        // selection that left the place. An actor is not deselected here.
-        if (gizmo.Selected is { } chosen && placed.All(state => state.ObjectId != chosen) &&
-            !connection.Runtime.DesiredLocalObjects().Any(state => state is ActorState && state.ObjectId == chosen))
-            connection.Gizmo.Select(null);
+        // OC: a selection that is no longer here is dropped by the coordinator every frame, for every kind.
         if (placed.Length == 0)
+        {
+            ObjectControlsPlaceholder.Draw(selection);
             return;
+        }
 
         var player = pose();
-        var height = Math.Min(placed.Length, 6) * (PlacedRow + ImGui.GetStyle().ItemSpacing.Y) +
-            ImGui.GetStyle().WindowPadding.Y * 2;
+        // OC (section 4): five rows, scrolling beyond five, virtualized.
+        var pitch = PlacedRow + ImGui.GetStyle().ItemSpacing.Y;
+        var height = Math.Min(placed.Length, ActorWindow.VisibleRows) * pitch + ImGui.GetStyle().WindowPadding.Y * 2;
         using (var list = ImRaii.Child("##furniture-placed", new Vector2(-1, height), true))
         {
             if (list.Success)
             {
+                var chosen = selection.Selected;
+                var at = chosen is { } target ? Array.FindIndex(placed, state => state.ObjectId == target) : -1;
+                if (follow.Due(selection.Changes, at, pitch, ImGui.GetScrollY(), height - ImGui.GetStyle().WindowPadding.Y * 2) is { } scroll)
+                    ImGui.SetScrollY(scroll);
                 VirtualList.Draw(placed.Length, PlacedRow, index =>
                 {
-                    var isSelected = gizmo.Selected == placed[index].ObjectId;
+                    var isSelected = chosen == placed[index].ObjectId;
                     if (placed[index] is LightState light)
                     {
                         var lightDetail = player is null
@@ -318,7 +333,7 @@ internal sealed class FurnitureWindow
                             : $"{Vector3.Distance(player.Position, LightLocalObjectHost.PositionOf(light)):0.0} y away";
                         if (RowSelectable(light.ObjectId.Value.ToString("N"), isSelected, PlacedRow, 0,
                                 "Point light", lightDetail, isLight: true))
-                            connection.Gizmo.Select(isSelected ? null : light.ObjectId);
+                            selection.Select(isSelected ? null : light.ObjectId);
                         return;
                     }
                     var furniture = (FurnitureState)placed[index];
@@ -328,25 +343,15 @@ internal sealed class FurnitureWindow
                         : $"{Vector3.Distance(player.Position, PositionOf(furniture)):0.0} y away";
                     if (RowSelectable(furniture.ObjectId.Value.ToString("N"), isSelected, PlacedRow,
                             row?.IconId ?? 0, row?.Name ?? furniture.FurnitureIdentity, detail))
-                        connection.Gizmo.Select(isSelected ? null : furniture.ObjectId);
+                        selection.Select(isSelected ? null : furniture.ObjectId);
                 });
             }
         }
 
-        var selectedState = placed.FirstOrDefault(state => state.ObjectId == gizmo.Selected);
         ImGui.Spacing();
-        switch (selectedState)
-        {
-            case FurnitureState selectedFurniture:
-                DrawProperties(connected, selectedFurniture, gizmo, player);
-                break;
-            case LightState selectedLight:
-                DrawLightProperties(connected, selectedLight, gizmo, player);
-                break;
-            default:
-                ImGui.TextDisabled("Select an item or light above to edit it.");
-                break;
-        }
+        // OC (3.4): the selected item's or light's editor is in Object controls.
+        if (!ObjectControlsPlaceholder.Draw(selection))
+            ImGui.TextDisabled("Select an item or light above to edit it.");
     }
 
     /// <summary>

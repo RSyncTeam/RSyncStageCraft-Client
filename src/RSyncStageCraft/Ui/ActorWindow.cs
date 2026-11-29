@@ -39,11 +39,21 @@ namespace RSyncStageCraft.Ui;
 /// under the search, above the results. Scene here draws the same editor
 /// through <see cref="DrawSelectedHere"/>.
 /// </para>
+/// <para>
+/// OC (design r2): the selected actor's editor is drawn only by Object
+/// controls, through <see cref="DrawSelectedHere"/>; while an object is
+/// selected this tab shows "Editing in Object controls" under its list. A
+/// row selects through the <see cref="SelectionCoordinator"/>, which also
+/// drops a selection that is no longer here. Actors here shows five rows and
+/// scrolls beyond them (humans first, as before).
+/// </para>
 /// </summary>
 internal sealed class ActorWindow
 {
     private const float CatalogueRow = 22f;
     private const float PlacedRow = 22f;
+    /// <summary>OC (design r2, section 4): the rows a spawned-object list shows before it scrolls.</summary>
+    internal const int VisibleRows = 5;
     internal const string ActorsHereTitle = "Actors here";
     internal const string NonHumanTitle = "Non-Human";
     internal const string NonHumanKind = "Non-Human";
@@ -68,14 +78,18 @@ internal sealed class ActorWindow
     private int pending;
     // I1: shared human actors.
     private readonly HumanActorsSection humans;
+    // OC: the one selection, and the list's scroll to a selection made elsewhere.
+    private readonly SelectionCoordinator selection;
+    private readonly ListFollow follow = new();
 
-    internal ActorWindow(PluginConnection connection, Func<ClientPlace?> location, Func<PlayerPose?> pose)
+    internal ActorWindow(PluginConnection connection, Func<ClientPlace?> location, Func<PlayerPose?> pose, SelectionCoordinator selection)
     {
         this.connection = connection;
         this.location = location;
         this.pose = pose;
+        this.selection = selection;
         rows = connection.ActorCatalog.Entries.ToArray();
-        humans = new HumanActorsSection(connection, pose);
+        humans = new HumanActorsSection(connection, pose, selection);
     }
 
     /// <summary>Draws the tab's content. The main window handles scrolling over scrub fields.</summary>
@@ -101,19 +115,19 @@ internal sealed class ActorWindow
     }
 
     /// <summary>
-    /// UI 2: Scene here's editor for the selected actor at this place (a
-    /// non-human, or in Debug a human), the same one this tab draws, with the
-    /// same ownership rule. False when no actor here is selected.
+    /// OC (design r2, 3.4): the selected actor's editor at this place (a
+    /// non-human or a human, the human's weapon controls included), drawn by
+    /// Object controls only, with the same ownership rule. False when no
+    /// actor here is selected.
     /// </summary>
     internal bool DrawSelectedHere()
     {
         var connected = connection.Service.Status.IsConnected;
         if (location()?.Scene is not { } place)
             return false;
-        // Scene here is drawn instead of this tab, so the human gizmo's pump runs here then (still once per frame).
+        // The human gizmo's pump, as the tab's draw did (idempotent; the overlay also pumps every frame).
         humans.Begin();
         IReadOnlyList<HumanActorState> humanRows = humans.Available ? humans.Here(place) : Array.Empty<HumanActorState>();
-        humans.SyncSelection(humanRows);
         var anyHuman = humans.Selected(humanRows) is not null;
         var placed = ActorsAt(place);
         if (!anyHuman && placed.All(actor => actor.ObjectId != connection.Gizmo.View.Selected))
@@ -136,7 +150,8 @@ internal sealed class ActorWindow
     {
         var scene = location()?.Scene;
         var selected = connection.Gizmo.View.Selected;
-        deletion.ObserveSelection(selected, scene, deletion.Armed is null || NonHumanHere(selected, scene));
+        // OC: a session or account change also disarms, even while the object is still desired.
+        deletion.ObserveSelection(selected, scene, deletion.Armed is null || NonHumanHere(selected, scene), connection.Service.SessionSerial);
         // UI 3 r1: before any commit, even while the editor is hidden: a selection, scene, connection,
         // session or history change, or a newer revision of the actor, cancels an open field edit.
         // UI 3 r2: every frame, so an edit whose editor was not drawn (another tab, collapsed Details, closed, locked) is discarded too.
@@ -299,9 +314,8 @@ internal sealed class ActorWindow
 
         var placed = ActorsAt(place);
         var humansHere = humans.Here(here);
-        // Rows and the selected human only with the human host composed (as before); the count is the scene's either way.
+        // Rows only with the human host composed (as before); the count is the scene's either way.
         IReadOnlyList<HumanActorState> humanRows = humans.Available ? humansHere : Array.Empty<HumanActorState>();
-        humans.SyncSelection(humanRows);
         ImGui.TextDisabled(ActorsHereCounts.Text(humansHere.Count, placed.Length));
         // This client's drawing is reported apart from the scene's counts.
         ImGui.TextDisabled($"{connection.Objects.Actors?.OwnedCount ?? 0} non-human drawn on this client.");
@@ -309,59 +323,79 @@ internal sealed class ActorWindow
             ImGui.TextColored(Waiting, hidden);
         if (ActorNotices.LeftUntouched(connection.Objects.Actors?.Abandoned.Count ?? 0) is { } orphaned)
             ImGui.TextColored(new Vector4(1f, 0.75f, 0.3f, 1f), orphaned);
-        var gizmo = connection.Gizmo.View;
-        if (gizmo.Selected is { } chosen && placed.All(actor => actor.ObjectId != chosen) &&
-            connection.Runtime.DesiredLocalObjects().OfType<ActorState>().Any(actor => actor.ObjectId == chosen))
-            connection.Gizmo.Select(null);
+        // OC: a selection that is no longer here is dropped by the coordinator every frame, for every kind.
         var lines = humanRows.Count + placed.Length;
         if (lines == 0)
         {
             deletion.Disarm();
+            ObjectControlsPlaceholder.Draw(selection);
             return;
         }
 
         var player = pose();
         var self = connection.Service.SelfUserId;
-        // Every row fits: one line per actor (UI 2: a human's status is its dot), up to the actor limit.
-        var height = Math.Min(lines, ActorCapacityPolicy.ActiveMaximumActorsPerScene) * (PlacedRow + ImGui.GetStyle().ItemSpacing.Y) +
-            ImGui.GetStyle().WindowPadding.Y * 2;
+        // OC (section 4): five rows, scrolling beyond five, virtualized; humans first, then non-humans.
+        var pitch = PlacedRow + ImGui.GetStyle().ItemSpacing.Y;
+        var height = ListHeight(lines);
         using (var list = ImRaii.Child("##actor-placed", new Vector2(-1, height), true))
         {
             if (list.Success)
             {
-                humans.DrawRows(humanRows, player);
-                foreach (var actor in placed)
+                var chosen = selection.Selected;
+                var index = chosen is null ? -1 : IndexOf(humanRows, placed, chosen.Value);
+                if (follow.Due(selection.Changes, index, pitch, ImGui.GetScrollY(), height - ImGui.GetStyle().WindowPadding.Y * 2) is { } scroll)
+                    ImGui.SetScrollY(scroll);
+                VirtualList.Draw(lines, PlacedRow, row =>
                 {
-                    using var id = ImRaii.PushId(actor.ObjectId.Value.ToString("N"));
-                    var isSelected = gizmo.Selected == actor.ObjectId;
-                    var detail = player is null
-                        ? $"facing {ActorDraft.FacingOf(actor):0} deg"
-                        : $"{Vector3.Distance(player.Position, PositionOf(actor)):0.0} y away";
-                    var owner = IsMine(actor, self) ? "yours" : $"owned by {OwnerLabel(actor)}";
-                    ActorStatusDots.Draw(DotOf(actor), PlacedRow);
-                    if (ImGui.Selectable($"{NameOf(actor)}##row", isSelected, ImGuiSelectableFlags.None,
-                            new Vector2(0, PlacedRow)))
-                    {
-                        connection.Gizmo.Select(isSelected ? null : actor.ObjectId);
-                        connection.HumanGizmo?.Select(null);
-                    }
-                    ImGui.SameLine();
-                    ImGui.TextDisabled($"{NonHumanKind} · {detail}, {owner}");
-                }
+                    if (row < humanRows.Count)
+                        humans.DrawRow(humanRows[row], player);
+                    else
+                        DrawNonHumanRow(placed[row - humanRows.Count], player, self);
+                });
             }
         }
 
         ImGui.Spacing();
-        var shown = DrawSelection(connected, place, placed, humanRows, player);
-        if (!shown)
+        // OC (3.4): the selected actor's editor is in Object controls.
+        if (!ObjectControlsPlaceholder.Draw(selection))
             ImGui.TextDisabled("Select an actor above to edit it.");
     }
 
+    /// <summary>OC (section 4): a list's height for its rows, five at most.</summary>
+    internal static float ListHeight(int lines) =>
+        Math.Min(lines, VisibleRows) * (PlacedRow + ImGui.GetStyle().ItemSpacing.Y) + ImGui.GetStyle().WindowPadding.Y * 2;
+
+    private static int IndexOf(IReadOnlyList<HumanActorState> humanRows, ActorState[] placed, RscObjectId chosen)
+    {
+        for (var index = 0; index < humanRows.Count; index++)
+        {
+            if (humanRows[index].ObjectId == chosen)
+                return index;
+        }
+        var actor = Array.FindIndex(placed, candidate => candidate.ObjectId == chosen);
+        return actor < 0 ? -1 : humanRows.Count + actor;
+    }
+
+    /// <summary>One non-human row of Actors here: its dot, name, kind, distance and owner; a click selects through the coordinator.</summary>
+    private void DrawNonHumanRow(ActorState actor, PlayerPose? player, RscUserId? self)
+    {
+        using var id = ImRaii.PushId(actor.ObjectId.Value.ToString("N"));
+        var isSelected = selection.Selected == actor.ObjectId;
+        var detail = player is null
+            ? $"facing {ActorDraft.FacingOf(actor):0} deg"
+            : $"{Vector3.Distance(player.Position, PositionOf(actor)):0.0} y away";
+        var owner = IsMine(actor, self) ? "yours" : $"owned by {OwnerLabel(actor)}";
+        ActorStatusDots.Draw(DotOf(actor), PlacedRow);
+        if (ImGui.Selectable($"{NameOf(actor)}##row", isSelected, ImGuiSelectableFlags.None, new Vector2(0, PlacedRow)))
+            selection.Select(isSelected ? null : actor.ObjectId);
+        ImGui.SameLine();
+        ImGui.TextDisabled($"{NonHumanKind} · {detail}, {owner}");
+    }
+
     /// <summary>
-    /// The selected actor's part (this tab and Scene here): the selected
-    /// human's first, as its rows come first (both may be selected, as before:
-    /// each part is drawn); another owner's actor is read-only. False when no
-    /// actor is selected.
+    /// The selected actor's part (Object controls): the selected human's, or
+    /// the selected non-human's (OC: one selection, so never both); another
+    /// owner's actor is read-only. False when no actor is selected.
     /// </summary>
     private bool DrawSelection(bool connected, SceneLocation place, ActorState[] placed, IReadOnlyList<HumanActorState> humanRows, PlayerPose? player)
     {
