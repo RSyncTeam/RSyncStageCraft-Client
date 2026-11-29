@@ -108,20 +108,21 @@ public sealed class MainWindowModelTests
     }
 
     [Fact]
-    public void ClosingTheWindowClearsTheSelection()
+    public void ClosingTheWindowKeepsTheSelection()
     {
+        // OC-1 (design r2): Object controls stays open on its target when the main window closes.
         var selection = new Selection();
         var navigation = new MainWindowNavigation(selection.Select);
 
         navigation.Closed();
 
-        Assert.Equal<RscObjectId?>([null], selection.Calls);
+        Assert.Empty(selection.Calls);
     }
 
     [Theory]
     [InlineData("FurnitureAndLights")]
     [InlineData("Actors")]
-    public void ASceneHereRowSwitchesTabFirstThenSelectsTheObject(string tabName)
+    public void OpenInItsTabSwitchesTabFirstThenSelectsTheObjectWithoutAClear(string tabName)
     {
         var tab = Enum.Parse<MainTab>(tabName);
         var selection = new Selection();
@@ -134,13 +135,47 @@ public sealed class MainWindowModelTests
         Assert.False(navigation.ObserveActive(MainTab.SceneHere));
         Assert.Empty(selection.Calls);
 
+        // OC (design r2, 3.3a): the controllers never see a clear (it would drop queued gizmo work and close Object controls).
         Assert.True(navigation.ObserveActive(tab));
-        Assert.Equal<RscObjectId?>([null, chosen], selection.Calls);
+        Assert.Equal<RscObjectId?>([chosen], selection.Calls);
         Assert.Null(navigation.Requested);
 
         // Applied once only.
         Assert.False(navigation.ObserveActive(tab));
-        Assert.Equal(2, selection.Calls.Count);
+        Assert.Single(selection.Calls);
+    }
+
+    [Fact]
+    public void OpenInItsTabOnTheShownTabSelectsTheObjectAgainWithoutAClear()
+    {
+        var selection = new Selection();
+        var navigation = new MainWindowNavigation(selection.Select);
+        var chosen = new RscObjectId(Guid.NewGuid());
+        navigation.ObserveActive(MainTab.Actors);
+        selection.Calls.Clear();
+
+        navigation.RequestSelect(MainTab.Actors, chosen);
+        Assert.False(navigation.ObserveActive(MainTab.Actors));
+
+        Assert.Equal<RscObjectId?>([chosen], selection.Calls);
+        Assert.Null(navigation.Requested);
+    }
+
+    [Fact]
+    public void ATabChangeToAnotherTabThanTheRequestedOneStillClears()
+    {
+        // The request stays pending for its own tab; entering a different tab is an ordinary change.
+        var selection = new Selection();
+        var navigation = new MainWindowNavigation(selection.Select);
+        var chosen = new RscObjectId(Guid.NewGuid());
+
+        navigation.RequestSelect(MainTab.FurnitureAndLights, chosen);
+        Assert.True(navigation.ObserveActive(MainTab.Appearances));
+        Assert.Equal<RscObjectId?>([null], selection.Calls);
+        Assert.Equal(MainTab.FurnitureAndLights, navigation.Requested);
+
+        Assert.True(navigation.ObserveActive(MainTab.FurnitureAndLights));
+        Assert.Equal<RscObjectId?>([null, chosen], selection.Calls);
     }
 
     [Fact]
@@ -164,21 +199,21 @@ public sealed class MainWindowModelTests
     }
 
     [Theory]
-    [InlineData("SceneHere", true, true)]
-    [InlineData("FurnitureAndLights", true, false)]
-    [InlineData("Actors", true, true)]
-    [InlineData("Appearances", false, false)]
-    [InlineData("Settings", false, false)]
-    public void TheGizmoIsDrawnOnlyOnTheEditingTabsWhileTheWindowIsOpen(string tabName, bool shown, bool humanShown)
+    [InlineData("SceneHere")]
+    [InlineData("FurnitureAndLights")]
+    [InlineData("Actors")]
+    [InlineData("Appearances")]
+    [InlineData("Settings")]
+    public void TheGizmosFollowObjectControlsWhateverTheTabOrTheMainWindow(string tabName)
     {
-        // UI 2: Scene here edits in place, so it shows the gizmo; the human gizmo stays off Furniture & lights.
+        // OC-1 (design r2, 3.3a): the gizmo is shown while Object controls is open on its target, on any tab,
+        // and with the main window closed; the overlays keep their own checks.
         var navigation = new MainWindowNavigation(new Selection().Select);
         navigation.ObserveActive(Enum.Parse<MainTab>(tabName));
+        navigation.Closed();
 
-        Assert.Equal(shown, navigation.GizmoVisible(windowOpen: true));
-        Assert.False(navigation.GizmoVisible(windowOpen: false));
-        Assert.Equal(humanShown, navigation.HumanGizmoVisible(windowOpen: true));
-        Assert.False(navigation.HumanGizmoVisible(windowOpen: false));
+        Assert.True(GizmoVisibility.Shown(objectControlsOpen: true));
+        Assert.False(GizmoVisibility.Shown(objectControlsOpen: false));
     }
 
     // ---- Banner ------------------------------------------------------------
@@ -403,6 +438,45 @@ public sealed class MainWindowModelTests
         var here = TestLocations.Default;
         var rows = SceneHere.Rows([Actor(Me, here)], here, Me, _ => "Chair", _ => "Goobbue", _ => null).Concat(humans).ToArray();
         Assert.Equal("Furniture 0 · Lights 0 · Actors 3 of 8", SceneHere.Counts(rows, 8));
+    }
+
+    [Fact]
+    public void SceneHereSplitsIntoActorsWithHumansFirstAndFurnishingsEachWithItsOwnCount()
+    {
+        // OC (design r2, section 4): two lists by the row's tab; humans first among the actors, in their own order.
+        var here = TestLocations.Default;
+        var scene = TestLocations.SharedScene;
+        RscObjectId Id(int last) => new(new Guid($"00000000-0000-0000-0000-{last:D12}"));
+        var chair = Furniture(Me, here);
+        var lamp = Light(Other, here);
+        var creature = Actor(Me, here);
+        var first = new HumanActorState(Id(1), new ObjectRevision(1), Me, scene, new string('a', 64), new Vector3State(0, 0, 0), 0, HumanWeaponVisibility.Hidden);
+        var second = new HumanActorState(Id(2), new ObjectRevision(1), Other, scene, new string('b', 64), new Vector3State(0, 0, 0), 0, HumanWeaponVisibility.Hidden);
+        var rows = SceneHere.Rows([creature, lamp, chair], here, Me, _ => "Chair", _ => "Goobbue", _ => null)
+            .Concat(SceneHere.HumanRows([second, first], Me, bundle => "Look " + bundle[..1])).ToArray();
+
+        var (actors, furnishings) = SceneHere.Split(rows);
+
+        Assert.Equal<RscObjectId>([first.ObjectId, second.ObjectId, creature.ObjectId], actors.Select(row => row.ObjectId));
+        Assert.Equal<RscObjectId>([chair.ObjectId, lamp.ObjectId], furnishings.Select(row => row.ObjectId));
+        Assert.Equal("Actors 3 of 8", SceneHere.ActorCounts(actors, 8));
+        Assert.Equal("Furniture 1 · Lights 1", SceneHere.FurnishingCounts(furnishings));
+        Assert.Equal("Actors 0 of 8", SceneHere.ActorCounts([], 8));
+        Assert.Equal("Furniture 0 · Lights 0", SceneHere.FurnishingCounts([]));
+    }
+
+    [Fact]
+    public void AHumansKindColumnCarriesItsStageTextOnlyWhileNotVisible()
+    {
+        // TP (design r2, section 4): Scene here has no distance column, so the stage text joins the Kind column.
+        var human = new SceneHereRow(new RscObjectId(Guid.NewGuid()), "Look a", SceneHere.HumanKind, "Yours", MainTab.Actors);
+        var creature = new SceneHereRow(new RscObjectId(Guid.NewGuid()), "Goobbue", SceneHere.ActorKind, "Yours", MainTab.Actors);
+
+        Assert.Equal("Human actor · downloading 3/7", SceneHere.KindText(human, "downloading 3/7"));
+        Assert.Equal("Human actor · queued (place) 1/2", SceneHere.KindText(human, "queued (place) 1/2"));
+        // Visible: the status dot says it, so the Kind stays as it is.
+        Assert.Equal(SceneHere.HumanKind, SceneHere.KindText(human, null));
+        Assert.Equal(SceneHere.ActorKind, SceneHere.KindText(creature, "waiting"));
     }
 
     [Fact]

@@ -841,6 +841,10 @@ public sealed class ReleaseDebugSeparationTests
         HumanPuppetNamespace + "HumanLookUploadPublish",
     ];
 
+    private const string ObjectControlsType = "RSyncStageCraft.Ui.ObjectControlsWindow";
+    private const string ObjectControlsTitle = "Object controls###RSyncStageCraftObjectControls";
+    private const string SelectionCoordinatorType = "RSyncStageCraft.Ui.SelectionCoordinator";
+
     private static readonly string[] I1UiTypes =
     [
         "RSyncStageCraft.Ui.HumanActorsSection", "RSyncStageCraft.Ui.HumanGizmoOverlay", "RSyncStageCraft.Ui.HumanLookChoice",
@@ -885,18 +889,27 @@ public sealed class ReleaseDebugSeparationTests
             caller => caller.Type == actors && caller.Name == "Draw");
         Assert.Contains(Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.ActorsHereCounts" && target.Name == "Text"),
             caller => caller.Type == actors && caller.Name == "DrawPlaced");
-        // UI 2: the selected actor's part is one method, drawn by this tab and by Scene here.
-        foreach (var caller in new[] { "DrawPlaced", "DrawSelectedHere" })
-            Assert.Contains(Plugin.Callers(target => target.Type == actors && target.Name == "DrawSelection"),
-                method => method.Type == actors && method.Name == caller);
+        // UI 2: the selected actor's part is one method. OC (design r2, 3.4): drawn only through DrawSelectedHere,
+        // which only Object controls draws (one editor per frame; the tab shows "Editing in Object controls").
+        Assert.Equal(new[] { new MethodName(actors, "DrawSelectedHere") },
+            Plugin.Callers(target => target.Type == actors && target.Name == "DrawSelection").ToArray());
+        Assert.Equal(new[] { new MethodName(ObjectControlsType, "Draw") },
+            Plugin.Callers(target => target.Type == actors && target.Name == "DrawSelectedHere").ToArray());
         // The old separate human section is gone; its parts are drawn by the Actors tab (both builds).
         Assert.False(Plugin.HasMethod("RSyncStageCraft.Ui.HumanActorsSection", "Draw"));
         const string section = "RSyncStageCraft.Ui.HumanActorsSection";
         foreach (var (part, caller) in new[] { ("Begin", "Draw"), ("DrawStatus", "DrawMessages"), ("DrawPlace", "Draw"),
-                     ("SyncSelection", "DrawPlaced"), ("DrawRows", "DrawPlaced"), ("DrawSelected", "DrawSelection"),
-                     ("Begin", "DrawSelectedHere"), ("SyncSelection", "DrawSelectedHere") })
+                     ("DrawSelected", "DrawSelection"), ("Begin", "DrawSelectedHere") })
             Assert.Contains(Plugin.Callers(target => target.Type == section && target.Name == part),
                 method => method.Type == actors && method.Name == caller);
+        // OC: the selection's later take-over is gone (the coordinator routes by kind), and the five-row list draws one
+        // human row at a time from its virtualized row callback.
+        Assert.False(Plugin.HasMethod(section, "SyncSelection"));
+        Assert.False(Plugin.HasMethod(section, "DrawRows"));
+        Assert.Contains(Plugin.Callers(target => target.Type == section && target.Name == "DrawRow"),
+            method => method.Type.StartsWith(actors, StringComparison.Ordinal) && method.Name.StartsWith("<DrawPlaced>", StringComparison.Ordinal));
+        Assert.Contains(Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.VirtualList" && target.Name == "Draw"),
+            method => method.Type == actors && method.Name == "DrawPlaced");
         // In the Actors tab the human gizmo's pump is called from Begin only (the overlay keeps its own call).
         // The controller is in the Client assembly: its calls are member references, read through ReferenceCallers.
         Assert.Equal(new[] { new MethodName(section, "Begin") },
@@ -906,26 +919,38 @@ public sealed class ReleaseDebugSeparationTests
     }
 
     [Fact]
-    public void SceneHereEditsInPlaceWithTheTabsOwnEditorsAndTheFurnitureCatalogueIsCollapsedBelowThePlacedObjects()
+    public void SceneHereShowsTwoListsAndObjectControlsDrawsTheEditorsAndTheFurnitureCatalogueIsCollapsedBelowThePlacedObjects()
     {
-        // UI 2 item 1: Scene here draws the furniture and actor tabs' own editors; Open in its tab keeps the tab switch.
+        // OC (design r2, 3.4): Scene here no longer draws an editor; it shows "Editing in Object controls" and Open in
+        // its tab keeps the tab switch. Its rows select through the coordinator.
         const string scene = "RSyncStageCraft.Ui.SceneHereTab";
         const string furniture = "RSyncStageCraft.Ui.FurnitureWindow";
         const string actors = "RSyncStageCraft.Ui.ActorWindow";
-        Assert.Contains(Plugin.Callers(target => target.Type == furniture && target.Name == "DrawSelectedHere"),
-            caller => caller.Type == scene && caller.Name == "DrawEditor");
-        Assert.Contains(Plugin.Callers(target => target.Type == actors && target.Name == "DrawSelectedHere"),
+        Assert.DoesNotContain(Plugin.Callers(target => target.Name == "DrawSelectedHere"),
+            caller => caller.Type.StartsWith(scene, StringComparison.Ordinal));
+        Assert.Equal(new[] { new MethodName(ObjectControlsType, "Draw") },
+            Plugin.Callers(target => target.Type == furniture && target.Name == "DrawSelectedHere").ToArray());
+        Assert.Contains(Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.ObjectControlsPlaceholder" && target.Name == "Draw"),
             caller => caller.Type == scene && caller.Name == "DrawEditor");
         Assert.Contains(Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.MainWindowNavigation" && target.Name == "RequestSelect"),
             caller => caller.Type == scene && caller.Name == "DrawEditor");
-        // A row click selects in place: the editor's button is Scene here's only tab switch.
+        // A row click selects through the coordinator: the editor line's button is Scene here's only tab switch.
         Assert.All(Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.MainWindowNavigation" && target.Name == "RequestSelect")
                 .Where(caller => caller.Type.StartsWith(scene, StringComparison.Ordinal)),
             caller => Assert.Equal(new MethodName(scene, "DrawEditor"), caller));
-        foreach (var (target, caller) in new[] { ("DrawProperties", "DrawSelectedHere"), ("DrawLightProperties", "DrawSelectedHere"),
-                     ("DrawProperties", "DrawPlaced"), ("DrawLightProperties", "DrawPlaced") })
-            Assert.Contains(Plugin.Callers(method => method.Type == furniture && method.Name == target),
-                method => method.Type == furniture && method.Name == caller);
+        Assert.Contains(Plugin.Callers(target => target.Type == SelectionCoordinatorType && target.Name == "Select"),
+            caller => caller.Type.StartsWith(scene, StringComparison.Ordinal) && caller.Name.StartsWith("<DrawRows>", StringComparison.Ordinal));
+        Assert.Contains(Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.SceneHere" && target.Name == "Split"),
+            caller => caller.Type == scene && caller.Name == "Draw");
+        // The tab's lists never reach a gizmo controller directly.
+        Assert.DoesNotContain(Plugin.ReferenceCallers(target => target.Name == "Select" &&
+                target.Type is "RSyncStageCraft.Core.Furniture.FurnitureGizmoController" or HumanPuppetNamespace + "HumanGizmoController"),
+            caller => caller.Type.StartsWith(scene, StringComparison.Ordinal) || caller.Type.StartsWith(furniture, StringComparison.Ordinal) ||
+                caller.Type.StartsWith(actors, StringComparison.Ordinal) || caller.Type.StartsWith("RSyncStageCraft.Ui.HumanActorsSection", StringComparison.Ordinal));
+        // The furniture editors are drawn only through DrawSelectedHere (not below the tab's list any more).
+        foreach (var target in new[] { "DrawProperties", "DrawLightProperties" })
+            Assert.Equal(new[] { new MethodName(furniture, "DrawSelectedHere") },
+                Plugin.Callers(method => method.Type == furniture && method.Name == target).ToArray());
         Assert.Contains("Open in its tab", Plugin.UserStrings);
         // UI 2 item 2: the catalogue is under a header. Candidate S: Place light is drawn inside it, beside Place
         // Furniture, by the catalogue's selection row (no longer by the tab itself), and the catalogue draws that row first.
@@ -940,6 +965,80 @@ public sealed class ReleaseDebugSeparationTests
         // UI 2 item 8: Place actor here is drawn by the catalogue before its results.
         Assert.Contains(Plugin.Callers(target => target.Type == actors && target.Name == "DrawCatalogueSelection"),
             caller => caller.Type == actors && caller.Name == "DrawCatalogue");
+    }
+
+    [Fact]
+    public void ObjectControlsClosesBeforeAnyEditorAndThePerFrameChecksAndTheClaimComeBeforeTheOverlays()
+    {
+        // OC (design r2, 3.1 to 3.3), both builds. The calls are read in IL order.
+        const string furniture = "RSyncStageCraft.Ui.FurnitureWindow";
+        const string actors = "RSyncStageCraft.Ui.ActorWindow";
+        const string ui = "RSyncStageCraft.Ui.PluginUi";
+        static int First(IReadOnlyList<MethodName> calls, string type, string name)
+        {
+            var index = calls.ToList().FindIndex(call => call.Type == type && call.Name == name);
+            Assert.True(index >= 0, $"{type}.{name} is not called");
+            return index;
+        }
+        static int Last(IReadOnlyList<MethodName> calls, string type, string name)
+        {
+            var index = calls.ToList().FindLastIndex(call => call.Type == type && call.Name == name);
+            Assert.True(index >= 0, $"{type}.{name} is not called");
+            return index;
+        }
+
+        // Close is drawn and acted on before either editor; it discards the owning editor's edit, then deselects.
+        var draw = Plugin.Sequence(new MethodName(ObjectControlsType, "Draw"));
+        Assert.True(First(draw, ObjectControlsType, "ClosePressed") < First(draw, actors, "DrawSelectedHere"));
+        Assert.True(First(draw, ObjectControlsType, "ClosePressed") < First(draw, furniture, "DrawSelectedHere"));
+        var close = Plugin.Sequence(new MethodName(ObjectControlsType, "CloseNow"));
+        Assert.True(Last(close, actors, "DiscardEdits") < First(close, SelectionCoordinatorType, "Select"));
+        Assert.True(Last(close, furniture, "DiscardEdits") < First(close, SelectionCoordinatorType, "Select"));
+        var closers = Plugin.Callers(target => target.Type == ObjectControlsType && target.Name == "CloseNow").ToArray();
+        Assert.Contains(new MethodName(ObjectControlsType, "ClosePressed"), closers);
+        Assert.Contains(new MethodName(ObjectControlsType, "OnClose"), closers);
+        // The press is read at the mouse-down, also while a typed field is the active item.
+        var pressed = Plugin.Sequence(new MethodName(ObjectControlsType, "ClosePressed"));
+        First(pressed, "Dalamud.Bindings.ImGui.ImGui", "IsItemHovered");
+        First(pressed, "Dalamud.Bindings.ImGui.ImGui", "IsMouseClicked");
+
+        // The plugin's draw: last frame's rectangles kept, the here rule, the observers, Object controls' rectangle and the
+        // claim, then the overlays, then the windows.
+        var frame = Plugin.Sequence(new MethodName(ui, "Draw"));
+        var order = new[]
+        {
+            First(frame, "RSyncStageCraft.Ui.RscWindowTracker", "BeginFrame"),
+            First(frame, SelectionCoordinatorType, "ObserveHere"),
+            First(frame, actors, "ObserveSelection"),
+            First(frame, furniture, "ObserveSelection"),
+            First(frame, ObjectControlsType, "Prepare"),
+            First(frame, ui, "ClaimPress"),
+            First(frame, "RSyncStageCraft.Ui.FurnitureGizmoOverlay", "Draw"),
+            First(frame, "RSyncStageCraft.Ui.HumanGizmoOverlay", "Draw"),
+            First(frame, "Dalamud.Interface.Windowing.WindowSystem", "Draw"),
+        };
+        Assert.Equal<int>(order.Order(), order);
+
+        // Each overlay skips before it pushes any style or begins its window, and reaches ImGuizmo only through the pass.
+        foreach (var overlay in new[] { "RSyncStageCraft.Ui.FurnitureGizmoOverlay", "RSyncStageCraft.Ui.HumanGizmoOverlay" })
+        {
+            var calls = Plugin.Sequence(new MethodName(overlay, "Draw"));
+            var skip = First(calls, "RSyncStageCraft.Ui.GizmoInputClaim", "SkipGizmo");
+            Assert.True(skip < First(calls, "Dalamud.Interface.Utility.Raii.ImRaii", "PushStyle"), overlay);
+            Assert.True(skip < First(calls, "RSyncStageCraft.Ui.GizmoPass", "Run"), overlay);
+            Assert.DoesNotContain(calls, call => call.Type is "RSyncStageCraft.Ui.IGizmoNative" or "RSyncStageCraft.Ui.DalamudGizmoNative");
+        }
+        // Only the seam calls ImGuizmo, and its one Enable is the existing Enable(true) (GizmoNative.cs; the source scan
+        // in ObjectControlsTests checks the argument).
+        Assert.All(Plugin.ReferenceCallers(target => target.Type == "Dalamud.Bindings.ImGuizmo.ImGuizmo"),
+            caller => Assert.Equal("RSyncStageCraft.Ui.DalamudGizmoNative", caller.Type));
+        Assert.Equal(new[] { new MethodName("RSyncStageCraft.Ui.DalamudGizmoNative", "EnableInput") },
+            Plugin.ReferenceCallers(target => target.Type == "Dalamud.Bindings.ImGuizmo.ImGuizmo" && target.Name == "Enable").ToArray());
+
+        // The new labels are in both builds.
+        foreach (var text in new[] { ObjectControlsTitle, "Editing in Object controls", "Close##rsc-object-controls-close",
+                     "The selected object is no longer here.", "Furnishings & lights" })
+            Assert.True(Plugin.UserStrings.Contains(text), text);
     }
 
     [Fact]
@@ -1114,7 +1213,10 @@ public sealed class ReleaseDebugSeparationTests
             I1UiTypes.Any(type => caller.Type.StartsWith(type, StringComparison.Ordinal)) ||
             caller.Type.StartsWith("RSyncStageCraft.Ui.ActorWindow", StringComparison.Ordinal) ||
             caller.Type.StartsWith("RSyncStageCraft.Ui.AppearanceWindow", StringComparison.Ordinal) ||
-            caller.Type.StartsWith("RSyncStageCraft.Ui.SceneHereTab", StringComparison.Ordinal);
+            caller.Type.StartsWith("RSyncStageCraft.Ui.SceneHereTab", StringComparison.Ordinal) ||
+            caller.Type.StartsWith("RSyncStageCraft.Ui.ObjectControls", StringComparison.Ordinal) ||
+            caller.Type.StartsWith(SelectionCoordinatorType, StringComparison.Ordinal) ||
+            caller.Type.StartsWith("RSyncStageCraft.Ui.ConnectionSelectionTargets", StringComparison.Ordinal);
         var calls = Plugin.CalledBy(InUi).ToArray();
         // No human create or transform is sent from the UI itself (the HV-6 run is the only sender, as before).
         Assert.DoesNotContain(calls, target => target.Name is "PlaceHumanAsync" or "SetHumanTransformAsync");
@@ -1586,6 +1688,14 @@ public sealed class ReleaseDebugSeparationTests
         /// <summary>Methods whose IL calls, constructs or takes the address of a matching method.</summary>
         public IEnumerable<MethodName> Callers(Func<MethodName, bool> target) =>
             bodies.Where(body => body.Calls.Any(target)).Select(body => body.Method).Distinct();
+
+        /// <summary>
+        /// OC: the calls in one method's IL, in IL order (resolved as
+        /// <see cref="ReferenceCallers"/> resolves them); overloads are joined in
+        /// declaration order. Empty when no such method has a body.
+        /// </summary>
+        public IReadOnlyList<MethodName> Sequence(MethodName method) =>
+            referenceBodies.Where(body => body.Method == method).SelectMany(body => body.Calls).ToArray();
 
         /// <summary>Every method (resolved as <see cref="ReferenceCallers"/> resolves it) that a matching method's IL calls.</summary>
         public IEnumerable<MethodName> CalledBy(Func<MethodName, bool> caller) =>

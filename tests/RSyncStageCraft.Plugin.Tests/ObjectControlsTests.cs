@@ -1,0 +1,673 @@
+using System.Numerics;
+using System.Text.RegularExpressions;
+using RSyncStageCraft.Core.Furniture;
+using RSyncStageCraft.Core.Protocol;
+using RSyncStageCraft.Ui;
+
+namespace RSyncStageCraft.Tests;
+
+/// <summary>
+/// OC (design r2, section 3): the selection coordinator, Object controls'
+/// placement, the input claim, the five-row lists' scroll and the ImGuizmo
+/// seam, without ImGui or a native binding.
+/// </summary>
+public sealed class ObjectControlsTests
+{
+    private static RscObjectId Id(int last) => new(new Guid($"00000000-0000-0000-0000-{last:D12}"));
+
+    private static readonly RscObjectId Chair = Id(1);
+    private static readonly RscObjectId Lamp = Id(2);
+    private static readonly RscObjectId Human = Id(3);
+    private static readonly RscObjectId OtherHuman = Id(4);
+
+    /// <summary>The two gizmo controllers and the here rule, recorded.</summary>
+    private sealed class Targets : ISelectionTargets
+    {
+        internal HashSet<RscObjectId> Humans { get; } = [];
+
+        internal HashSet<RscObjectId> Here { get; } = [];
+
+        internal List<string> Calls { get; } = [];
+
+        internal List<(RscObjectId Id, bool Human)> HereChecks { get; } = [];
+
+        public RscObjectId? ObjectSelected { get; private set; }
+
+        public RscObjectId? HumanSelected { get; private set; }
+
+        public bool HumansAvailable { get; set; } = true;
+
+        public void SelectObject(RscObjectId? objectId)
+        {
+            Calls.Add($"object {Name(objectId)}");
+            ObjectSelected = objectId;
+        }
+
+        public void SelectHuman(RscObjectId? objectId)
+        {
+            Calls.Add($"human {Name(objectId)}");
+            HumanSelected = objectId;
+        }
+
+        public bool IsHuman(RscObjectId objectId) => Humans.Contains(objectId);
+
+        public bool IsHere(RscObjectId objectId, bool human)
+        {
+            HereChecks.Add((objectId, human));
+            return Here.Contains(objectId);
+        }
+
+        private static string Name(RscObjectId? objectId) => objectId is { } id ? id.Value.ToString()[^1..] : "none";
+    }
+
+    /// <summary>Object controls' open state as Dalamud holds it: written by the coordinator, closed by Esc.</summary>
+    private sealed class OpenState
+    {
+        internal bool IsOpen { get; set; }
+
+        internal List<bool> Writes { get; } = [];
+
+        internal int Fronts { get; private set; }
+
+        internal void Write(bool open)
+        {
+            Writes.Add(open);
+            IsOpen = open;
+        }
+
+        internal void Front() => Fronts++;
+    }
+
+    private static (SelectionCoordinator Selection, Targets Targets, OpenState Open) Coordinator()
+    {
+        var targets = new Targets();
+        targets.Humans.UnionWith([Human, OtherHuman]);
+        targets.Here.UnionWith([Chair, Lamp, Human, OtherHuman]);
+        var open = new OpenState();
+        var selection = new SelectionCoordinator(targets);
+        selection.Attach(open.Write, open.Front);
+        return (selection, targets, open);
+    }
+
+    // ---- The selection coordinator ----------------------------------------
+
+    [Fact]
+    public void ASelectRoutesByKindAndAlwaysClearsTheOtherGizmo()
+    {
+        var (selection, targets, _) = Coordinator();
+
+        selection.Select(Chair);
+        Assert.Equal<string>(["human none", "object 1"], targets.Calls);
+        Assert.Equal(Chair, selection.Selected);
+        Assert.False(selection.SelectedIsHuman);
+
+        // A human goes to the human gizmo, never through the furniture gizmo first (no later take-over).
+        targets.Calls.Clear();
+        selection.Select(Human);
+        Assert.Equal<string>(["object none", "human 3"], targets.Calls);
+        Assert.Null(targets.ObjectSelected);
+        Assert.Equal(Human, selection.Selected);
+        Assert.True(selection.SelectedIsHuman);
+
+        targets.Calls.Clear();
+        selection.Select(Lamp);
+        Assert.Equal<string>(["human none", "object 2"], targets.Calls);
+        Assert.Null(targets.HumanSelected);
+        Assert.Equal(Lamp, selection.Selected);
+
+        targets.Calls.Clear();
+        selection.Select(null);
+        Assert.Equal<string>(["human none", "object none"], targets.Calls);
+        Assert.Null(selection.Selected);
+    }
+
+    [Fact]
+    public void WithoutTheHumanGizmoAHumanIsNeverSelected()
+    {
+        var (selection, targets, open) = Coordinator();
+        targets.HumansAvailable = false;
+
+        selection.Select(Human);
+
+        Assert.Null(selection.Selected);
+        Assert.Null(targets.ObjectSelected);
+        Assert.Null(targets.HumanSelected);
+        Assert.Empty(open.Writes);
+        Assert.Equal(0, selection.Changes);
+    }
+
+    [Fact]
+    public void ObjectControlsOpenStateIsWrittenOnlyOnASelectionChange()
+    {
+        var (selection, _, open) = Coordinator();
+
+        selection.Select(Chair);
+        Assert.Equal<bool>([true], open.Writes);
+        Assert.Equal(1, selection.Changes);
+
+        // The same selection again (every frame, a repeated click): nothing is written.
+        selection.Select(Chair);
+        Assert.Equal<bool>([true], open.Writes);
+        Assert.Equal(1, selection.Changes);
+
+        // Another object: still open, on the new target.
+        selection.Select(Human);
+        Assert.Equal<bool>([true, true], open.Writes);
+        Assert.Equal(2, selection.Changes);
+
+        selection.Select(null);
+        Assert.Equal<bool>([true, true, false], open.Writes);
+        selection.Select(null);
+        Assert.Equal<bool>([true, true, false], open.Writes);
+        Assert.Equal(3, selection.Changes);
+    }
+
+    [Fact]
+    public void AnEscCloseIsNotUndoneAndTheNextSelectionReopens()
+    {
+        // Dalamud's Esc sets IsOpen false; the coordinator never rewrites it per frame. OnClose deselects in the next
+        // frame; a later selection opens Object controls again.
+        var (selection, _, open) = Coordinator();
+        selection.Select(Chair);
+        open.IsOpen = false;
+
+        // The one frame between the Esc and OnClose: the same selection is not a change.
+        selection.Select(Chair);
+        Assert.False(open.IsOpen);
+
+        selection.Select(null);
+        Assert.False(open.IsOpen);
+        selection.Select(Chair);
+        Assert.True(open.IsOpen);
+        Assert.Equal<bool>([true, false, true], open.Writes);
+    }
+
+    [Fact]
+    public void BringToFrontOnlyBringsObjectControlsForward()
+    {
+        var (selection, targets, open) = Coordinator();
+        selection.Select(Chair);
+        targets.Calls.Clear();
+
+        selection.BringToFront();
+
+        Assert.Equal(1, open.Fronts);
+        Assert.Empty(targets.Calls);
+        Assert.Equal<bool>([true], open.Writes);
+        Assert.Equal(Chair, selection.Selected);
+    }
+
+    [Fact]
+    public void TheHereRuleDropsASelectionThatIsNoLongerHereByItsKind()
+    {
+        var (selection, targets, open) = Coordinator();
+        Assert.False(selection.ObserveHere());
+        Assert.Empty(targets.HereChecks);
+
+        selection.Select(Chair);
+        Assert.False(selection.ObserveHere());
+        Assert.Equal((Chair, false), targets.HereChecks[^1]);
+
+        // A deleted (or moved, or disconnected) object is dropped, whichever tab selected it; Object controls closes.
+        targets.Here.Remove(Chair);
+        Assert.True(selection.ObserveHere());
+        Assert.Null(selection.Selected);
+        Assert.Equal(SelectionCoordinator.GoneNotice, selection.Notice);
+        Assert.Equal<bool>([true, false], open.Writes);
+
+        // A human is checked by the human rule.
+        selection.Select(Human);
+        Assert.Null(selection.Notice);
+        Assert.False(selection.ObserveHere());
+        Assert.Equal((Human, true), targets.HereChecks[^1]);
+        targets.Here.Remove(Human);
+        Assert.True(selection.ObserveHere());
+        Assert.Null(targets.HumanSelected);
+        Assert.Equal(SelectionCoordinator.GoneNotice, selection.Notice);
+
+        // Nothing selected: nothing to drop, and the notice stays until the next selection.
+        Assert.False(selection.ObserveHere());
+        Assert.Equal(SelectionCoordinator.GoneNotice, selection.Notice);
+        selection.Select(Lamp);
+        Assert.Null(selection.Notice);
+    }
+
+    [Fact]
+    public void ADeselectKeepsTheNoticeOnlyUntilSomethingIsSelected()
+    {
+        var (selection, targets, _) = Coordinator();
+        selection.Select(Chair);
+        targets.Here.Clear();
+        selection.ObserveHere();
+
+        // Deselecting again does not clear the notice; selecting does.
+        selection.Select(null);
+        Assert.Equal(SelectionCoordinator.GoneNotice, selection.Notice);
+        targets.Here.Add(Lamp);
+        selection.Select(Lamp);
+        Assert.Null(selection.Notice);
+    }
+
+    [Fact]
+    public void ACloseThatDiscardsAHalfTypedFieldNeverCommitsIt()
+    {
+        // OC (design r2, Close cancellation): Close discards the owning editor's open edit before the selection is
+        // cleared, so the field's deactivation by that click finds no open edit and nothing is sent.
+        var context = new EditContext(Chair, TestLocations.Default, 1, 1, new ObjectRevision(3));
+        var session = new EditCommitSession();
+        session.Observe(context);
+        Assert.Equal(new EditStep(EditDecision.None, true), session.Step(context, new EditSignals("position-x", ["position-x"], [], false, false)));
+        Assert.True(session.IsOpen);
+
+        // Close: DiscardEdits (the session closes, the draft is reset), then the selection is cleared.
+        session.Close();
+        Assert.False(session.Observe(null));
+
+        // The deactivation the click caused, in a later frame: no commit.
+        Assert.Equal(EditStep.Nothing, session.Step(context, new EditSignals(null, [], [], false, false)));
+        Assert.False(session.IsOpen);
+
+        // Without the discard first, the same deactivation would have committed the half-typed value.
+        var kept = new EditCommitSession();
+        kept.Observe(context);
+        kept.Step(context, new EditSignals("position-x", ["position-x"], [], false, false));
+        kept.Observe(context);
+        Assert.Equal(new EditStep(EditDecision.Commit, false), kept.Step(context, new EditSignals(null, [], [], false, false)));
+    }
+
+    // ---- Placement --------------------------------------------------------
+
+    private static readonly ScreenRect Viewport = new(Vector2.Zero, new Vector2(1920, 1080));
+    private static readonly Vector2 Size = new(390, 470);
+    private static readonly float Clearance = 1080 * ObjectControlsPlacement.GizmoRadiusShare + ObjectControlsPlacement.Margin;
+
+    private static void Near(Vector2 expected, Vector2 actual)
+    {
+        Assert.InRange(actual.X, expected.X - 0.01f, expected.X + 0.01f);
+        Assert.InRange(actual.Y, expected.Y - 0.01f, expected.Y + 0.01f);
+    }
+
+    [Fact]
+    public void ObjectControlsSitsRightOfTheGizmosAreaOrLeftWhenTheRightDoesNotFit()
+    {
+        Assert.InRange(ObjectControlsPlacement.Clearance(Viewport), 110.39f, 110.41f);
+        Near(new Vector2(500 + Clearance, 500 - 235), ObjectControlsPlacement.Beside(new Vector2(500, 500), Viewport, Size));
+        Near(new Vector2(1700 - Clearance - 390, 500 - 235), ObjectControlsPlacement.Beside(new Vector2(1700, 500), Viewport, Size));
+
+        // Never over the gizmo's area: the window's nearest edge is the clearance away from the target.
+        var right = ScreenRect.Of(ObjectControlsPlacement.Beside(new Vector2(500, 500), Viewport, Size), Size);
+        Assert.False(right.Contains(new Vector2(500 + Clearance - 1, 500)));
+    }
+
+    [Fact]
+    public void ThePlacementIsClampedToTheViewport()
+    {
+        var placement = new ObjectControlsPlacement();
+        placement.Follow(Chair);
+
+        Near(new Vector2(500 + Clearance, 0), placement.Place(new Vector2(500, 100), true, Viewport, Size, held: false));
+        Near(new Vector2(500 + Clearance, 1080 - 470), placement.Place(new Vector2(500, 1000), true, Viewport, Size, held: false));
+        Assert.False(placement.OffScreen);
+
+        // A window larger than the viewport keeps its top-left corner inside.
+        Near(Vector2.Zero, ObjectControlsPlacement.Clamp(new Vector2(-50, -50), Viewport, new Vector2(3000, 2000)));
+    }
+
+    [Fact]
+    public void ObjectControlsHoldsStillWhileHeldAndWithoutACamera()
+    {
+        var placement = new ObjectControlsPlacement();
+        placement.Follow(Chair);
+
+        // No camera on the first frame: the viewport's centre.
+        Near(new Vector2(960 - 195, 540 - 235), placement.Place(null, false, Viewport, Size, held: false));
+        var first = placement.Place(new Vector2(500, 500), true, Viewport, Size, held: false);
+        Near(new Vector2(500 + Clearance, 265), first);
+
+        // Hovered, an item active or a popup open: the rectangle the player sees stays put while the target moves.
+        Assert.Equal(first, placement.Place(new Vector2(800, 300), true, Viewport, Size, held: true));
+        // Then the camera is lost: where it was.
+        Assert.Equal(first, placement.Place(null, false, Viewport, Size, held: false));
+    }
+
+    [Fact]
+    public void AnOffScreenTargetPutsObjectControlsAtTheNearestViewportEdge()
+    {
+        var placement = new ObjectControlsPlacement();
+        placement.Follow(Chair);
+        placement.Place(new Vector2(500, 500), true, Viewport, Size, held: false);
+
+        // Outside the viewport: beside the clamped point.
+        Near(new Vector2(1920 - Clearance - 390, 265), placement.Place(new Vector2(2500, 500), true, Viewport, Size, held: false));
+        Assert.True(placement.OffScreen);
+
+        // Behind the camera (no projection): the edge nearest to where it was.
+        var start = new ObjectControlsPlacement();
+        start.Follow(Chair);
+        start.Place(new Vector2(500, 500), true, Viewport, Size, held: false);
+        Near(new Vector2(500 + Clearance, 0), start.Place(null, true, Viewport, Size, held: false));
+        Assert.True(start.OffScreen);
+
+        // Back on screen: beside the target again.
+        Near(new Vector2(500 + Clearance, 265), start.Place(new Vector2(500, 500), true, Viewport, Size, held: false));
+        Assert.False(start.OffScreen);
+    }
+
+    [Fact]
+    public void ADragKeepsItsOffsetOnlyWhenTheWindowMovedAndUntilTheTargetChanges()
+    {
+        var placement = new ObjectControlsPlacement();
+        placement.Follow(Chair);
+        var target = new Vector2(500, 500);
+        var at = placement.Place(target, true, Viewport, Size, held: false);
+
+        // A click on the title or background also sets ImGui's moving window: no offset.
+        placement.BeginDrag(at);
+        Assert.True(placement.Dragging);
+        placement.EndDrag(at + new Vector2(0.25f, 0), target);
+        Assert.False(placement.Dragging);
+        Assert.Null(placement.Offset);
+
+        // A real drag keeps the new offset from the target.
+        placement.BeginDrag(at);
+        placement.BeginDrag(at + new Vector2(10, 0));
+        var dropped = new Vector2(100, 600);
+        placement.EndDrag(dropped, target);
+        Assert.Equal(dropped - target, placement.Offset);
+        Assert.Equal(dropped, placement.Last);
+        Near(new Vector2(150, 550), placement.Place(new Vector2(550, 450), true, Viewport, Size, held: false));
+
+        // The same target keeps it; a new target resets it.
+        placement.Follow(Chair);
+        Assert.NotNull(placement.Offset);
+        placement.Follow(Lamp);
+        Assert.Null(placement.Offset);
+        Assert.Equal(Lamp, placement.TargetId);
+        Near(new Vector2(500 + Clearance, 265), placement.Place(target, true, Viewport, Size, held: false));
+    }
+
+    [Fact]
+    public void ADragEndedWhileTheTargetIsOffScreenKeepsNoOffset()
+    {
+        var placement = new ObjectControlsPlacement();
+        placement.Follow(Chair);
+        placement.Place(null, true, Viewport, Size, held: false);
+        Assert.True(placement.OffScreen);
+
+        placement.BeginDrag(new Vector2(0, 0));
+        placement.EndDrag(new Vector2(300, 300), null);
+
+        Assert.Null(placement.Offset);
+        Assert.Equal(new Vector2(300, 300), placement.Last);
+    }
+
+    // ---- The input claim --------------------------------------------------
+
+    private static readonly ScreenRect Controls = new(new Vector2(600, 200), new Vector2(990, 670));
+    private static readonly ScreenRect MainWindow = new(new Vector2(50, 50), new Vector2(450, 650));
+
+    private static GizmoClaimInputs Inputs(bool pressed = true, Vector2? mouse = null, bool hovered = false, bool active = false,
+        bool popup = false, bool firstFrame = false, ScreenRect? now = null, ScreenRect? last = null, ScreenRect[]? others = null) =>
+        new(pressed, mouse ?? new Vector2(1500, 900), hovered, active, popup, firstFrame, now, last, others ?? []);
+
+    [Fact]
+    public void OnlyAPressIsEverClaimed()
+    {
+        Assert.False(GizmoInputClaim.Claimed(Inputs(pressed: false, hovered: true, popup: true, firstFrame: true,
+            now: Controls, mouse: Controls.Center)));
+        Assert.False(GizmoInputClaim.Claimed(Inputs()));
+    }
+
+    [Fact]
+    public void APopupAnOpeningWindowAHoveredWindowOrAnActiveItemClaimsThePressAnywhere()
+    {
+        Assert.True(GizmoInputClaim.Claimed(Inputs(popup: true)));
+        Assert.True(GizmoInputClaim.Claimed(Inputs(firstFrame: true)));
+        Assert.True(GizmoInputClaim.Claimed(Inputs(hovered: true)));
+        Assert.True(GizmoInputClaim.Claimed(Inputs(active: true)));
+    }
+
+    [Fact]
+    public void ObjectControlsClaimsItsRectanglesWithAMarginAndOtherWindowsTheirOwnRectangle()
+    {
+        var margin = GizmoInputClaim.Margin;
+        // This frame's rectangle (as the pre-pass fixed it) and last frame's, each with the margin.
+        Assert.True(GizmoInputClaim.Claimed(Inputs(now: Controls, mouse: Controls.Center)));
+        Assert.True(GizmoInputClaim.Claimed(Inputs(now: Controls, mouse: Controls.Max + new Vector2(margin - 1))));
+        Assert.False(GizmoInputClaim.Claimed(Inputs(now: Controls, mouse: Controls.Max + new Vector2(margin + 1))));
+        Assert.True(GizmoInputClaim.Claimed(Inputs(last: Controls, mouse: Controls.Min - new Vector2(margin - 1))));
+
+        // The main window's last rectangle, without a margin.
+        Assert.True(GizmoInputClaim.Claimed(Inputs(others: [MainWindow], mouse: MainWindow.Center)));
+        Assert.False(GizmoInputClaim.Claimed(Inputs(others: [MainWindow], mouse: MainWindow.Max + new Vector2(1))));
+    }
+
+    [Fact]
+    public void AWindowNotDrawnLastFrameClaimsTheViewportOnlyWhileItOpens()
+    {
+        Assert.True(GizmoInputClaim.Opening(1, drawnLast: false));
+        Assert.True(GizmoInputClaim.Opening(GizmoInputClaim.OpeningFrames, drawnLast: false));
+        // Collapsed (never drawn) after its opening: it stops claiming.
+        Assert.False(GizmoInputClaim.Opening(GizmoInputClaim.OpeningFrames + 1, drawnLast: false));
+        Assert.False(GizmoInputClaim.Opening(1, drawnLast: true));
+        Assert.False(GizmoInputClaim.Opening(0, drawnLast: false));
+    }
+
+    [Fact]
+    public void AClaimedPressSkipsTheGizmoOnlyWhileTheOverlayIsIdle()
+    {
+        Assert.True(GizmoInputClaim.SkipGizmo(claimedPress: true, dragging: false));
+        // A drag in progress always runs to its end.
+        Assert.False(GizmoInputClaim.SkipGizmo(claimedPress: true, dragging: true));
+        Assert.False(GizmoInputClaim.SkipGizmo(claimedPress: false, dragging: false));
+        Assert.False(GizmoInputClaim.SkipGizmo(claimedPress: false, dragging: true));
+    }
+
+    [Fact]
+    public void TheWindowTrackerKeepsLastFramesRectanglesAndHandles()
+    {
+        var tracker = new RscWindowTracker();
+        tracker.BeginFrame();
+        tracker.Record(RscWindowTracker.Main, 11, MainWindow.Min, MainWindow.Size);
+        tracker.Record(RscWindowTracker.ObjectControls, 0, Controls.Min, Controls.Size);
+        Assert.False(tracker.DrawnLast(RscWindowTracker.Main));
+
+        tracker.BeginFrame();
+        Assert.True(tracker.DrawnLast(RscWindowTracker.Main));
+        Assert.Equal(MainWindow, tracker.LastRect(RscWindowTracker.Main));
+        Assert.Equal((nint)11, tracker.LastHandle(RscWindowTracker.Main));
+        // A zero handle is never offered as a window.
+        Assert.Equal<nint>([11], tracker.LastHandles);
+        Assert.Equal<ScreenRect>([MainWindow], tracker.LastRectsExcept(RscWindowTracker.ObjectControls));
+
+        // A window not drawn this frame is gone from the next frame's records.
+        tracker.BeginFrame();
+        Assert.False(tracker.DrawnLast(RscWindowTracker.Main));
+        Assert.Null(tracker.LastRect(RscWindowTracker.ObjectControls));
+        Assert.Empty(tracker.LastHandles);
+    }
+
+    // ---- The five-row lists -----------------------------------------------
+
+    [Fact]
+    public void AListScrollsASelectionMadeElsewhereIntoViewOnce()
+    {
+        var follow = new ListFollow();
+        const float pitch = 26f;
+        const float visible = 5 * pitch;
+
+        // Row 7 of a scrolled-to-top list: scrolled to once.
+        Assert.Equal(7 * pitch, follow.Due(1, 7, pitch, 0, visible));
+        Assert.Null(follow.Due(1, 7, pitch, 0, visible));
+
+        // A new selection already fully shown: nothing to do.
+        Assert.Null(follow.Due(2, 2, pitch, 0, visible));
+        // A selection in the other list (not in this one): nothing, and it is not retried later.
+        Assert.Null(follow.Due(3, -1, pitch, 0, visible));
+        Assert.Null(follow.Due(3, 9, pitch, 0, visible));
+
+        // Partly shown is scrolled to its top.
+        Assert.Equal(4 * pitch, ListFollow.Into(4, pitch, 10, visible));
+        Assert.Equal(0f, ListFollow.Into(0, pitch, 10, visible));
+    }
+
+    // ---- The ImGuizmo seam -------------------------------------------------
+
+    /// <summary>A recording stand-in for Dalamud's ImGuizmo, with another plugin's interaction in its shared state.</summary>
+    private sealed class RecordingGizmo : IGizmoNative
+    {
+        internal List<string> Calls { get; } = [];
+
+        internal bool Using { get; set; }
+
+        internal bool Over { get; set; }
+
+        internal bool Changes { get; set; }
+
+        /// <summary>Another plugin's drag in ImGuizmo's shared state, cleared only by disabling ImGuizmo.</summary>
+        internal bool OtherOwnersInteraction { get; set; } = true;
+
+        public void SetId(int id) => Calls.Add($"SetId {id}");
+
+        public void SetDrawList(nint drawList) => Calls.Add($"SetDrawList {drawList}");
+
+        public void SetOrthographic(bool orthographic) => Calls.Add($"SetOrthographic {orthographic}");
+
+        public void SetRect(float x, float y, float width, float height) => Calls.Add($"SetRect {x} {y} {width} {height}");
+
+        public void BeginFrame() => Calls.Add("BeginFrame");
+
+        public void EnableInput() => Calls.Add("EnableInput");
+
+        public bool Manipulate(ref Matrix4x4 view, ref Matrix4x4 projection, int operation, ref Matrix4x4 matrix)
+        {
+            Calls.Add($"Manipulate {operation}");
+            if (Changes)
+                matrix.M41 += 1;
+            return Changes;
+        }
+
+        public bool IsUsing()
+        {
+            Calls.Add("IsUsing");
+            return Using;
+        }
+
+        public bool IsOver()
+        {
+            Calls.Add("IsOver");
+            return Over;
+        }
+    }
+
+    private static readonly GizmoCamera Camera = new(Matrix4x4.Identity, Matrix4x4.Identity, false, new Vector2(1, 2), new Vector2(3, 4));
+
+    /// <summary>One overlay frame as the overlays run it: the claim first, then the pass.</summary>
+    private static GizmoPassResult? Frame(RecordingGizmo native, bool claimedPress, bool dragging, Action? before = null)
+    {
+        if (GizmoInputClaim.SkipGizmo(claimedPress, dragging))
+            return null;
+        var matrix = Matrix4x4.Identity;
+        return GizmoPass.Run(native, 42, 7, Camera, 3, ref matrix, before);
+    }
+
+    [Fact]
+    public void TheGizmoPassMakesTheOverlaysCallsInTheirOrder()
+    {
+        var native = new RecordingGizmo();
+        var matrix = Matrix4x4.Identity;
+
+        var result = GizmoPass.Run(native, 42, 7, Camera, 3, ref matrix, () => native.Calls.Add("outline"));
+
+        Assert.Equal<string>(
+            ["SetId 42", "SetDrawList 7", "SetOrthographic False", "SetRect 1 2 3 4", "BeginFrame", "EnableInput", "outline",
+                "Manipulate 3", "IsUsing", "IsOver", "SetId -1"],
+            native.Calls);
+        Assert.Equal(new GizmoPassResult(false, false, false), result);
+    }
+
+    [Fact]
+    public void WhileTheGizmoIsUsedIsOverIsNotAskedAndTheChangeReachesTheMatrix()
+    {
+        var native = new RecordingGizmo { Using = true, Changes = true };
+        var matrix = Matrix4x4.Identity;
+
+        var result = GizmoPass.Run(native, 42, 7, Camera, 1, ref matrix);
+
+        Assert.DoesNotContain("IsOver", native.Calls);
+        Assert.Equal(new GizmoPassResult(true, true, true), result);
+        Assert.Equal(1f, matrix.M41);
+
+        var hovered = new RecordingGizmo { Over = true };
+        Assert.Equal(new GizmoPassResult(false, false, true), GizmoPass.Run(hovered, 42, 7, Camera, 1, ref matrix));
+    }
+
+    [Fact]
+    public void AClaimedPressMakesNoImGuizmoCallAndLeavesAnotherPluginsInteraction()
+    {
+        // OC (owner's review, design r2): no Enable(false), and no call at all on a claimed press while idle.
+        var native = new RecordingGizmo();
+
+        Assert.Null(Frame(native, claimedPress: true, dragging: false));
+
+        Assert.Empty(native.Calls);
+        Assert.True(native.OtherOwnersInteraction);
+    }
+
+    [Fact]
+    public void ADragInProgressRunsThroughAClaimedPress()
+    {
+        var native = new RecordingGizmo { Using = true };
+
+        var result = Frame(native, claimedPress: true, dragging: true);
+
+        Assert.NotNull(result);
+        Assert.True(result.Value.InUse);
+        Assert.Contains("Manipulate 3", native.Calls);
+        Assert.Single(native.Calls, call => call == "EnableInput");
+        Assert.True(native.OtherOwnersInteraction);
+    }
+
+    [Fact]
+    public void TheSeamOffersNoWayToDisableImGuizmo()
+    {
+        var methods = typeof(IGizmoNative).GetMethods();
+        Assert.Equal<string>(
+            ["BeginFrame", "EnableInput", "IsOver", "IsUsing", "Manipulate", "SetDrawList", "SetId", "SetOrthographic", "SetRect"],
+            methods.Select(method => method.Name).Order(StringComparer.Ordinal));
+        Assert.Empty(typeof(IGizmoNative).GetMethod(nameof(IGizmoNative.EnableInput))!.GetParameters());
+        Assert.DoesNotContain(methods, method => method.Name.Contains("Disable", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void OnlyTheSeamCallsImGuizmoAndEveryEnablePassesTrue()
+    {
+        var root = RepositoryRoot();
+        var plugin = Path.Combine(root, "src", "RSyncStageCraft");
+        var calls = new Regex(@"\bImGuizmo\.\w+\s*\(", RegexOptions.CultureInvariant);
+        var enable = new Regex(@"\bImGuizmo\.Enable\s*\(\s*(?<value>[^)]*)\)", RegexOptions.CultureInvariant);
+        var callers = new List<string>();
+        var enables = new List<string>();
+        foreach (var file in Directory.EnumerateFiles(plugin, "*.cs", SearchOption.AllDirectories))
+        {
+            if (file.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.Ordinal) ||
+                file.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.Ordinal))
+                continue;
+            var text = File.ReadAllText(file);
+            if (calls.IsMatch(text))
+                callers.Add(Path.GetFileName(file));
+            enables.AddRange(enable.Matches(text).Select(match => match.Groups["value"].Value.Trim()));
+        }
+
+        Assert.Equal<string>(["GizmoNative.cs"], callers);
+        Assert.Equal<string>(["true"], enables);
+    }
+
+    private static string RepositoryRoot()
+    {
+        var directory = new DirectoryInfo(AppContext.BaseDirectory);
+        while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "RSyncStageCraft-Client.slnx")))
+            directory = directory.Parent;
+        return directory?.FullName ?? throw new InvalidOperationException("The repository root was not found.");
+    }
+}

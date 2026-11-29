@@ -15,6 +15,7 @@ public sealed class ActorEditingTests
     private static readonly RscObjectId Second = new(new Guid("00000000-0000-0000-0000-0000000000a2"));
     private static readonly SceneLocation Here = new(132, null);
     private static readonly SceneLocation Elsewhere = new(133, null);
+    private const long Session = 7;
 
     private static FurnitureUnsupportedReport Report(LocalObjectReportKind kind, string reason) =>
         new(First, "4242", null, reason, 1, kind);
@@ -95,13 +96,13 @@ public sealed class ActorEditingTests
         foreach (RscObjectId? other in new RscObjectId?[] { furniture, null })
         {
             var deletion = new ActorDeleteConfirmation();
-            deletion.ObserveSelection(First, Here, targetHere: true);
+            deletion.ObserveSelection(First, Here, targetHere: true, Session);
             deletion.Arm(First, Here);
-            deletion.ObserveSelection(First, Here, targetHere: true);
+            deletion.ObserveSelection(First, Here, targetHere: true, Session);
             Assert.Equal(First, deletion.Armed);
 
-            deletion.ObserveSelection(other, Here, targetHere: true);
-            deletion.ObserveSelection(First, Here, targetHere: true);
+            deletion.ObserveSelection(other, Here, targetHere: true, Session);
+            deletion.ObserveSelection(First, Here, targetHere: true, Session);
             Assert.Null(deletion.Armed);
             // The editor is drawn again for the same actor: it offers Delete, not Confirm delete.
             deletion.Sync(First, Here);
@@ -115,15 +116,15 @@ public sealed class ActorEditingTests
         // UI 2 r2 regression: the actor (human or non-human) is removed while its editor is hidden; the gizmo's cached
         // id stays the same, and only the scene snapshot no longer holds it.
         var deletion = new ActorDeleteConfirmation();
-        deletion.ObserveSelection(First, Here, targetHere: true);
+        deletion.ObserveSelection(First, Here, targetHere: true, Session);
         deletion.Arm(First, Here);
-        deletion.ObserveSelection(First, Here, targetHere: true);
+        deletion.ObserveSelection(First, Here, targetHere: true, Session);
         Assert.Equal(First, deletion.Armed);
 
-        deletion.ObserveSelection(First, Here, targetHere: false);
+        deletion.ObserveSelection(First, Here, targetHere: false, Session);
         Assert.Null(deletion.Armed);
         // A same-id actor shown again later starts from Delete, not Confirm delete.
-        deletion.ObserveSelection(First, Here, targetHere: true);
+        deletion.ObserveSelection(First, Here, targetHere: true, Session);
         deletion.Sync(First, Here);
         Assert.Null(deletion.Armed);
     }
@@ -143,7 +144,31 @@ public sealed class ActorEditingTests
     {
         var deletion = new ActorDeleteConfirmation();
         deletion.Arm(First, Here);
-        deletion.ObserveSelection(First, Elsewhere, targetHere: true);
+        deletion.ObserveSelection(First, Elsewhere, targetHere: true, Session);
+        Assert.Null(deletion.Armed);
+    }
+
+    [Fact]
+    public void ASessionChangeDisarmsConfirmDeleteWhileTheTargetStaysSelectedAndHere()
+    {
+        // OC (design r2): Object controls keeps the selection across a reconnect or another sign-in; a Confirm delete
+        // armed on the earlier session never carries over to the new one.
+        var deletion = new ActorDeleteConfirmation();
+        deletion.ObserveSelection(First, Here, targetHere: true, Session);
+        deletion.Arm(First, Here);
+        deletion.ObserveSelection(First, Here, targetHere: true, Session);
+        Assert.Equal(First, deletion.Armed);
+
+        deletion.ObserveSelection(First, Here, targetHere: true, Session + 1);
+        Assert.Null(deletion.Armed);
+        deletion.Sync(First, Here);
+        Assert.Null(deletion.Armed);
+
+        // Dropping to no session (0) and back also disarms, and an unchanged session keeps an arm.
+        deletion.Arm(First, Here);
+        deletion.ObserveSelection(First, Here, targetHere: true, Session + 1);
+        Assert.Equal(First, deletion.Armed);
+        deletion.ObserveSelection(First, Here, targetHere: true, 0);
         Assert.Null(deletion.Armed);
     }
 }
