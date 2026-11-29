@@ -102,14 +102,26 @@ public static class AppearanceLimits
     /// </summary>
     public const int HumanPackageFormatVersion = 3;
 
-    /// <summary>Format 3 declared-size bounds; formats 1 and 2 are unchanged.</summary>
+    /// <summary>Format 3 declared-size bounds; formats 1 and 2 use <see cref="MaximumLegacyMemberBytes"/>.</summary>
     public const long MaximumHumanGlamourerBytes = 1L * 1024 * 1024;
     public const long MaximumHumanPenumbraMetaBytes = 8L * 1024 * 1024;
     public const long MaximumHumanCustomizePlusBytes = 256L * 1024;
     public const long MaximumHumanFactsBytes = 256L * 1024;
     public const long MaximumHumanGlamourerReferenceBytes = 8L * 1024 * 1024;
     public const int MaximumFiles = 4096;
-    public const long MaximumBlobBytes = 64L * 1024 * 1024;
+    /// <summary>
+    /// P256: the per-file limit, 256 MiB. Every blob is at most this size; the
+    /// non-file members keep their own, smaller bounds (format 3 above, formats
+    /// 1 and 2 <see cref="MaximumLegacyMemberBytes"/>).
+    /// </summary>
+    public const long MaximumBlobBytes = 256L * 1024 * 1024;
+    /// <summary>
+    /// P256: formats 1 and 2 keep the Glamourer state, Penumbra meta and
+    /// Customize+ members at the earlier 64 MiB blob limit, checked in manifest
+    /// validation on the client and the server, so raising the per-file limit
+    /// raises only the redirected files.
+    /// </summary>
+    public const long MaximumLegacyMemberBytes = 64L * 1024 * 1024;
     public const long MaximumBundleBytes = 1024L * 1024 * 1024;
     public const int MaximumGamePathLength = 260;
     /// <summary>
@@ -577,6 +589,17 @@ public sealed record AppearanceBundleManifest
                 return "The Penumbra meta manipulations are too large for a human package.";
             if (customizePlus is { } profile && profile.Size > AppearanceLimits.MaximumHumanCustomizePlusBytes)
                 return "The Customize+ profile is too large for a human package.";
+        }
+        else
+        {
+            // P256: formats 1 and 2 keep their non-file members at 64 MiB; only
+            // redirected files take the larger per-file limit.
+            if (glamourer.Size > AppearanceLimits.MaximumLegacyMemberBytes)
+                return "The Glamourer state is larger than 64 MiB.";
+            if (penumbraMeta is { } meta && meta.Size > AppearanceLimits.MaximumLegacyMemberBytes)
+                return "The Penumbra meta manipulations are larger than 64 MiB.";
+            if (customizePlus is { } profile && profile.Size > AppearanceLimits.MaximumLegacyMemberBytes)
+                return "The Customize+ profile is larger than 64 MiB.";
         }
         if (files is null)
             return "The file list is missing.";

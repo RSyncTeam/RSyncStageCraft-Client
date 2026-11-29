@@ -256,7 +256,7 @@ public sealed class AppearanceCaptureSkeletonGroupTests : IDisposable
                 entries.Add(Local(Write("hair.sklb", []), HairSklb));
                 break;
             case "too-large":
-                // Over the 4 MiB skeleton limit, far under the 64 MiB file limit.
+                // Over the 4 MiB skeleton limit, far under the 256 MiB file limit.
                 entries.Add(Local(Write("hair.sklb", new byte[(int)SkeletonResourceValidation.MaximumSkeletonBytes + 1]), HairSklb));
                 break;
             case "extension":

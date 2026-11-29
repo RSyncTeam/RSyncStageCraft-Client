@@ -163,7 +163,7 @@ public static class AppearanceCaptureText
         AppearanceCaptureExclusion.InvalidGamePath => "game path not supported",
         AppearanceCaptureExclusion.Unreadable => "file could not be read",
         AppearanceCaptureExclusion.Empty => "file is empty",
-        AppearanceCaptureExclusion.TooLarge => "file is larger than 64 MiB",
+        AppearanceCaptureExclusion.TooLarge => "file is larger than 256 MiB",
         AppearanceCaptureExclusion.OutsideModDirectory => "file is not inside your Penumbra mod folder",
         AppearanceCaptureExclusion.ExtensionMismatch => "file type does not match the game path",
         AppearanceCaptureExclusion.SkeletonGroupRefused => "skeleton file not included: its skeleton group was not captured",

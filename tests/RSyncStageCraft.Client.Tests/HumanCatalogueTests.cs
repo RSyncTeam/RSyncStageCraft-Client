@@ -789,6 +789,26 @@ public sealed class HumanCatalogueTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task AListedFileOfExactlyTheP256LimitIsValidAndOneByteMoreIsAnInvalidFileList()
+    {
+        var store = new HumanCatalogueStore(catalogue);
+        var read = FullRead();
+        var entry = (await HumanCatalogueCapture.CaptureAsync("Rsc One", store, Reads(read, read), () => Now, CancellationToken.None)).Entry!;
+        Assert.Null(HumanCatalogueEntryCodec.Problem(entry));
+
+        // The first listed file declared at a size, with the byte count kept consistent.
+        HumanCatalogueEntry Sized(long size)
+        {
+            var first = entry.Blobs[0];
+            var blobs = entry.Blobs.Select((blob, index) => index == 0 ? blob with { Size = size } : blob).ToArray();
+            return entry with { Blobs = blobs, Counts = entry.Counts with { Bytes = entry.Counts.Bytes - first.Size + size } };
+        }
+
+        Assert.Null(HumanCatalogueEntryCodec.Problem(Sized(AppearanceLimits.MaximumBlobBytes)));
+        Assert.Equal("invalid file list", HumanCatalogueEntryCodec.Problem(Sized(AppearanceLimits.MaximumBlobBytes + 1)));
+    }
+
     [Theory]
     [InlineData("capture Rsc One", true, "Rsc One", false)]
     [InlineData("capture Rsc One CP with-customize+", true, "Rsc One CP", true)]

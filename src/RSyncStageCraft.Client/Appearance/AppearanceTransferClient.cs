@@ -15,7 +15,7 @@ public sealed class AppearanceTransferOptions
     /// <summary>
     /// The longest time without progress: waiting for response headers after
     /// the request was sent, or between body bytes in either direction. There
-    /// is no absolute limit, so a slow but progressing 64 MiB transfer completes.
+    /// is no absolute limit, so a slow but progressing 256 MiB transfer completes.
     /// </summary>
     public TimeSpan InactivityTimeout { get; init; } = TimeSpan.FromSeconds(60);
 }

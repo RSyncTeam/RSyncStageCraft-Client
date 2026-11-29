@@ -65,7 +65,7 @@ public enum AppearanceCaptureExclusion
     Unreadable,
     /// <summary>The local file is empty.</summary>
     Empty,
-    /// <summary>The local file is larger than 64 MiB.</summary>
+    /// <summary>The local file is larger than 256 MiB.</summary>
     TooLarge,
     /// <summary>The local file is not provably inside Penumbra's mod directory (or its path is malformed).</summary>
     OutsideModDirectory,
@@ -146,7 +146,7 @@ public enum AppearanceCaptureRefusal
     None,
     /// <summary>Glamourer returned no state.</summary>
     NoGlamourerState,
-    /// <summary>The Glamourer state is larger than one blob may be.</summary>
+    /// <summary>The Glamourer state is larger than 64 MiB (formats 1 and 2).</summary>
     GlamourerStateTooLarge,
     /// <summary>One game path is served by two different files.</summary>
     ConflictingGamePath,
@@ -353,7 +353,7 @@ public static class AppearanceCapturePlanner
         var state = Encoding.UTF8.GetBytes(read.GlamourerState ?? string.Empty);
         if (state.Length == 0)
             return Refused(AppearanceCaptureRefusal.NoGlamourerState);
-        if (state.Length > AppearanceLimits.MaximumBlobBytes)
+        if (state.Length > AppearanceLimits.MaximumLegacyMemberBytes)
             return Refused(AppearanceCaptureRefusal.GlamourerStateTooLarge);
 
         // Penumbra's files (current character only): a fully qualified local
