@@ -947,6 +947,10 @@ public sealed class ReleaseDebugSeparationTests
                     target.Type is "RSyncStageCraft.Core.Furniture.FurnitureGizmoController" or HumanPuppetNamespace + "HumanGizmoController")
                 .Where(caller => caller.Type.StartsWith("RSyncStageCraft.Ui.", StringComparison.Ordinal)),
             caller => Assert.StartsWith("RSyncStageCraft.Ui.ConnectionSelectionTargets", caller.Type, StringComparison.Ordinal));
+        Assert.Contains(Plugin.ReferenceCallers(target => target.Type == "RSyncStageCraft.Core.Furniture.FurnitureGizmoController" && target.Name == "Select"),
+            caller => caller.Type == "RSyncStageCraft.Ui.ConnectionSelectionTargets" && caller.Name == "SelectObject");
+        Assert.Contains(Plugin.ReferenceCallers(target => target.Type == HumanPuppetNamespace + "HumanGizmoController" && target.Name == "Select"),
+            caller => caller.Type == "RSyncStageCraft.Ui.ConnectionSelectionTargets" && caller.Name == "SelectHuman");
         Assert.Contains(Plugin.Callers(target => target.Type == SelectionCoordinatorType && target.Name == "Select"),
             caller => caller.Type == ObjectControlsType && caller.Name == "CloseNow");
         // The furniture editors are drawn only through DrawSelectedHere (not below the tab's list any more).

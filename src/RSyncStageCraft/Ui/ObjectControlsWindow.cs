@@ -285,8 +285,8 @@ internal sealed class ObjectControlsWindow : Window
 
     /// <summary>
     /// TP (Codex finding 3): the Download bar while a reliable total exists
-    /// (files finished, plus the current file's part only with a declared
-    /// length), labelled with the download only, never Ready. Before the
+    /// (files finished, plus the current file's part while it downloads with a
+    /// declared length, and the whole file once received and verifying), labelled with the download only, never Ready. Before the
     /// manifest there is no total: the stage text below stands alone, because
     /// the bundled ImGui's progress bar has no indeterminate mode.
     /// </summary>
