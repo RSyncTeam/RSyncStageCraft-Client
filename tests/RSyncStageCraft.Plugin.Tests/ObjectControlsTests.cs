@@ -663,6 +663,24 @@ public sealed class ObjectControlsTests
         Assert.Equal<string>(["true"], enables);
     }
 
+    [Fact]
+    public void ObjectControlsOffersOnlyItsOwnCloseAndKeepsEscAndIsNeverPinnedOrClickThrough()
+    {
+        // OC (design r2, 3.1): the title-bar X would complete a typed field before closing; Esc stays Dalamud's close.
+        var source = File.ReadAllText(Path.Combine(RepositoryRoot(), "src", "RSyncStageCraft", "Ui", "ObjectControlsWindow.cs"));
+        foreach (var line in new[] { "ShowCloseButton = false;", "RespectCloseHotkey = true;", "AllowPinning = false;",
+                     "AllowClickthrough = false;", "AllowBackgroundBlur = false;", "PositionCondition = ImGuiCond.Always;" })
+            Assert.Contains(line, source, StringComparison.Ordinal);
+        foreach (var line in new[] { "ShowCloseButton = true", "AllowPinning = true", "AllowClickthrough = true", "RespectCloseHotkey = false" })
+            Assert.DoesNotContain(line, source, StringComparison.Ordinal);
+        // The Close check is acted on at the press, also while a typed field is the active item.
+        var close = source[source.IndexOf("private bool ClosePressed()", StringComparison.Ordinal)..];
+        close = close[..close.IndexOf("    }", StringComparison.Ordinal)];
+        Assert.Contains("ImGuiHoveredFlags.AllowWhenBlockedByActiveItem", close, StringComparison.Ordinal);
+        Assert.Contains("ImGui.IsMouseClicked(ImGuiMouseButton.Left)", close, StringComparison.Ordinal);
+        Assert.Equal(5, ActorWindow.VisibleRows);
+    }
+
     private static string RepositoryRoot()
     {
         var directory = new DirectoryInfo(AppContext.BaseDirectory);

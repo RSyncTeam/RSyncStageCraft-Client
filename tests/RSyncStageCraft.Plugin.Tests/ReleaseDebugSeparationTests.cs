@@ -1035,6 +1035,31 @@ public sealed class ReleaseDebugSeparationTests
         Assert.Equal(new[] { new MethodName("RSyncStageCraft.Ui.DalamudGizmoNative", "EnableInput") },
             Plugin.ReferenceCallers(target => target.Type == "Dalamud.Bindings.ImGuizmo.ImGuizmo" && target.Name == "Enable").ToArray());
 
+        // The here rule runs only from the plugin's draw (whether or not a window is open), never from a window's Draw.
+        Assert.Equal(new[] { new MethodName(ui, "Draw") },
+            Plugin.Callers(target => target.Type == SelectionCoordinatorType && target.Name == "ObserveHere").ToArray());
+        // OC-1: the gizmos follow Object controls only; the navigation's main-window rules are gone.
+        Assert.Equal(new[] { new MethodName(ObjectControlsType, "get_GizmoShown") },
+            Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.GizmoVisibility" && target.Name == "Shown").ToArray());
+        Assert.False(Plugin.HasMethod("RSyncStageCraft.Ui.MainWindowNavigation", "GizmoVisible"));
+        Assert.False(Plugin.HasMethod("RSyncStageCraft.Ui.MainWindowNavigation", "HumanGizmoVisible"));
+        foreach (var overlay in new[] { "RSyncStageCraft.Ui.FurnitureGizmoOverlay", "RSyncStageCraft.Ui.HumanGizmoOverlay" })
+            Assert.DoesNotContain(Plugin.ReferenceCallers(target => target.Name == "get_IsOpen"),
+                caller => caller.Type.StartsWith(overlay, StringComparison.Ordinal));
+        // Object controls resets its scrub fields each frame, places itself in PreDraw, and Open in its tab opens the main
+        // window before it makes the tab request.
+        First(draw, "RSyncStageCraft.Ui.ScrubControls", "BeginFrame");
+        var preDraw = Plugin.Sequence(new MethodName(ObjectControlsType, "PreDraw"));
+        First(preDraw, ObjectControlsType, "ObserveDrag");
+        First(preDraw, "Dalamud.Interface.Windowing.Window", "set_Position");
+        var openInTab = Plugin.Sequence(new MethodName(ObjectControlsType, "OpenInTab"));
+        Assert.True(First(openInTab, "System.Action", "Invoke") < First(openInTab, "RSyncStageCraft.Ui.MainWindowNavigation", "RequestSelect"));
+        // One editor per frame: every tab that listed the selection shows the placeholder instead.
+        var placeholders = Plugin.Callers(target => target.Type == "RSyncStageCraft.Ui.ObjectControlsPlaceholder" && target.Name == "Draw").ToArray();
+        Assert.Contains(new MethodName(actors, "DrawPlaced"), placeholders);
+        Assert.Contains(new MethodName(furniture, "DrawPlaced"), placeholders);
+        Assert.Contains(new MethodName("RSyncStageCraft.Ui.SceneHereTab", "DrawEditor"), placeholders);
+
         // The new labels are in both builds.
         foreach (var text in new[] { ObjectControlsTitle, "Editing in Object controls", "Close##rsc-object-controls-close",
                      "The selected object is no longer here.", "Furnishings & lights" })
