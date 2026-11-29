@@ -3,10 +3,16 @@ using RSyncStageCraft.Core.Protocol;
 namespace RSyncStageCraft.Core.Actors.Humans;
 
 /// <summary>C20: one tick's admission decision for the shared humans of the player's current scene.</summary>
+/// <remarks>TP (Codex finding 2): <paramref name="WaitingOrder"/> lists the
+/// <paramref name="Waiting"/> humans in the order the planner considered them
+/// (redrawing humans first, then object-id order): the place queue.</remarks>
 public sealed record HumanAdmissionPlan(
     IReadOnlyList<RscObjectId> Admit,
     IReadOnlyDictionary<RscObjectId, string> Waiting,
-    IReadOnlyDictionary<RscObjectId, string> Refuse);
+    IReadOnlyDictionary<RscObjectId, string> Refuse)
+{
+    public IReadOnlyList<RscObjectId> WaitingOrder { get; init; } = [];
+}
 
 /// <summary>
 /// C20 (design r2, 4.5): which desired humans of the current scene a
@@ -48,6 +54,7 @@ public static class HumanSharedAdmission
         var admit = new List<RscObjectId>();
         var waiting = new Dictionary<RscObjectId, string>();
         var refuse = new Dictionary<RscObjectId, string>();
+        var order = new List<RscObjectId>();
         string? full = null;
         foreach (var id in desiredHere.Distinct().OrderBy(value => redrawing?.Contains(value) == true ? 0 : 1).ThenBy(value => value.Value))
         {
@@ -62,11 +69,12 @@ public static class HumanSharedAdmission
             if (full is not null)
             {
                 waiting[id] = full;
+                order.Add(id);
                 continue;
             }
             admit.Add(id);
         }
-        return new(admit, waiting, refuse);
+        return new(admit, waiting, refuse) { WaitingOrder = order };
     }
 
     private static int SafeAdd(int places, int admitted) =>

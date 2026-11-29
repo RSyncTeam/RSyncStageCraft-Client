@@ -162,7 +162,16 @@ public enum HumanHostStatusKind
     Removed,
 }
 
-public sealed record HumanHostObjectStatus(RscObjectId ObjectId, HumanHostStatusKind Kind, string? Reason);
+/// <summary>
+/// I1: one desired human's host status. TP: <paramref name="Download"/> while
+/// it is being prepared (rounded, see <see cref="HumanDownloadStatus"/>);
+/// <paramref name="Queue"/> while it is in one of the host's queues, from the
+/// host's admission state; <paramref name="Refused"/> when the host refused it
+/// (a block or a failed preparation, never a queue).
+/// </summary>
+public sealed record HumanHostObjectStatus(
+    RscObjectId ObjectId, HumanHostStatusKind Kind, string? Reason,
+    HumanDownloadStatus? Download = null, HumanQueuePosition? Queue = null, bool Refused = false);
 
 /// <summary>
 /// I1: one immutable observation of the human host, published whole by the
@@ -209,7 +218,8 @@ public sealed record HumanHostStatusInputs(
     int RetainedHolds = 0,
     IReadOnlyList<string>? BundlesHere = null,
     IReadOnlyDictionary<RscObjectId, HumanPipelineStatus>? Pipelines = null,
-    IReadOnlyDictionary<RscObjectId, string>? Waiting = null);
+    IReadOnlyDictionary<RscObjectId, string>? Waiting = null,
+    IReadOnlyDictionary<RscObjectId, HumanQueuePosition>? Queues = null);
 
 /// <summary>
 /// C20: one human pipeline's own state at the end of a tick: whether its
@@ -218,7 +228,9 @@ public sealed record HumanHostStatusInputs(
 /// place held) and waits for one of the client's preparation slots; that wait
 /// is never a failure.
 /// </summary>
-public readonly record struct HumanPipelineStatus(bool Started, HumanActorPhase Phase, string? Stop, bool AwaitingPreparation = false);
+/// <remarks>TP: <paramref name="Download"/> is its preparation's last download report, rounded.</remarks>
+public readonly record struct HumanPipelineStatus(
+    bool Started, HumanActorPhase Phase, string? Stop, bool AwaitingPreparation = false, HumanDownloadStatus? Download = null);
 
 /// <summary>
 /// I1 r1: the host's lasting conditions under which no human can be drawn on
@@ -290,9 +302,21 @@ public static class HumanHostStatus
         ArgumentNullException.ThrowIfNull(inputs);
         var objects = new List<HumanHostObjectStatus>(inputs.DesiredHere.Count);
         foreach (var id in inputs.DesiredHere)
-            objects.Add(Of(inputs, id));
+            objects.Add(WithQueue(inputs, Of(inputs, id)));
         return new(objects.ToArray(), HumanPlaceGuard.Reason(inputs.LoadRefusal, inputs.Stop, inputs.RetainedHolds),
             (inputs.BundlesHere ?? []).Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.Ordinal).ToArray());
+    }
+
+    /// <summary>
+    /// TP (Codex finding 2): the queue position, only from the host's own
+    /// queues and only for a Waiting human that is not refused (the refused
+    /// branches above flag it). The reason text is never matched.
+    /// </summary>
+    private static HumanHostObjectStatus WithQueue(HumanHostStatusInputs inputs, HumanHostObjectStatus status)
+    {
+        if (status.Kind != HumanHostStatusKind.Waiting || status.Refused)
+            return status;
+        return inputs.Queues?.TryGetValue(status.ObjectId, out var queue) == true ? status with { Queue = queue } : status;
     }
 
     private static HumanHostObjectStatus Of(HumanHostStatusInputs inputs, RscObjectId id)
@@ -311,7 +335,7 @@ public static class HumanHostStatus
         if (inputs.Refused.TryGetValue(id, out var refusal))
             return refusal.StartsWith(StoppedPrefix, StringComparison.Ordinal)
                 ? new(id, HumanHostStatusKind.Stopped, inputs.Stop ?? refusal[StoppedPrefix.Length..])
-                : new(id, HumanHostStatusKind.Waiting, refusal);
+                : new(id, HumanHostStatusKind.Waiting, refusal, Refused: true);
         if (inputs.SceneExit is { } exit)
             return inputs.Removed.TryGetValue(id, out var removed)
                 ? new(id, HumanHostStatusKind.Removed, removed)
@@ -335,13 +359,13 @@ public static class HumanHostStatus
             if (!pipeline.Started)
                 return pipeline.AwaitingPreparation
                     ? new(id, HumanHostStatusKind.Waiting, WaitingForPreparation)
-                    : new(id, HumanHostStatusKind.Preparing, null);
+                    : new(id, HumanHostStatusKind.Preparing, null, pipeline.Download);
             return new(id, pipeline.Phase == HumanActorPhase.Visible ? HumanHostStatusKind.Visible : HumanHostStatusKind.Confirming, null);
         }
         if (inputs.Refused.TryGetValue(id, out var refusal))
             return refusal.StartsWith(StoppedPrefix, StringComparison.Ordinal)
                 ? new(id, HumanHostStatusKind.Stopped, refusal[StoppedPrefix.Length..])
-                : new(id, HumanHostStatusKind.Waiting, refusal);
+                : new(id, HumanHostStatusKind.Waiting, refusal, Refused: true);
         if (inputs.SceneExit is { } exit)
             return inputs.Removed.TryGetValue(id, out var removed)
                 ? new(id, HumanHostStatusKind.Removed, removed)
@@ -358,7 +382,9 @@ public static class HumanHostStatus
     /// </summary>
     public static string Notice(HumanHostObjectStatus? status) => status is null ? NoStatus : status.Kind switch
     {
-        HumanHostStatusKind.Waiting => $"Waiting: {Trim(status.Reason) ?? "no reason reported"}.",
+        HumanHostStatusKind.Waiting when status.Refused => $"Not drawn: {Trim(status.Reason) ?? "no reason reported"}.",
+        HumanHostStatusKind.Waiting => $"Waiting: {Trim(status.Reason) ?? "no reason reported"}.{Position(status.Queue)}",
+        HumanHostStatusKind.Preparing when status.Download is { } download => "Preparing: " + download.Full,
         HumanHostStatusKind.Preparing => "Preparing: fetching and checking the look (nothing is drawn yet).",
         HumanHostStatusKind.Confirming => "Spawning and confirming (hidden until every check holds).",
         HumanHostStatusKind.Visible => "Visible on this client.",
@@ -368,4 +394,33 @@ public static class HumanHostStatus
     };
 
     private static string? Trim(string? text) => text is { Length: > 0 } ? text.TrimEnd('.') : null;
+
+    private static string Position(HumanQueuePosition? queue) => queue switch
+    {
+        { Kind: HumanQueueKind.Place } place => $" {place.Position} of {place.Count} waiting for an actor place.",
+        { Kind: HumanQueueKind.Slot } slot => $" {slot.Position} of {slot.Count} admitted and waiting for a preparation slot.",
+        _ => string.Empty,
+    };
+
+    /// <summary>
+    /// TP: a row's compact stage text, or null when the status dot says it
+    /// (Visible). Queue wording only for a human in one of the host's queues;
+    /// a refused human is "not drawn".
+    /// </summary>
+    public static string? Short(HumanHostObjectStatus? status) => status is null ? "waiting" : status.Kind switch
+    {
+        HumanHostStatusKind.Waiting when status.Refused => "not drawn",
+        HumanHostStatusKind.Waiting => status.Queue switch
+        {
+            { Kind: HumanQueueKind.Place } place => $"queued (place) {place.Position}/{place.Count}",
+            { Kind: HumanQueueKind.Slot } slot => $"queued (download) {slot.Position}/{slot.Count}",
+            _ => "waiting",
+        },
+        HumanHostStatusKind.Preparing => status.Download?.Short ?? "preparing",
+        HumanHostStatusKind.Confirming => "confirming",
+        HumanHostStatusKind.Visible => null,
+        HumanHostStatusKind.Stopped => "stopped",
+        HumanHostStatusKind.Removed => "removed",
+        _ => "waiting",
+    };
 }

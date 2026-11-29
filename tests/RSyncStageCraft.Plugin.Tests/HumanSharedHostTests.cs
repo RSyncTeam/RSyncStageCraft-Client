@@ -1,6 +1,7 @@
 using System.IO.Compression;
 using System.Text;
 using RSyncStageCraft.Core.Actors.Humans;
+using RSyncStageCraft.Core.Appearance;
 using RSyncStageCraft.Core.Connection;
 using RSyncStageCraft.Core.Furniture;
 using RSyncStageCraft.Core.Location;
@@ -78,6 +79,9 @@ public sealed class HumanSharedHostTests : IDisposable
     /// <summary>C20: the creature host's places, as the shared host reads them (base-game actors in the same scene).</summary>
     private int creatures;
 
+    /// <summary>TP: the scene's count cannot be read this tick (the creature host's read throws).</summary>
+    private bool creaturesUnreadable;
+
     public HumanSharedHostTests()
     {
         ports = new HostPorts(this);
@@ -106,7 +110,7 @@ public sealed class HumanSharedHostTests : IDisposable
         // The host test never reaches the transfer client or the blob cache: the bundle download is the ports'.
         var services = new HumanSharedServices(null!, null!, editor, () => Me, () => Place);
         host = new HumanSharedActorRun(ports, () => exit, () => new HumanCatalogueStore(root.Root), () => HumanCatalogueFixture.Versions, retention,
-            services, lines.Add, creaturePlaces: () => creatures);
+            services, lines.Add, creaturePlaces: () => creaturesUnreadable ? throw new InvalidOperationException("the count is unreadable") : creatures);
     }
 
     public void Dispose()
@@ -261,7 +265,8 @@ public sealed class HumanSharedHostTests : IDisposable
         Assert.Equal(2, host.Preparing);
         Assert.Equal(20, host.Occupied);
         foreach (var id in Enumerable.Range(3, 18))
-            Assert.Equal(new HumanHostObjectStatus(Id(id), HumanHostStatusKind.Waiting, HumanHostStatus.WaitingForPreparation), host.HostStatus.Find(Id(id)));
+            Assert.Equal(new HumanHostObjectStatus(Id(id), HumanHostStatusKind.Waiting, HumanHostStatus.WaitingForPreparation,
+                Queue: new HumanQueuePosition(HumanQueueKind.Slot, id - 2, 18)), host.HostStatus.Find(Id(id)));
         Assert.Equal(HumanHostStatusKind.Preparing, host.HostStatus.Find(Id(1))!.Kind);
 
         UntilVisible(humans);
@@ -296,7 +301,8 @@ public sealed class HumanSharedHostTests : IDisposable
         Assert.Equal([Id(1), Id(2)], ports.Pending.Select(pending => pending.Id));
         Assert.Equal(5, host.Occupied);
         foreach (var id in new[] { 3, 4, 5 })
-            Assert.Equal(new HumanHostObjectStatus(Id(id), HumanHostStatusKind.Waiting, HumanHostStatus.WaitingForPreparation), host.HostStatus.Find(Id(id)));
+            Assert.Equal(new HumanHostObjectStatus(Id(id), HumanHostStatusKind.Waiting, HumanHostStatus.WaitingForPreparation,
+                Queue: new HumanQueuePosition(HumanQueueKind.Slot, id - 2, 3)), host.HostStatus.Find(Id(id)));
         Assert.DoesNotContain(lines, line => line.Contains("is not drawn", StringComparison.Ordinal));
         Assert.Empty(Actors());
 
@@ -314,13 +320,128 @@ public sealed class HumanSharedHostTests : IDisposable
         ports.Fail(ports.Pending[0], "the bundle could not be fetched (ServiceUnavailable)");
         Tick(humans, complete: false);
         Assert.Equal(HumanHostStatusKind.Waiting, host.HostStatus.Find(Id(1))!.Kind);
-        Assert.Equal("the bundle could not be fetched (ServiceUnavailable)", host.HostStatus.Find(Id(1))!.Reason);
+        Assert.Equal(new HumanHostObjectStatus(Id(1), HumanHostStatusKind.Waiting, "the bundle could not be fetched (ServiceUnavailable)", Refused: true),
+            host.HostStatus.Find(Id(1)));
+        Assert.Equal("Not drawn: the bundle could not be fetched (ServiceUnavailable).", HumanHostStatus.Notice(host.HostStatus.Find(Id(1))));
         // The next human takes the freed slot; the failure is not retried while it stays desired.
         Assert.Equal([Id(1), Id(2), Id(3)], ports.Pending.Select(pending => pending.Id));
         Until(humans, () => humans.Skip(1).All(human => host.HostStatus.Find(human.ObjectId)?.Kind == HumanHostStatusKind.Visible));
         Assert.Equal(3, ports.Pending.Count);
         Assert.Equal("the bundle could not be fetched (ServiceUnavailable)", host.HostStatus.Find(Id(1))!.Reason);
         Assert.Equal(2, Actors().Count);
+    }
+
+    // ---------------- TP: download progress and queue positions from the host's own state ----------------
+
+    private static AppearanceDownloadProgress Downloading(int file, int count, long received, long? total = 1000) =>
+        new(AppearanceDownloadStage.Downloading, file, count, file - 1, 0, received, total);
+
+    [Fact]
+    public void EachPreparationsDownloadIsPublishedForItsOwnHumanRoundedAndSlotsQueueInAdmissionOrder()
+    {
+        var humans = Enumerable.Range(1, 5).Select(id => Human(id, id)).ToArray();
+        Tick(humans, complete: false);
+        Assert.Equal([Id(1), Id(2)], ports.Pending.Select(pending => pending.Id));
+        Assert.Equal(new HumanHostObjectStatus(Id(1), HumanHostStatusKind.Preparing, null), host.HostStatus.Find(Id(1)));
+        foreach (var id in new[] { 3, 4, 5 })
+            Assert.Equal(new HumanQueuePosition(HumanQueueKind.Slot, id - 2, 3), host.HostStatus.Find(Id(id))!.Queue);
+        Assert.Equal("queued (download) 1/3", HumanHostStatus.Short(host.HostStatus.Find(Id(3))));
+
+        // Human 2's preparation reports; only human 2's status carries it, rounded to a whole percent.
+        ports.Pending[1].Progress(Downloading(2, 3, 500));
+        Tick(humans, complete: false);
+        Assert.Equal(new HumanHostObjectStatus(Id(2), HumanHostStatusKind.Preparing, null,
+            Download: new HumanDownloadStatus(AppearanceDownloadStage.Downloading, 2, 3, 1, 0, 50, 0)), host.HostStatus.Find(Id(2)));
+        Assert.Null(host.HostStatus.Find(Id(1))!.Download);
+        Assert.Equal("downloading 2/3", HumanHostStatus.Short(host.HostStatus.Find(Id(2))));
+
+        // A report that changes no rounded figure publishes no new snapshot.
+        var before = host.HostStatus;
+        ports.Pending[1].Progress(Downloading(2, 3, 504));
+        Tick(humans, complete: false);
+        Assert.Same(before, host.HostStatus);
+        ports.Pending[1].Progress(Downloading(2, 3, 510));
+        Tick(humans, complete: false);
+        Assert.NotSame(before, host.HostStatus);
+        Assert.Equal(51, host.HostStatus.Find(Id(2))!.Download!.FilePercent);
+
+        // A slot frees: human 3 takes it, and the slot queue moves up in admission order.
+        ports.Complete(ports.Pending[0]);
+        Tick(humans, complete: false);
+        Assert.Equal([Id(1), Id(2), Id(3)], ports.Pending.Select(pending => pending.Id));
+        Assert.Null(host.HostStatus.Find(Id(3))!.Queue);
+        Assert.Equal(new HumanQueuePosition(HumanQueueKind.Slot, 1, 2), host.HostStatus.Find(Id(4))!.Queue);
+        Assert.Equal(new HumanQueuePosition(HumanQueueKind.Slot, 2, 2), host.HostStatus.Find(Id(5))!.Queue);
+        // Once drawn, a human carries no download figures and no queue position.
+        UntilVisible(humans);
+        Assert.All(humans, human => Assert.True(host.HostStatus.Find(human.ObjectId) is { Kind: HumanHostStatusKind.Visible, Download: null, Queue: null, Refused: false },
+            $"{host.HostStatus.Find(human.ObjectId)}"));
+    }
+
+    [Fact]
+    public void AReplacedPreparationsLateReportsNeverReachTheNewPipeline()
+    {
+        var human = Human(1, 1);
+        Tick([human], complete: false);
+        var stale = ports.Pending[0];
+        ports.HonourCancellation = false;
+        stale.Progress(Downloading(1, 2, 900));
+        Tick([human], complete: false);
+        Assert.Equal(90, host.HostStatus.Find(Id(1))!.Download!.FilePercent);
+
+        // The weapon setting changes while it prepares: a new pipeline, whose status starts with no download.
+        var shown = human with { Revision = new ObjectRevision(2), WeaponVisibility = HumanWeaponVisibility.Shown };
+        Tick([shown], complete: false);
+        Assert.Equal([Id(1), Id(1)], ports.Pending.Select(pending => pending.Id));
+        Assert.Equal(new HumanHostObjectStatus(Id(1), HumanHostStatusKind.Preparing, null), host.HostStatus.Find(Id(1)));
+
+        // The stale preparation keeps reporting: never shown. The new one's own report is.
+        stale.Progress(Downloading(2, 2, 999));
+        Tick([shown], complete: false);
+        Assert.Equal(new HumanHostObjectStatus(Id(1), HumanHostStatusKind.Preparing, null), host.HostStatus.Find(Id(1)));
+        ports.Pending[1].Progress(new AppearanceDownloadProgress(AppearanceDownloadStage.Checking, 1, 2, 0, 0));
+        stale.Progress(Downloading(2, 2, 1000));
+        Tick([shown], complete: false);
+        Assert.Equal(new HumanHostObjectStatus(Id(1), HumanHostStatusKind.Preparing, null,
+            Download: new HumanDownloadStatus(AppearanceDownloadStage.Checking, 1, 2, 0, 0, null, 0)), host.HostStatus.Find(Id(1)));
+
+        ports.Fail(stale, "the bundle could not be fetched (ServiceUnavailable)");
+        ports.HonourCancellation = true;
+        ports.Complete(ports.Pending[1]);
+        UntilVisible([shown]);
+        Assert.Null(host.HostStatus.Find(Id(1))!.Download);
+    }
+
+    [Fact]
+    public void HumansWaitingForAPlaceAreQueuedInObjectIdOrderAndAnUnreadableCountGivesNoPosition()
+    {
+        var humans = Enumerable.Range(3, ActorCapacityPolicy.ActiveMaximumActorsPerScene).Select(id => Human(id, id)).ToList();
+        UntilVisible(humans);
+        humans.Insert(0, Human(2, 2));
+        humans.Insert(0, Human(1, 1));
+        Tick(humans);
+        Assert.Equal(new HumanHostObjectStatus(Id(1), HumanHostStatusKind.Waiting, HumanCoexistence.SceneFull,
+            Queue: new HumanQueuePosition(HumanQueueKind.Place, 1, 2)), host.HostStatus.Find(Id(1)));
+        Assert.Equal(new HumanHostObjectStatus(Id(2), HumanHostStatusKind.Waiting, HumanCoexistence.SceneFull,
+            Queue: new HumanQueuePosition(HumanQueueKind.Place, 2, 2)), host.HostStatus.Find(Id(2)));
+        Assert.Equal("queued (place) 2/2", HumanHostStatus.Short(host.HostStatus.Find(Id(2))));
+
+        // The scene's count cannot be read: both still wait, with that reason and no position.
+        creaturesUnreadable = true;
+        Tick(humans);
+        foreach (var id in new[] { 1, 2 })
+        {
+            Assert.Equal(new HumanHostObjectStatus(Id(id), HumanHostStatusKind.Waiting, "the scene could not be read (InvalidOperationException)"),
+                host.HostStatus.Find(Id(id)));
+            Assert.Equal("waiting", HumanHostStatus.Short(host.HostStatus.Find(Id(id))));
+        }
+
+        // Readable again, and one place frees: human 1 is admitted first, and human 2 is first in the place queue.
+        creaturesUnreadable = false;
+        humans.RemoveAt(humans.Count - 1);
+        Until(humans, () => host.HostStatus.Find(Id(1))?.Kind == HumanHostStatusKind.Visible);
+        Assert.Equal(new HumanHostObjectStatus(Id(2), HumanHostStatusKind.Waiting, HumanCoexistence.SceneFull,
+            Queue: new HumanQueuePosition(HumanQueueKind.Place, 1, 1)), host.HostStatus.Find(Id(2)));
     }
 
     [Fact]
@@ -588,6 +709,10 @@ public sealed class HumanSharedHostTests : IDisposable
         Assert.DoesNotContain(ports.Pending, pending => pending.Id == Id(3));
         Assert.NotNull(host.HostStatus.PlaceBlock);
         Assert.Equal(HumanHostStatusKind.Waiting, host.HostStatus.Find(Id(3))!.Kind);
+        // TP: a blocked human is refused, never queued, and its row says so.
+        Assert.True(host.HostStatus.Find(Id(3))!.Refused);
+        Assert.Null(host.HostStatus.Find(Id(3))!.Queue);
+        Assert.Equal("not drawn", HumanHostStatus.Short(host.HostStatus.Find(Id(3))));
 
         // Human 2 is removed normally: only its own holds close; the journal keeps human 1's hashes.
         var listed = retention.Listed;
@@ -814,7 +939,7 @@ public sealed class HumanSharedHostTests : IDisposable
         // Human 1, shared later, waits: the scene is full. It has the lowest object id.
         humans.Insert(0, Human(1, 1));
         Tick(humans);
-        Assert.Equal(new HumanHostObjectStatus(Id(1), HumanHostStatusKind.Waiting, HumanCoexistence.SceneFull), host.HostStatus.Find(Id(1)));
+        Assert.Equal(new HumanHostObjectStatus(Id(1), HumanHostStatusKind.Waiting, HumanCoexistence.SceneFull, Queue: new HumanQueuePosition(HumanQueueKind.Place, 1, 1)), host.HostStatus.Find(Id(1)));
 
         // Three humans are set Hidden at once. Each leaves, keeps its counted place while it leaves, and takes it back
         // before human 1; at most two prepare at a time and the scene never holds more than twenty actors.
@@ -827,7 +952,10 @@ public sealed class HumanSharedHostTests : IDisposable
         Until(humans, () =>
         {
             Assert.True(host.Occupied + creatures <= ActorCapacityPolicy.ActiveMaximumActorsPerScene, $"{host.Occupied} + {creatures} places");
-            Assert.Equal(new HumanHostObjectStatus(Id(1), HumanHostStatusKind.Waiting, HumanCoexistence.SceneFull), host.HostStatus.Find(Id(1)));
+            // TP: redrawing humans are queued first, so human 1, the only one not redrawn, is always last in the place queue.
+            var first = host.HostStatus.Find(Id(1));
+            Assert.Equal(new HumanHostObjectStatus(Id(1), HumanHostStatusKind.Waiting, HumanCoexistence.SceneFull), first! with { Queue = null });
+            Assert.True(first.Queue is { Kind: HumanQueueKind.Place } queue && queue.Position == queue.Count, $"{first.Queue}");
             return ports.Planned.Count == plans + toggled.Count &&
                 toggled.All(id => host.HostStatus.Find(Id(id))?.Kind == HumanHostStatusKind.Visible);
         });
@@ -838,7 +966,7 @@ public sealed class HumanSharedHostTests : IDisposable
         Assert.Equal(new[] { 3, 8, 12 }, Actors().Select(index => ObjectAt(index)).Where(id => toggled.Contains(id)).Order().ToArray());
         // Every other human stayed drawn as it was, on the same actor.
         Assert.All(untouched, pair => Assert.Equal(pair.Value, ObjectAt(pair.Key)));
-        Assert.Equal(new HumanHostObjectStatus(Id(1), HumanHostStatusKind.Waiting, HumanCoexistence.SceneFull), host.HostStatus.Find(Id(1)));
+        Assert.Equal(new HumanHostObjectStatus(Id(1), HumanHostStatusKind.Waiting, HumanCoexistence.SceneFull, Queue: new HumanQueuePosition(HumanQueueKind.Place, 1, 1)), host.HostStatus.Find(Id(1)));
         Assert.DoesNotContain(ports.Pending, pending => pending.Id == Id(1));
 
         // A place frees (a creature leaves, or with none, a human is no longer shared): human 1 is admitted and drawn.
@@ -900,7 +1028,7 @@ public sealed class HumanSharedHostTests : IDisposable
         // Only this failure path gives a place up: a successful redraw keeps it (the tests that follow).
         var humans = Enumerable.Range(1, 21).Select(id => Human(id, id, exportable: id != 5)).ToList();
         Until(humans, () => humans.Take(20).All(human => host.HostStatus.Find(human.ObjectId)?.Kind == HumanHostStatusKind.Visible));
-        Assert.Equal(new HumanHostObjectStatus(Id(21), HumanHostStatusKind.Waiting, HumanCoexistence.SceneFull), host.HostStatus.Find(Id(21)));
+        Assert.Equal(new HumanHostObjectStatus(Id(21), HumanHostStatusKind.Waiting, HumanCoexistence.SceneFull, Queue: new HumanQueuePosition(HumanQueueKind.Place, 1, 1)), host.HostStatus.Find(Id(21)));
 
         // Human 5 is set Hidden: it leaves and is admitted again first. M1a refuses its look's stored state, which is
         // not a Glamourer export, so 5 holds no place afterwards and 21 takes it.
@@ -920,7 +1048,7 @@ public sealed class HumanSharedHostTests : IDisposable
             Tick(humans);
             Assert.True(host.Occupied <= ActorCapacityPolicy.ActiveMaximumActorsPerScene, $"{host.Occupied} places");
         }
-        Assert.Equal(new HumanHostObjectStatus(Id(5), HumanHostStatusKind.Waiting, HumanCoexistence.SceneFull), host.HostStatus.Find(Id(5)));
+        Assert.Equal(new HumanHostObjectStatus(Id(5), HumanHostStatusKind.Waiting, HumanCoexistence.SceneFull, Queue: new HumanQueuePosition(HumanQueueKind.Place, 1, 1)), host.HostStatus.Find(Id(5)));
         Assert.Equal(20, Actors().Count);
         Assert.Equal(2, ports.Pending.Count(pending => pending.Id == Id(5)));
 
@@ -1074,9 +1202,9 @@ public sealed class HumanSharedHostTests : IDisposable
         public HumanCatalogueSpawnRead? ReadNow() => test.bundles.Values.First().Current();
 
         public Task<(HumanCatalogueSpawnReady? Ready, string? Refusal)> PrepareAsync(HumanActorState target, HumanCatalogueSpawnRead read,
-            Action<string> say, CancellationToken cancellationToken)
+            Action<string> say, Action<AppearanceDownloadProgress> progress, CancellationToken cancellationToken)
         {
-            var pending = new PendingPreparation(target.ObjectId, target.AppearanceBundleId, cancellationToken);
+            var pending = new PendingPreparation(target.ObjectId, target.AppearanceBundleId, cancellationToken) { Progress = progress };
             Pending.Add(pending);
             InFlight++;
             MaxInFlight = Math.Max(MaxInFlight, InFlight);
@@ -1191,5 +1319,8 @@ public sealed class HumanSharedHostTests : IDisposable
 
         /// <summary>The host's PrepareAsync task for this preparation (the completion barrier).</summary>
         public Task? Host { get; set; }
+
+        /// <summary>TP: the host's download progress sink for this preparation (the test reports what it likes).</summary>
+        public Action<AppearanceDownloadProgress> Progress { get; init; } = _ => { };
     }
 }

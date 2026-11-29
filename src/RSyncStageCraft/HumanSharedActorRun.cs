@@ -133,6 +133,8 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     private readonly Dictionary<RscObjectId, string> removed = [];
     // C20: desired humans of this scene not yet admitted, with the reason (status only).
     private readonly Dictionary<RscObjectId, string> waiting = [];
+    // TP (Codex finding 2): this tick's place queue, in the planner's order; cleared with waiting (status only).
+    private readonly List<RscObjectId> placeQueue = [];
     private HumanHostStatusSnapshot hostStatus = HumanHostStatusSnapshot.Empty;
     private bool statusFailed;
     private int uploadsEnded;
@@ -204,6 +206,18 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
 
         /// <summary>C20 r1 (F1): admitted, waiting for a preparation slot (game thread).</summary>
         public bool AwaitingSlot { get; set; } = true;
+
+        private AppearanceDownloadProgress? download;
+
+        /// <summary>
+        /// TP: this pipeline's own last download report (display only). It is
+        /// written only by this pipeline's preparation, through a sink that
+        /// holds this instance, so a later pipeline for the same id never sees
+        /// an older preparation's figures; it leaves with the pipeline.
+        /// </summary>
+        public AppearanceDownloadProgress? Download => Volatile.Read(ref download);
+
+        public void Report(AppearanceDownloadProgress progress) => Volatile.Write(ref download, progress);
 
         public HumanActorBaseline Baseline { get; set; } = null!;
         public HumanActorPenumbraStage Penumbra { get; set; } = null!;
@@ -551,6 +565,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         }
 
         waiting.Clear();
+        placeQueue.Clear();
         if (exit is null)
         {
             AdmitNew(here);
@@ -603,6 +618,8 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         }
         foreach (var (id, why) in plan.Waiting)
             waiting[id] = why;
+        // TP: only when the planner's decision is used (never on an unreadable scene count, which returned above).
+        placeQueue.AddRange(plan.WaitingOrder);
         foreach (var id in plan.Admit)
         {
             redrawing.Remove(id);
@@ -640,16 +657,27 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         foreach (var gone in removed.Keys.Where(id => !ids.Contains(id)).ToArray())
             removed.Remove(gone);
         Dictionary<RscObjectId, HumanPipelineStatus> states;
+        var queues = new Dictionary<RscObjectId, HumanQueuePosition>();
         lock (gate)
+        {
             states = pipelines.Values.Where(pipeline => pipeline.Leaving is null)
                 .ToDictionary(pipeline => pipeline.ObjectId, pipeline => new HumanPipelineStatus(pipeline.Started, pipeline.Baseline.Phase, pipeline.Baseline.Stop,
-                    pipeline.AwaitingSlot));
+                    pipeline.AwaitingSlot, pipeline.Download is { } download ? HumanDownloadStatus.Of(download) : null));
+            // TP (Codex finding 2): the slot queue, in the order StartPreparations grants slots.
+            var slots = pipelines.Values.Where(pipeline => pipeline.AwaitingSlot && pipeline.Leaving is null).OrderBy(pipeline => pipeline.Admission).ToArray();
+            for (var index = 0; index < slots.Length; index++)
+                queues[slots[index].ObjectId] = new HumanQueuePosition(HumanQueueKind.Slot, index + 1, slots.Length);
+        }
+        // The place queue, in the planner's order (redrawing humans first), as this tick's AdmitNew left it.
+        var places = placeQueue.Where(id => ids.Contains(id) && !states.ContainsKey(id)).ToArray();
+        for (var index = 0; index < places.Length; index++)
+            queues[places[index]] = new HumanQueuePosition(HumanQueueKind.Place, index + 1, places.Length);
         // Built synchronously here: the snapshot keeps none of these collections.
         var built = HumanHostStatus.Build(new HumanHostStatusInputs(
             here.Select(human => human.ObjectId).ToArray(), exit, null, null, false,
             HumanActorPhase.None, refused, removed, StopReason,
             retention.Active > 0 || LiveCount != 0,
-            loadRefusal, retention.Retained, here.Select(human => human.AppearanceBundleId).ToArray(), states, waiting));
+            loadRefusal, retention.Retained, here.Select(human => human.AppearanceBundleId).ToArray(), states, waiting, queues));
         if (!built.Same(Volatile.Read(ref hostStatus)))
             Volatile.Write(ref hostStatus, built);
     }
@@ -973,7 +1001,8 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         {
             try
             {
-                (ready, refusal) = await ports.PrepareAsync(target, read, Say, cancellationToken).ConfigureAwait(false);
+                // TP: the sink holds this pipeline instance, never the object id.
+                (ready, refusal) = await ports.PrepareAsync(target, read, Say, pipeline.Report, cancellationToken).ConfigureAwait(false);
                 if (ready is not null)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -1600,11 +1629,11 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         }
 
         public async Task<(HumanCatalogueSpawnReady? Ready, string? Refusal)> PrepareAsync(HumanActorState target, HumanCatalogueSpawnRead read,
-            Action<string> say, CancellationToken cancellationToken)
+            Action<string> say, Action<AppearanceDownloadProgress> progress, CancellationToken cancellationToken)
         {
             if (!ContentHash.TryParse(target.AppearanceBundleId, out var bundleId))
                 return (null, "its bundle id is not valid");
-            var download = await services.Transfer.DownloadBundleAsync(bundleId, cancellationToken, AppearanceManifestReadOptions.AllowHumanPackages)
+            var download = await services.Transfer.DownloadBundleAsync(bundleId, cancellationToken, AppearanceManifestReadOptions.AllowHumanPackages, progress)
                 .ConfigureAwait(false);
             if (download.Manifest is not { } manifest)
                 return (null, $"the bundle could not be fetched ({download.Result.Status})");
@@ -1665,8 +1694,9 @@ internal interface IHumanSharedHostPorts
     HumanCatalogueSpawnRead? ReadNow();
 
     /// <summary>Off the framework thread: the bundle's download and verification, then the spawn preparation.</summary>
+    /// <remarks>TP: <paramref name="progress"/> is told the download's progress (display only; it never changes the preparation).</remarks>
     Task<(HumanCatalogueSpawnReady? Ready, string? Refusal)> PrepareAsync(HumanActorState target, HumanCatalogueSpawnRead read, Action<string> say,
-        CancellationToken cancellationToken);
+        Action<AppearanceDownloadProgress> progress, CancellationToken cancellationToken);
 
     /// <summary>
     /// Game thread: the spawn plan of a prepared entry at
