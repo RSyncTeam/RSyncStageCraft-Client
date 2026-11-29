@@ -1046,6 +1046,7 @@ public sealed class ReleaseDebugSeparationTests
         var held = Plugin.Sequence(new MethodName(ObjectControlsType, "Held"));
         First(held, "RSyncStageCraft.Ui.ObjectControlsHold", "Held");
         First(held, "RSyncStageCraft.Ui.ImGuiWindowState", "Mouse");
+        First(held, "RSyncStageCraft.Ui.RscWindowTracker", "LastRect");
         Assert.DoesNotContain(held, call => call.Name == "get_IsHovered");
         var drawnWindows = First(frame, "Dalamud.Interface.Windowing.WindowSystem", "Draw");
         Assert.True(drawnWindows < First(frame, "RSyncStageCraft.Ui.RscWindowTracker", "ObserveBegun"));

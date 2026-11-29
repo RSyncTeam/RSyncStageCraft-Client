@@ -172,11 +172,16 @@ internal sealed class ObjectControlsPlacement
 /// its items active, or one of its popups open. Dalamud's <c>IsHovered</c> is
 /// last frame's and is not used: a pointer that enters while the target or
 /// the camera moves would otherwise see the window move away under its click.
+/// While an RSC gizmo drag is in progress the pointer over the rectangle does
+/// not hold it: the pointer is the gizmo's, the window keeps following the
+/// dragged object (ImGui's hovered window is cleared for a press it does not
+/// own, so the other terms stay false), and it never freezes over the gizmo.
 /// </summary>
 internal static class ObjectControlsHold
 {
-    internal static bool Held(Vector2 mouse, ScreenRect? shown, bool hoveredNow, bool itemActive, bool popupOpen) =>
-        hoveredNow || itemActive || popupOpen || (shown is { } rect && rect.Expand(GizmoInputClaim.Margin).Contains(mouse));
+    internal static bool Held(Vector2 mouse, ScreenRect? shown, bool hoveredNow, bool itemActive, bool popupOpen, bool gizmoDragging) =>
+        hoveredNow || itemActive || popupOpen ||
+        (!gizmoDragging && shown is { } rect && rect.Expand(GizmoInputClaim.Margin).Contains(mouse));
 }
 
 /// <summary>

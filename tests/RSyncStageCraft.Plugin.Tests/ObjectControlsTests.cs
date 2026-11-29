@@ -530,7 +530,7 @@ public sealed class ObjectControlsTests
         // Next frame: the target moved and the pointer has just entered the window (last frame it was elsewhere, so
         // last frame's hover was false and ImGui's hovered window may not be it yet). The press lands this frame.
         var mouse = shown.Min + new Vector2(20, 20);
-        var held = ObjectControlsHold.Held(mouse, shown, hoveredNow: false, itemActive: false, popupOpen: false);
+        var held = ObjectControlsHold.Held(mouse, shown, hoveredNow: false, itemActive: false, popupOpen: false, gizmoDragging: false);
         Assert.True(held);
         var now = ScreenRect.Of(placement.Place(new Vector2(900, 300), true, Viewport, Size, held), Size);
 
@@ -550,13 +550,32 @@ public sealed class ObjectControlsTests
     {
         var shown = Controls;
         var outside = shown.Max + new Vector2(GizmoInputClaim.Margin + 1);
-        Assert.True(ObjectControlsHold.Held(shown.Max + new Vector2(GizmoInputClaim.Margin - 1), shown, false, false, false));
-        Assert.False(ObjectControlsHold.Held(outside, shown, false, false, false));
-        Assert.True(ObjectControlsHold.Held(outside, shown, hoveredNow: true, false, false));
-        Assert.True(ObjectControlsHold.Held(outside, shown, false, itemActive: true, false));
-        Assert.True(ObjectControlsHold.Held(outside, shown, false, false, popupOpen: true));
+        Assert.True(ObjectControlsHold.Held(shown.Max + new Vector2(GizmoInputClaim.Margin - 1), shown, false, false, false, false));
+        Assert.False(ObjectControlsHold.Held(outside, shown, false, false, false, false));
+        Assert.True(ObjectControlsHold.Held(outside, shown, hoveredNow: true, false, false, false));
+        Assert.True(ObjectControlsHold.Held(outside, shown, false, itemActive: true, false, false));
+        Assert.True(ObjectControlsHold.Held(outside, shown, false, false, popupOpen: true, false));
         // Not drawn yet (first frame of an opening): nothing to hold.
-        Assert.False(ObjectControlsHold.Held(outside, null, false, false, false));
+        Assert.False(ObjectControlsHold.Held(outside, null, false, false, false, false));
+    }
+
+    [Fact]
+    public void AGizmoDragPassingOverObjectControlsNeverFreezesIt()
+    {
+        // The independent review of the hold fix: during an RSC gizmo drag the pointer over the rectangle is the
+        // gizmo's, so the window keeps following the dragged object and is never left over the gizmo after release.
+        var placement = new ObjectControlsPlacement();
+        placement.Follow(Chair);
+        var shown = ScreenRect.Of(placement.Place(new Vector2(500, 500), true, Viewport, Size, held: false), Size);
+        var mouse = shown.Min + new Vector2(5, 200);
+
+        var held = ObjectControlsHold.Held(mouse, shown, hoveredNow: false, itemActive: false, popupOpen: false, gizmoDragging: true);
+
+        Assert.False(held);
+        Near(new Vector2(560 + Clearance, 265), placement.Place(new Vector2(560, 500), true, Viewport, Size, held));
+        // Its own active item or popup still holds it during a drag (those are the player's controls in it).
+        Assert.True(ObjectControlsHold.Held(mouse, shown, false, itemActive: true, false, gizmoDragging: true));
+        Assert.True(ObjectControlsHold.Held(mouse, shown, false, false, popupOpen: true, gizmoDragging: true));
     }
 
     [Fact]

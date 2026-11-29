@@ -184,9 +184,12 @@ internal sealed class PluginUi : IDisposable
         // 6. The main window if it is open, then Object controls.
         windows.Draw();
         // 7. Codex's candidate review, finding 2: a window Dalamud began but did not draw (collapsed) is kept as its
-        // title bar for the next frame's claim.
-        windowTracker.ObserveBegun(RscWindowTracker.Main, ImGuiWindowState.BegunThisFrame(mainWindow.WindowName));
-        windowTracker.ObserveBegun(RscWindowTracker.ObjectControls, ImGuiWindowState.BegunThisFrame(objectControls.WindowName));
+        // title bar for the next frame's claim. Only an open window: Dalamud's fade-out after a close begins the same
+        // ImGui window for a few frames, and that stand-in is not a live RSC window.
+        windowTracker.ObserveBegun(RscWindowTracker.Main,
+            mainWindow.IsOpen ? ImGuiWindowState.BegunThisFrame(mainWindow.WindowName) : null);
+        windowTracker.ObserveBegun(RscWindowTracker.ObjectControls,
+            objectControls.IsOpen ? ImGuiWindowState.BegunThisFrame(objectControls.WindowName) : null);
     }
 
     /// <summary>

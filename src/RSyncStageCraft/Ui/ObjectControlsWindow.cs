@@ -339,8 +339,10 @@ internal sealed class ObjectControlsWindow : Window
         if (handle == 0)
             return false;
         nint[] own = [handle];
+        var gizmoDragging = connection.Gizmo.View.Phase == FurnitureGizmoPhase.Dragging ||
+            connection.HumanGizmo?.View.Phase == HumanGizmoPhase.Dragging;
         return ObjectControlsHold.Held(ImGuiWindowState.Mouse(), windows.LastRect(RscWindowTracker.ObjectControls),
-            ImGuiWindowState.Hovered(own), ImGuiWindowState.ItemActive(own), ImGuiWindowState.PopupOpen(own));
+            ImGuiWindowState.Hovered(own), ImGuiWindowState.ItemActive(own), ImGuiWindowState.PopupOpen(own), gizmoDragging);
     }
 
     /// <summary>The target's projected point, once per frame and target, with the gizmo overlay's own camera read.</summary>
