@@ -4,9 +4,12 @@ using RSyncStageCraft.Core.Protocol;
 namespace RSyncStageCraft.Tests;
 
 /// <summary>
-/// P256 at capture: a file over 256 MiB is excluded by its length with the new
-/// text, and a Glamourer state over 64 MiB is still refused with its unchanged
-/// text. The live reader already refuses state text over 2 MiB
+/// P256 at capture: a file of exactly 256 MiB is captured, a file over 256 MiB
+/// is excluded by its length with the new text, and a Glamourer state over
+/// 64 MiB is still refused with its unchanged text. Exclusion while hashing
+/// needs a file that grows after its length is read; the saved-look capture,
+/// which has no length check, covers that branch in HumanCatalogueTests.
+/// The live reader already refuses state text over 2 MiB
 /// (GameAppearanceCaptureReader.MaximumGlamourerTextLength), so
 /// only a read built here reaches the 64 MiB check.
 /// </summary>
@@ -54,6 +57,26 @@ public sealed class AppearanceCaptureP256Tests : IDisposable
     }
 
     [Fact]
+    public async Task AFileOfExactlyTheLimitIsCaptured()
+    {
+        // Sized, never written (it reads as zeros): the whole 256 MiB is hashed.
+        var exact = Path.Combine(root, "exact.tex");
+        await using (var file = File.Create(exact))
+            file.SetLength(AppearanceLimits.MaximumBlobBytes);
+        var expected = ZeroHash(AppearanceLimits.MaximumBlobBytes);
+
+        using var plan = await AppearanceCapturePlanner.PlanAsync(Owner,
+            new AppearanceCaptureRead(AppearanceCaptureSource.CurrentCharacter, "glamourer-state",
+                [new(exact, ["chara/x/exact.tex"])], PenumbraModDirectory: root),
+            Path.Combine(root, "work"));
+
+        Assert.True(plan.CanUpload);
+        Assert.Empty(plan.Excluded);
+        var entry = Assert.Single(plan.Manifest!.Files);
+        Assert.Equal(("chara/x/exact.tex", new AppearanceBlobRef(expected, AppearanceLimits.MaximumBlobBytes)), (entry.GamePath, entry.Content));
+    }
+
+    [Fact]
     public void AMaximumSizeUploadReservationFitsTheSmallestCache()
     {
         // 56 + 2 x raw + raw / 1024 + 64 KiB for the envelope and the Brotli scratch.
@@ -73,5 +96,16 @@ public sealed class AppearanceCaptureP256Tests : IDisposable
         Assert.Equal(AppearanceCaptureRefusal.GlamourerStateTooLarge, plan.Refusal);
         Assert.Equal("The Glamourer state is larger than 64 MiB.", AppearanceCaptureText.Refusal(AppearanceCaptureRefusal.GlamourerStateTooLarge));
         Assert.True(!Directory.Exists(Path.Combine(root, "work")) || Directory.GetFiles(Path.Combine(root, "work")).Length == 0);
+    }
+
+    /// <summary>The SHA-256 of <paramref name="length"/> zero bytes, hashed in blocks.</summary>
+    private static ContentHash ZeroHash(long length)
+    {
+        using var sha = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+        var block = new byte[1024 * 1024];
+        for (var left = length; left > 0; left -= Math.Min(left, block.Length))
+            sha.AppendData(block, 0, (int)Math.Min(left, block.Length));
+        Assert.True(ContentHash.TryParse(Convert.ToHexString(sha.GetHashAndReset()).ToLowerInvariant(), out var hash));
+        return hash;
     }
 }

@@ -809,6 +809,33 @@ public sealed class HumanCatalogueTests : IDisposable
         Assert.Equal("invalid file list", HumanCatalogueEntryCodec.Problem(Sized(AppearanceLimits.MaximumBlobBytes + 1)));
     }
 
+    [Fact]
+    public async Task ASavedLookFileOfExactlyTheP256LimitIsCapturedAndOneByteMoreIsRefusedWhileItIsHashed()
+    {
+        // This capture reads no length first: only the count of bytes hashed
+        // can pass the limit. The files are sized, never written (they read as zeros).
+        var (refusedPlan, refusal) = await HumanCataloguePlanner.PlanAsync(
+            Read(Local(SizedFile("over.mdl", AppearanceLimits.MaximumBlobBytes + 1), Model)), CancellationToken.None);
+        Assert.Null(refusedPlan);
+        Assert.Equal($"a mod file could not be stored ({Model}: {AppearanceCaptureExclusion.TooLarge})", refusal);
+
+        // FullRead with its model at exactly the limit.
+        var exact = Read(
+            Local(Write("ivcs/base.sklb", Sklb()), BaseSklb),
+            Local(Write("ivcs/human.pbd", Pbd()), ReportedDeformer),
+            Local(SizedFile("exact.mdl", AppearanceLimits.MaximumBlobBytes), Model),
+            Local(Write("fx.avfx", Bytes(300)), Effect),
+            Swap(Hair, OtherHair),
+            Vanilla("chara/common/texture/sample_a.tex"));
+        var store = new HumanCatalogueStore(catalogue);
+        var result = await HumanCatalogueCapture.CaptureAsync("Rsc One", store, Reads(exact, exact), () => Now, CancellationToken.None);
+        Assert.Null(result.Refusal);
+        var entry = result.Entry!;
+        Assert.Contains(entry.Blobs, blob => blob.Size == AppearanceLimits.MaximumBlobBytes);
+        Assert.Null(HumanCatalogueEntryCodec.Problem(entry));
+        Assert.True(Assert.Single(store.List().Entries).Complete);
+    }
+
     [Theory]
     [InlineData("capture Rsc One", true, "Rsc One", false)]
     [InlineData("capture Rsc One CP with-customize+", true, "Rsc One CP", true)]
@@ -1214,6 +1241,16 @@ public sealed class HumanCatalogueTests : IDisposable
         var path = Path.Combine(mods, name);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         File.WriteAllBytes(path, bytes);
+        return path;
+    }
+
+    /// <summary>A file of <paramref name="length"/> bytes, sized but never written.</summary>
+    private string SizedFile(string name, long length)
+    {
+        var path = Path.Combine(mods, name);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        using (var file = File.Create(path))
+            file.SetLength(length);
         return path;
     }
 
