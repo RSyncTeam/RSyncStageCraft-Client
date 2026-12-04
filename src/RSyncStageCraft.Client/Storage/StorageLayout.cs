@@ -31,6 +31,45 @@ public sealed class StorageLayout
     /// <summary>S2: the folders whose compression attribute RSC set, bound to the active layout.</summary>
     public const string CompressionFoldersFile = "storage-compression-folders.json";
 
+    /// <summary>r6 (design section 4.7): one folder-ownership entry per location, keyed by catalogue id and root.</summary>
+    public const string CompressionLocationsFile = "storage-compression-locations.json";
+
+    /// <summary>r6 (design section 4.7): the wanted state, results, file entries and STOP marker per location.</summary>
+    public const string CompressionStateFile = "storage-compression-state.json";
+
+    /// <summary>r6 (design section 4.6): the per-load slots and the maintenance byte.</summary>
+    public const string SlotsFile = "storage-use-slots.lock";
+
+    /// <summary>r6 (design section 2.1): this installation's id and the settings folder it was issued for. Create-only.</summary>
+    public const string InstallIdFile = "install-id";
+
+    /// <summary>r6: the prefix of an <c>install-id</c> set aside when the settings folder was found copied or moved.</summary>
+    public const string InstallIdPreviousPrefix = "install-id.previous-";
+
+    /// <summary>r6: the data roots a copied or moved settings folder inherited; none is known to the fresh id until taken over.</summary>
+    public const string InheritedRootsFile = "storage-inherited-roots.json";
+
+    /// <summary>r6 (design section 5.1): every location used, by catalogue id and root.</summary>
+    public const string LocationsFile = "storage-locations.json";
+
+    /// <summary>r6 (design section 2.2): a new installation's first-load attempts at its default data root.</summary>
+    public const string FirstLoadFile = "storage-first-load-attempts.json";
+
+    /// <summary>r6 (design section 5.1): a pending redirect ("Use this data root"). Older builds do not read it.</summary>
+    public const string RedirectFile = "storage-redirect.json";
+
+    /// <summary>r6 (design section 5.3): the storage history per catalogue id.</summary>
+    public const string HistoryCataloguesFile = "storage-history-catalogues.json";
+
+    /// <summary>r6: in each data root, the one installation allowed to use it, by install id.</summary>
+    public const string RootOwnerFile = "rsc-owner";
+
+    /// <summary>r6: in each data root, the log of claims and hand-overs (display only).</summary>
+    public const string RootClaimsFile = "rsc-root-claims.json";
+
+    /// <summary>r6 (design section 2): a new installation's default data root.</summary>
+    public const string NewInstallationRoot = @"C:\RSyncStageCraft";
+
     public StorageLayout(string configDirectory)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(configDirectory);
@@ -57,6 +96,24 @@ public sealed class StorageLayout
 
     /// <summary>S2: the folder-ownership record.</summary>
     public string CompressionFoldersPath => Path.Combine(ConfigDirectory, CompressionFoldersFile);
+
+    /// <summary>r6: this installation's id file.</summary>
+    public string InstallIdPath => Path.Combine(ConfigDirectory, InstallIdFile);
+
+    /// <summary>r6: the roots a copied or moved settings folder inherited.</summary>
+    public string InheritedRootsPath => Path.Combine(ConfigDirectory, InheritedRootsFile);
+
+    /// <summary>r6: the location list.</summary>
+    public string LocationsPath => Path.Combine(ConfigDirectory, LocationsFile);
+
+    /// <summary>r6: the first-load attempts.</summary>
+    public string FirstLoadPath => Path.Combine(ConfigDirectory, FirstLoadFile);
+
+    /// <summary>r6: the pending redirect.</summary>
+    public string RedirectPath => Path.Combine(ConfigDirectory, RedirectFile);
+
+    /// <summary>r6: the storage history per catalogue.</summary>
+    public string HistoryCataloguesPath => Path.Combine(ConfigDirectory, HistoryCataloguesFile);
 
     /// <summary>The saved looks' folder for a root (null: the default).</summary>
     public string Catalogue(string? root) => root is null ? DefaultCatalogue : Path.Combine(root, CatalogueFolder);

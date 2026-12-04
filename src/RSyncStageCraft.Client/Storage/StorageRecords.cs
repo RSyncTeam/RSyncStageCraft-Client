@@ -133,6 +133,45 @@ internal static class StorageFiles
         }
     }
 
+    /// <summary>
+    /// r6: a create-only write: a temporary file in the same folder, flushed,
+    /// then moved into place only if nothing is there yet. False when the
+    /// target already existed (the temporary file is removed; the target is
+    /// left as it is).
+    /// </summary>
+    internal static bool WriteCreateOnly<T>(string file, T value)
+    {
+        var folder = Path.GetDirectoryName(file) ?? throw new IOException("A storage record has no folder.");
+        var temporary = Path.Combine(folder, $"{Path.GetFileName(file)}.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(value, Options);
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(bytes);
+                stream.Flush(flushToDisk: true);
+            }
+            if (File.Exists(file) || Directory.Exists(file))
+            {
+                TryDeleteFile(temporary);
+                return false;
+            }
+            File.Move(temporary, file, overwrite: false);
+            return true;
+        }
+        catch (IOException) when (File.Exists(file))
+        {
+            // Another writer won the race: its record stands.
+            TryDeleteFile(temporary);
+            return false;
+        }
+        catch
+        {
+            TryDeleteFile(temporary);
+            throw;
+        }
+    }
+
     internal static StorageReadStatus Read<T>(string file, out T? value) where T : class
     {
         value = null;

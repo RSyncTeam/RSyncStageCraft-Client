@@ -59,6 +59,27 @@ public sealed record StorageStartup(
 
     /// <summary>S2: the admitted pass, for a <see cref="StorageStartupKind.CompressionStarting"/> load.</summary>
     public StorageCompressionPlan? Pass { get; init; }
+
+    /// <summary>
+    /// r6 (design section 2.1): the shared <c>rsc-root.lock</c> hold of a
+    /// Ready load that uses an explicit data root, kept for the whole load
+    /// beside <see cref="Hold"/>. Null for the settings folder's older default
+    /// and for every other kind of load.
+    /// </summary>
+    public StorageLockHold? RootHold { get; init; }
+
+    /// <summary>
+    /// r6: true while this installation owns the active data root
+    /// (<c>rsc-owner</c> names it), or the root is the settings folder's older
+    /// default. Background storage work runs only then.
+    /// </summary>
+    public bool RootOwned { get; init; }
+
+    /// <summary>r6: this installation's id; null without root coordination or when it could not be read.</summary>
+    public string? InstallId { get; init; }
+
+    /// <summary>r6: the data root this load could not use, with what Settings, Storage offers.</summary>
+    public StorageRootIssue? RootIssue { get; init; }
 }
 
 /// <summary>The checks the load needs from outside the storage records.</summary>
@@ -79,11 +100,21 @@ public sealed record StorageStartupContext(
     /// </summary>
     public HumanCatalogueJournalCleanup JournalCleanup { get; init; } = HumanCatalogueJournalCleanup.Never;
 
+    /// <summary>r6: this installation's id, set by the resolver once it is in place (for the move's checks and its worker's claims).</summary>
+    internal string? InstallId { get; init; }
+
     /// <summary>S2: the storage locks (the plugin passes the lock files; the default grants every lock).</summary>
     public IStorageLocks Locks { get; init; } = UnlockedStorage.Instance;
 
     /// <summary>S2: NTFS compression (the plugin passes the native class; null: no pass can be admitted).</summary>
     public IFileCompression? Compression { get; init; }
+
+    /// <summary>
+    /// r6: root coordination and the new-installation default (design
+    /// section 2). The plugin always passes it; null keeps S1's and S2 r3's
+    /// behaviour (the tests written before r6).
+    /// </summary>
+    public StorageRootContext? Roots { get; init; }
 
     /// <summary>S2 test seam: the pass record's writer (it reads back).</summary>
     internal Func<StorageLayout, StorageCompressionRecord, bool> PassWriter { get; init; } = StorageCompressionPass.TryWrite;
@@ -95,13 +126,20 @@ public sealed record StorageStartupContext(
 /// catalogue id and the first record. That bootstrap runs only under the
 /// exclusive lock, and is never postponed to a shared load.
 /// </param>
-public sealed record StorageInspection(bool JournalPresent, bool MovePending, bool PassPending, bool FirstRecordPending = false)
+/// <param name="IdentityPending">
+/// r6: the settings folder was copied or moved (or its inherited-roots list
+/// must be rebuilt): a fresh install id is issued only under the exclusive
+/// lock, or the load is unavailable.
+/// </param>
+/// <param name="RedirectPending">r6: a pending redirect differs from the active location; it commits only under the exclusive lock.</param>
+public sealed record StorageInspection(bool JournalPresent, bool MovePending, bool PassPending, bool FirstRecordPending = false,
+    bool IdentityPending = false, bool RedirectPending = false)
 {
     /// <summary>Exclusive is chosen from what is present, never from what would start.</summary>
-    public bool NeedsExclusive => JournalPresent || MovePending || PassPending || FirstRecordPending;
+    public bool NeedsExclusive => JournalPresent || MovePending || PassPending || FirstRecordPending || IdentityPending || RedirectPending;
 
-    /// <summary>S2 r1: what present needs the exclusive lock or nothing (a move journal, a first record).</summary>
-    public bool ExclusiveOrNothing => JournalPresent || FirstRecordPending;
+    /// <summary>S2 r1: what present needs the exclusive lock or nothing (a move journal, a first record; r6: a fresh install id).</summary>
+    public bool ExclusiveOrNothing => JournalPresent || FirstRecordPending || IdentityPending;
 }
 
 /// <summary>
@@ -223,6 +261,11 @@ public static class StorageStartupResolver
                 recordLock?.Dispose();
                 return Unavailable(FirstRecordBlocked, notes, folders);
             }
+            if (hold is null && first.IdentityPending)
+            {
+                recordLock?.Dispose();
+                return Unavailable(StorageIdentity.Busy, notes, folders);
+            }
             if (hold is null && exclusive && !first.ExclusiveOrNothing)
             {
                 postponed = true;
@@ -281,7 +324,10 @@ public static class StorageStartupResolver
                     hold.Dispose();
                     var shared = context.Locks.TryInUse(exclusive: false);
                     if (shared is null)
+                    {
+                        result.RootHold?.Dispose();
                         return Unavailable(InUseBlocked, notes, folders);
+                    }
                     return result with { Hold = shared };
                 default:
                     recordLock?.Dispose();
@@ -315,7 +361,10 @@ public static class StorageStartupResolver
         var pass = StorageCompressionPass.IsActive(layout);
         // S2 r1: an absent location record means this load would write the first one (an unreadable one is Unavailable, written by nobody).
         var firstRecord = StorageFiles.Read(layout.CommitPath, out StorageCommitRecord? _) == StorageReadStatus.Absent;
-        return new StorageInspection(journal, move, pass, firstRecord);
+        // r6: a copied or moved settings folder, and a pending redirect.
+        var identity = context.Roots is { } roots && StorageIdentity.NeedsExclusive(layout, roots);
+        var redirect = context.Roots is not null && StorageRedirect.Differs(layout);
+        return new StorageInspection(journal, move, pass, firstRecord, identity, redirect);
     }
 
     /// <summary>
@@ -342,24 +391,109 @@ public static class StorageStartupResolver
                 return Unavailable(recovered, notes, folders);
         }
 
-        // 2. The commit record, created once for an existing or first install.
+        // r6 1b. This installation's id (design section 2.1). A new installation waits for Penumbra before anything is written.
         var commitStatus = StorageFiles.Read(layout.CommitPath, out StorageCommitRecord? commit);
+        var roots = context.Roots;
+        string? installId = null;
+        var isNew = roots is not null && commitStatus == StorageReadStatus.Absent && StorageFirstLoad.IsNew(layout, context.SharedHoldFolder);
+        if (roots is not null)
+        {
+            if (isNew && ModFolderUnreadable(context))
+                return Unavailable(StorageFirstLoad.WaitingForPenumbra, notes, folders);
+            var identity = StorageIdentity.Ensure(layout, roots, exclusive, notes, out installId);
+            if (identity is not null)
+                return Unavailable(identity, notes, folders);
+        }
+
+        // 2. The commit record, created once for an existing or first install.
+        StorageRootUse? rootUse = null;
         if (commitStatus == StorageReadStatus.Absent)
         {
             // S2 r1: never shared (Resolve already refuses this; the check stays here too).
             if (!exclusive)
                 return Unavailable(ChangedWhileStarting, notes, folders);
-            var created = CreateFirstRecord(layout, notes, out commit);
-            if (created is not null)
-                return Unavailable(created, notes, folders);
+            if (isNew)
+            {
+                // r6 (design section 2.2): a new installation's data is kept in the default data root.
+                var refused = StorageFirstLoad.Run(context, roots!, installId!, notes, out commit, out rootUse, out var issue);
+                if (refused is not null)
+                {
+                    if (issue is not null)
+                        folders.Add(issue.Root);
+                    return Unavailable(refused, notes, folders) with { RootIssue = issue, InstallId = installId };
+                }
+            }
+            else
+            {
+                var created = CreateFirstRecord(layout, notes, out commit);
+                if (created is not null)
+                    return Unavailable(created, notes, folders);
+            }
         }
         else if (commitStatus == StorageReadStatus.Unreadable || !Valid(commit!))
         {
             return Unavailable("the storage location record could not be read; no location was opened", notes, folders);
         }
 
+        // r6 (design section 5.1): a pending redirect commits here, under the exclusive lock, before the active location is opened.
+        if (roots is not null && rootUse is null)
+        {
+            var redirected = StorageRedirect.Commit(context, roots, installId!, exclusive && !postponed, notes, folders, ref commit);
+            if (redirected is not null)
+                return Unavailable(redirected, notes, folders) with { InstallId = installId };
+        }
+
+        // r6 (design section 2.1): an explicit data root is used only as the table allows; the older default is private and owned.
+        if (roots is not null && rootUse is null && commit!.Root is { } explicitRoot)
+        {
+            rootUse = StorageRootAccess.UseAtLoad(layout, roots, installId!, explicitRoot, notes);
+            if (rootUse.Refusal is not null)
+            {
+                folders.Add(explicitRoot);
+                return Unavailable(rootUse.Refusal, notes, folders) with
+                {
+                    RootIssue = new StorageRootIssue(explicitRoot, rootUse.Offer, rootUse.Refusal),
+                    InstallId = installId,
+                };
+            }
+        }
+        StorageStartup result;
+        try
+        {
+            result = AfterRecord(context with { InstallId = installId }, commit!, allowStart, postponed, notes, folders);
+        }
+        catch
+        {
+            rootUse?.Hold?.Dispose();
+            throw;
+        }
+        if (result.Kind != StorageStartupKind.Ready)
+        {
+            rootUse?.Hold?.Dispose();
+            return result with { InstallId = installId };
+        }
+        if (roots is not null && !StorageKnownLocations.Touch(layout, commit!.CatalogueId, commit.Root, roots.UtcNow()))
+            notes.Add("The storage location list could not be updated; this location is still used.");
+        return result with
+        {
+            RootHold = rootUse?.Hold,
+            RootOwned = roots is null || commit!.Root is null || rootUse?.Owned == true,
+            InstallId = installId,
+        };
+    }
+
+    /// <summary>r6: true when Penumbra's mod folder cannot be read now (a new installation's first load then waits).</summary>
+    private static bool ModFolderUnreadable(StorageStartupContext context) =>
+        StorageDestination.WithModFolder(context.Forbidden, context.ModFolder, out _) is null;
+
+    /// <summary>S1's steps 3 and 4 (and S2's admission), once the location record is in place.</summary>
+    private static StorageStartup AfterRecord(StorageStartupContext context, StorageCommitRecord commit, bool allowStart, bool postponed, List<string> notes,
+        List<string> folders)
+    {
+        var layout = context.Layout;
+
         // 3. The active location.
-        var record = commit!;
+        var record = commit;
         var active = record.Root;
         var catalogue = layout.Catalogue(active);
         var activeProblem = ActiveProblem(layout, record, catalogue);
@@ -382,6 +516,12 @@ public static class StorageStartupResolver
         {
             StorageFiles.TryDeleteFile(layout.PendingPath);
             return Pass(context, record, allowStart, postponed, notes, folders);
+        }
+        // r6: a move (the explicit "Copy my saved looks here") and a redirect pending together: neither starts.
+        if (context.Roots is not null && StorageRedirect.Read(layout, out _) != StorageReadStatus.Absent)
+        {
+            notes.Add(StorageRedirect.BothPending);
+            return Ready(active, layout, notes, folders, pending.Root, hasPending: true);
         }
         // S2: a move and a pass pending together (a rolled-back build can record a move beside a pass): neither starts.
         if (StorageCompressionPass.IsActive(layout))
@@ -837,6 +977,19 @@ public static class StorageStartupResolver
             var refusal = StorageDestination.Refusal(target, layout, commit.Root, guarded, context.IsLocalFixed);
             if (refusal is not null)
                 return refusal.TrimEnd('.');
+            // r6 (design section 5.3): a copy goes only into an empty (2.1) or absent data root, claimed before the copy starts.
+            if (context.Roots is not null && context.InstallId is { } installId)
+            {
+                if (!StorageRootAccess.IsEmpty(target, installId))
+                    return "that data root is not empty; a copy of saved looks goes only into an empty or new data root (use Use this data root to point at one that holds saved looks)";
+                switch (StorageRootAccess.ReadOwner(target, out var owner))
+                {
+                    case StorageReadStatus.Read when owner != installId:
+                        return StorageRootAccess.OwnedByAnother;
+                    case StorageReadStatus.Unreadable:
+                        return "that data root's owner file could not be read";
+                }
+            }
         }
         else
         {

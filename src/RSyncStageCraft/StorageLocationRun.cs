@@ -40,6 +40,9 @@ internal sealed class StorageLocationRun
     private string? moveText;
     private volatile bool shutDown;
     private StorageLockHold? inUse;
+    private StorageLockHold? rootHold;
+    private string? redirectRoot;
+    private bool hasRedirect;
 
     internal StorageLocationRun(StorageLayout layout, HumanCatalogueProcess process, IReadOnlyList<string> forbidden, Func<string?> modFolder,
         Action<string> log)
@@ -50,6 +53,8 @@ internal sealed class StorageLocationRun
         this.log = log ?? throw new ArgumentNullException(nameof(log));
         var lease = new ProcessStorageMoveLease();
         locks = new FileStorageLocks(layout);
+        // r6: every load coordinates its data root (design section 2.1); the final path from an open handle is the canonical one.
+        Roots = new StorageRootContext(StorageLayout.NewInstallationRoot, locks) { CanonicalFolder = StorageNative.FinalFolderPath };
         StorageStartup startup;
         try
         {
@@ -59,6 +64,7 @@ internal sealed class StorageLocationRun
                     JournalCleanup = StorageNative.JournalCleanup,
                     Locks = locks,
                     Compression = compression,
+                    Roots = Roots,
                 });
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
@@ -75,6 +81,14 @@ internal sealed class StorageLocationRun
             if (FileStorageLocks.StreamOf(shared) is { } stream)
                 StorageInUseRetention.Register(stream);
         }
+        // r6: the shared root hold is kept for the whole Ready load too, and stays with any files retained at unload.
+        if (startup is { Kind: StorageStartupKind.Ready, RootHold: { } root })
+        {
+            rootHold = root;
+            if (FileStorageLocks.StreamOf(root) is { } stream)
+                StorageInUseRetention.Register(stream);
+        }
+        ReadRedirect();
         pendingRoot = startup.PendingRoot;
         hasPending = startup.HasPending;
         foreach (var note in startup.Notes)
@@ -94,6 +108,9 @@ internal sealed class StorageLocationRun
                 // S2: the worker owns the exclusive in-use lock and releases it after the lease, when it has wholly exited.
                 if (startup.Hold is { } exclusive)
                     begun.Own(exclusive);
+                // r6 (design section 2.3): the destination is claimed before the copy and again before the commit.
+                if (startup.InstallId is { } id)
+                    begun.Claims = (Roots, id);
                 // The lease is already held; the worker releases it only when it has wholly exited.
                 worker = Task.Run(async () =>
                 {
@@ -129,6 +146,9 @@ internal sealed class StorageLocationRun
     }
 
     internal StorageLayout Layout { get; }
+
+    /// <summary>r6: this load's root coordination.</summary>
+    internal StorageRootContext Roots { get; }
 
     /// <summary>The folders a destination may not overlap (besides the settings folder and the current root).</summary>
     internal IReadOnlyList<string> Forbidden { get; }
@@ -189,6 +209,9 @@ internal sealed class StorageLocationRun
         // S2: a move is never recorded beside a pending compression pass.
         if (StorageCompressionPass.IsActive(Layout))
             return "A compression pass is pending; withdraw it first.";
+        // r6: a copy of saved looks and a data root change are never pending together.
+        if (StorageRedirect.Read(Layout, out _) != StorageReadStatus.Absent)
+            return "A data root change is pending; withdraw it first.";
         string? full = null;
         if (root is not null && (full = StorageDestination.Normalize(root, out var refusal)) is null)
             return refusal;
@@ -219,6 +242,153 @@ internal sealed class StorageLocationRun
             }
         }
         return withdrawn;
+    }
+
+    /// <summary>r6 (design section 5.1, D-C): the data root a pending "Use this data root" moves to at the next load.</summary>
+    internal (bool HasRedirect, string? Root) Redirect
+    {
+        get
+        {
+            lock (gate)
+                return (hasRedirect, redirectRoot);
+        }
+    }
+
+    /// <summary>r6: the locations used before (Settings lists each with "Use this data root").</summary>
+    internal IReadOnlyList<StorageLocationEntry> KnownLocations()
+    {
+        try
+        {
+            return StorageKnownLocations.Read(Layout);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            return [];
+        }
+    }
+
+    /// <summary>
+    /// r6 (design section 5.1): "Use this data root" (null: the settings
+    /// folder's older default). Recorded for the next load; nothing is copied.
+    /// Null when recorded, otherwise why not.
+    /// </summary>
+    internal string? ChooseRoot(string? root)
+    {
+        if (!Ready)
+            return "A data root can be chosen only while saved looks are available.";
+        if (Startup.InstallId is null)
+            return "This installation's id is not in place yet; reload the plugin first.";
+        string? result;
+        try
+        {
+            result = StorageRedirect.Choose(Layout, Startup.InstallId, root, Startup.ActiveRoot, Forbidden, ModFolder, StorageDestination.LocalFixedDrive);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            result = $"The choice could not be checked ({exception.GetType().Name}).";
+        }
+        ReadRedirect();
+        return result;
+    }
+
+    /// <summary>r6: withdraws a pending "Use this data root"; true when none remains.</summary>
+    internal bool WithdrawRoot()
+    {
+        var withdrawn = StorageRedirect.Withdraw(Layout);
+        ReadRedirect();
+        return withdrawn;
+    }
+
+    /// <summary>
+    /// r6 (design section 2.1, D-G): "Take over this data root", after the
+    /// owner's confirmation. It needs the root's exclusive hold, so it is
+    /// refused while any new-build installation uses the root. The next load
+    /// uses it. Null when this installation owns the root afterwards.
+    /// </summary>
+    internal string? TakeOver(string root)
+    {
+        if (Startup.InstallId is not { } id)
+            return "This installation's id is not in place yet; reload the plugin first.";
+        var notes = new List<string>();
+        string? refusal;
+        try
+        {
+            refusal = StorageRootAccess.Claim(Layout, Roots, id, root, takeOver: true, "take-over", notes);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            refusal = $"the data root could not be taken over ({exception.GetType().Name})";
+        }
+        foreach (var note in notes)
+            log("RSC storage: " + note);
+        return refusal is null ? null : char.ToUpperInvariant(refusal[0]) + refusal[1..] + ".";
+    }
+
+    /// <summary>r6 (design section 2.2): "Try again" after a first load's rename attempts failed; the next load makes 3 more.</summary>
+    internal string? TryFirstLoadAgain()
+    {
+        try
+        {
+            return StorageFirstLoad.TryAgain(Layout);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            return $"It could not be recorded ({exception.GetType().Name}).";
+        }
+    }
+
+    /// <summary>r6: this installation's unfinished setup folders, each with why it is only listed (null: removal may be offered).</summary>
+    internal IReadOnlyList<(string Staging, string? Refusal)> SetupFolders()
+    {
+        try
+        {
+            var id = Startup.InstallId;
+            return StorageFirstLoad.Unfinished(Layout)
+                .Select(attempt => (attempt.Staging, id is null ? "this installation's id is not in place" : StorageFirstLoad.RemovalRefusal(Layout, id, attempt.Staging)))
+                .ToList();
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            return [];
+        }
+    }
+
+    /// <summary>r6: "Remove unfinished setup folder", after the owner's confirmation. Null when removed.</summary>
+    internal string? RemoveSetupFolder(string staging)
+    {
+        if (Startup.InstallId is not { } id)
+            return "This installation's id is not in place.";
+        try
+        {
+            var refusal = StorageFirstLoad.Remove(Layout, id, staging);
+            return refusal is null ? null : char.ToUpperInvariant(refusal[0]) + refusal[1..] + ".";
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            return $"The folder could not be removed ({exception.GetType().Name}).";
+        }
+    }
+
+    private void ReadRedirect()
+    {
+        bool has = false;
+        string? root = null;
+        try
+        {
+            if (StorageRedirect.Read(Layout, out var choice) == StorageReadStatus.Read)
+            {
+                has = true;
+                root = choice!.Root;
+            }
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+        }
+        lock (gate)
+        {
+            hasRedirect = has;
+            redirectRoot = root;
+        }
     }
 
     /// <summary>S2: records a pass for the next load; null when recorded, otherwise why not (nothing written).</summary>
@@ -320,7 +490,11 @@ internal sealed class StorageLocationRun
     /// retained files: the shared in-use lock is released. If it was detached
     /// with retained files, it stays open until the game exits.
     /// </summary>
-    internal void ReleaseInUse() => Interlocked.Exchange(ref inUse, null)?.Dispose();
+    internal void ReleaseInUse()
+    {
+        Interlocked.Exchange(ref rootHold, null)?.Dispose();
+        Interlocked.Exchange(ref inUse, null)?.Dispose();
+    }
 
     /// <summary>
     /// r1: Penumbra's mod folder through its <c>GetModDirectory</c> read (the

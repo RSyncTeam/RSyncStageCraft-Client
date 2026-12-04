@@ -68,6 +68,13 @@ public sealed class StorageMoveWorker
     /// <summary>Test seam: called at each named interruption point; a throw stops the worker there, as a crash would.</summary>
     internal Action<string>? Checkpoint { get; set; }
 
+    /// <summary>
+    /// r6 (design section 5.3): root coordination and this installation's id.
+    /// When set, an explicit destination root is claimed before the copy
+    /// starts and checked again (claimed again) just before the commit.
+    /// </summary>
+    public (StorageRootContext Roots, string InstallId)? Claims { get; set; }
+
     private StorageLockHold? hold;
 
     /// <summary>
@@ -172,6 +179,9 @@ public sealed class StorageMoveWorker
         StorageFiles.Write(layout.JournalPath, journal);
         Reach("copying");
 
+        // r6: the destination root is claimed before anything is copied into it.
+        ClaimDestination("before the copy");
+
         // 2. The copy, its transaction marker first. r1: the targets and every ancestor are checked again first.
         var inventory = Inventory(layout, plan.Source);
         ConfirmTargets(staging);
@@ -241,6 +251,8 @@ public sealed class StorageMoveWorker
             throw new StorageMoveException("the copy could not be confirmed at its destination");
         if (plan.DestinationRoot is not null && StorageDestination.EmptyTarget(layout.Cache(plan.DestinationRoot), StorageLayout.CacheFolder) is not null)
             throw new StorageMoveException("the new download cache folder is no longer empty");
+        // r6: checked again at the commit: the root must still be this installation's.
+        ClaimDestination("at the commit");
         var generation = plan.BaseGeneration + 1;
         StorageFiles.Write(layout.CommitPath, new StorageCommitRecord(StorageCommitRecord.CurrentFormat, generation, plan.DestinationRoot, plan.CatalogueId));
         Reach("committed-unrecorded");
@@ -253,6 +265,17 @@ public sealed class StorageMoveWorker
         return (StorageMoveOutcome.Finished,
             "The move finished. Reload the plugin to use saved looks at the new location; the old folder is kept, " +
             (marked ? "marked as moved, and never used again." : "but could not be reached to be marked as moved; it is never used again."));
+    }
+
+    /// <summary>r6: claims an explicit destination root for this installation (design section 2.3); a refusal stops the move.</summary>
+    private void ClaimDestination(string when)
+    {
+        if (Claims is not { } claims || Plan.DestinationRoot is not { } root)
+            return;
+        var notes = new List<string>();
+        var refusal = StorageRootAccess.Claim(layout, claims.Roots, claims.InstallId, root, takeOver: false, "claimed by a copy of saved looks", notes);
+        if (refusal is not null)
+            throw new StorageMoveException($"the destination data root could not be claimed {when} ({refusal})");
     }
 
     /// <summary>r1: the source is still this catalogue, reached without a link, and not tombstoned.</summary>
@@ -380,14 +403,21 @@ public sealed class StorageMoveWorker
                 found.Unmarked is not null && found.Generation <= generation:
                 unmarkedList.AddRange(found.Unmarked);
                 if (found.Generation == generation && (unmarked is null || found.Unmarked.Contains(unmarked, StringComparer.OrdinalIgnoreCase)))
+                {
+                    // Idempotent: the per-catalogue entry is (re)written too, in case a crash came between the two writes.
+                    StorageRedirect.Keep(layout, found);
                     return;
+                }
                 break;
             default:
                 throw new StorageMoveException("the storage history could not be read");
         }
         if (unmarked is not null && !unmarkedList.Contains(unmarked, StringComparer.OrdinalIgnoreCase))
             unmarkedList.Add(unmarked);
-        StorageFiles.Write(layout.HistoryPath, new StorageHistory(StorageHistory.CurrentFormat, journal.CatalogueId, generation, unmarkedList));
+        var history = new StorageHistory(StorageHistory.CurrentFormat, journal.CatalogueId, generation, unmarkedList);
+        StorageFiles.Write(layout.HistoryPath, history);
+        // r6 (design section 5.3): also kept by catalogue, so a later redirect and migration find this catalogue's own entry.
+        StorageRedirect.Keep(layout, history);
     }
 
     /// <summary>The bytes and number of files a move copies.</summary>

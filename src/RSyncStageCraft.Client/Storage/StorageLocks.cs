@@ -47,10 +47,13 @@ public interface IStorageLocks
 /// before the open and the opened path again after it; while the handle is
 /// open the file cannot be renamed or deleted (no delete sharing).
 /// </summary>
-public sealed class FileStorageLocks : IStorageLocks
+public sealed class FileStorageLocks : IStorageLocks, IStorageRootLocks
 {
     public const string InUseFile = "storage-in-use.lock";
     public const string RecordFile = "storage-compression.lock";
+
+    /// <summary>r6: the data root's lock file, inside the root itself (never in the settings folder).</summary>
+    public const string RootFile = "rsc-root.lock";
 
     private readonly StorageLayout layout;
 
@@ -59,6 +62,28 @@ public sealed class FileStorageLocks : IStorageLocks
     public StorageLockHold? TryInUse(bool exclusive) => Open(Path.Combine(layout.ConfigDirectory, InUseFile), exclusive);
 
     public StorageLockHold? TryRecord() => Open(Path.Combine(layout.ConfigDirectory, RecordFile), exclusive: true);
+
+    /// <summary>
+    /// r6: <c>rsc-root.lock</c> in <paramref name="root"/>. The root must
+    /// already exist as a plain folder reached without a link along its whole
+    /// path (it is never created here); the lock file itself is created by
+    /// the first open, as the settings folder's lock files are.
+    /// </summary>
+    public StorageLockHold? TryRoot(string root, bool exclusive)
+    {
+        try
+        {
+            var full = StorageLayout.Normalize(root);
+            if (StorageFiles.LinkInPath(full) || !StorageFiles.IsPlainFolder(full))
+                return null;
+            return OpenFile(Path.Combine(full, RootFile), exclusive);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or
+            System.Security.SecurityException)
+        {
+            return null;
+        }
+    }
 
     private StorageLockHold? Open(string path, bool exclusive)
     {
@@ -70,6 +95,20 @@ public sealed class FileStorageLocks : IStorageLocks
                 return null;
             // The settings folder is created if it is missing (as S1's first install does), so a first load can lock.
             Directory.CreateDirectory(layout.ConfigDirectory);
+            return OpenFile(path, exclusive);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or
+            System.Security.SecurityException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Opens one lock file shared or exclusive; null when it is a link, a reparse point or a folder, or held elsewhere.</summary>
+    private static StorageLockHold? OpenFile(string path, bool exclusive)
+    {
+        try
+        {
             var before = new FileInfo(path);
             if (Directory.Exists(path) || before.Exists && (before.LinkTarget is not null || (before.Attributes & FileAttributes.ReparsePoint) != 0))
                 return null;
@@ -128,73 +167,100 @@ public sealed class FileStorageLocks : IStorageLocks
 /// a <c>DetachAll</c> that retained anything detaches it with them, so it
 /// stays open until the game exits. A detach that fails closes it and is
 /// reported; the retention journal and its rule still protect the files.
+/// r6 (design section 2.1): a load that uses a data root also registers its
+/// shared <c>rsc-root.lock</c> handle, so both handles are kept together: up
+/// to one in-use handle and one root handle per load.
 /// </summary>
 public static class StorageInUseRetention
 {
     private static readonly object Gate = new();
-    private static FileStream? current;
+    private static readonly List<FileStream> Current = [];
 
     public static void Register(FileStream stream)
     {
         ArgumentNullException.ThrowIfNull(stream);
         lock (Gate)
-            current = stream;
+        {
+            if (!Current.Contains(stream))
+                Current.Add(stream);
+        }
     }
 
     internal static void Forget(FileStream stream)
     {
         lock (Gate)
-        {
-            if (ReferenceEquals(current, stream))
-                current = null;
-        }
+            Current.Remove(stream);
     }
 
-    /// <summary>Called by a <c>DetachAll</c> that retained at least one file.</summary>
+    /// <summary>Called by a <c>DetachAll</c> that retained at least one file. Every registered handle is detached (or, failing that, closed).</summary>
     public static void DetachWithRetained(Func<FileStream, bool> detacher, Action<string> log, string prefix)
     {
         ArgumentNullException.ThrowIfNull(detacher);
         ArgumentNullException.ThrowIfNull(log);
-        FileStream? stream;
+        List<FileStream> streams;
         lock (Gate)
         {
-            stream = current;
-            current = null;
+            streams = [.. Current];
+            Current.Clear();
         }
-        if (stream is null)
+        if (streams.Count == 0)
             return;
-        bool detached;
-        try
+        var failed = 0;
+        foreach (var stream in streams)
         {
-            detached = detacher(stream);
+            bool detached;
+            try
+            {
+                detached = detacher(stream);
+            }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
+            {
+                detached = false;
+            }
+            if (detached)
+                continue;
+            failed++;
+            try
+            {
+                stream.Dispose();
+            }
+            catch (Exception exception) when (exception is IOException or ObjectDisposedException)
+            {
+            }
         }
-        catch (Exception exception) when (exception is not OutOfMemoryException)
-        {
-            detached = false;
-        }
-        if (detached)
+        if (failed == 0)
         {
             log(prefix + "unload: the storage in-use lock stays held with the retained files until the game exits.");
             return;
-        }
-        try
-        {
-            stream.Dispose();
-        }
-        catch (Exception exception) when (exception is IOException or ObjectDisposedException)
-        {
         }
         log(prefix + "unload: the storage in-use lock could not be kept with the retained files and was released; " +
             "the retention journal still refuses other game processes while this one runs.");
     }
 }
 
+/// <summary>
+/// r6 (design section 2.1): the data root's own lock, <c>rsc-root.lock</c>
+/// inside the root. Every installation that can see the root sees the same
+/// file, whatever settings folder it uses, so this is the only lock two
+/// installations share. Held shared by every Ready load of a new build that
+/// uses the root; held exclusive only to claim or hand over the root. Tried,
+/// never waited for. Null means held elsewhere, or the root or its lock file
+/// failed a check.
+/// </summary>
+public interface IStorageRootLocks
+{
+    StorageLockHold? TryRoot(string root, bool exclusive);
+}
+
 /// <summary>Grants every lock; for callers and tests that run without lock files (the S1 tests' default).</summary>
-public sealed class UnlockedStorage : IStorageLocks
+public sealed class UnlockedStorage : IStorageLocks, IStorageRootLocks
 {
     public static UnlockedStorage Instance { get; } = new();
 
     public StorageLockHold? TryInUse(bool exclusive) => new Granted(exclusive);
+
+    /// <summary>r6: grants a root lock only for a root that exists as a folder (as the file lock needs).</summary>
+    public StorageLockHold? TryRoot(string root, bool exclusive) => Directory.Exists(root) ? new Granted(exclusive) : null;
 
     public StorageLockHold? TryRecord() => new Granted(true);
 

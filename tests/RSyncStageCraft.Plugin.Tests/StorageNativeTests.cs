@@ -104,6 +104,7 @@ public sealed class StorageNativeTests : IDisposable
                 (native, "GetCompressedFileSizeW", "kernel32.dll"),
                 (native, "GetDiskFreeSpaceW", "kernel32.dll"),
                 (native, "GetFileInformationByHandleEx", "kernel32.dll"),
+                (native, "GetFinalPathNameByHandleW", "kernel32.dll"),
                 (native, "GetVolumeInformationW", "kernel32.dll"),
                 (native, "OpenProcess", "kernel32.dll"),
                 (native, "SetFileInformationByHandle", "kernel32.dll"),

@@ -208,6 +208,37 @@ internal static class StorageNative
         CreateFileW(path, GenericRead | GenericWrite, FileShareRead | FileShareWrite | FileShareDelete, IntPtr.Zero, OpenExisting,
             FileFlagBackupSemantics | FileFlagOpenReparsePoint, IntPtr.Zero);
 
+    /// <summary>
+    /// r6 (design section 2.1): a folder's canonical path, the final path
+    /// Windows reports for an open handle (normalized, without the
+    /// <c>\\?\</c> prefix); null when it cannot be read or the folder is a
+    /// link. The handle is opened for attributes only, with full sharing.
+    /// </summary>
+    internal static string? FinalFolderPath(string folder)
+    {
+        using var handle = CreateFileW(folder, 0, FileShareRead | FileShareWrite | FileShareDelete, IntPtr.Zero, OpenExisting,
+            FileFlagBackupSemantics | FileFlagOpenReparsePoint, IntPtr.Zero);
+        if (handle.IsInvalid || !IsPlainFolder(handle))
+            return null;
+        var buffer = new char[1024];
+        var length = GetFinalPathNameByHandleW(handle, buffer, (uint)buffer.Length, 0);
+        if (length == 0 || length >= buffer.Length)
+            return null;
+        var path = new string(buffer, 0, (int)length);
+        if (path.StartsWith(@"\\?\UNC\", StringComparison.Ordinal))
+            return null;
+        if (path.StartsWith(@"\\?\", StringComparison.Ordinal))
+            path = path[4..];
+        try
+        {
+            return Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        }
+        catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return null;
+        }
+    }
+
     /// <summary>A folder, not a reparse point, by its handle.</summary>
     internal static bool IsPlainFolder(SafeFileHandle handle) =>
         BasicAttributes(handle) is { } attributes && (attributes & FileAttributeDirectory) != 0 && (attributes & FileAttributeReparsePoint) == 0;
@@ -286,6 +317,9 @@ internal static class StorageNative
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern uint GetCompressedFileSizeW(string fileName, out uint fileSizeHigh);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandleW(SafeFileHandle file, [Out] char[] filePath, uint filePathSize, uint flags);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
