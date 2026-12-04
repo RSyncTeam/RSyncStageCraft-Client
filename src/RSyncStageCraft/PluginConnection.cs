@@ -393,6 +393,25 @@ internal sealed class PluginConnection
     }
 
     /// <summary>
+    /// r6 (design section 5.2, D-C): "Reload now". A plugin cannot reload
+    /// itself through Dalamud's interface, so this opens Dalamud's plugin
+    /// list at this plugin, where the owner turns it off and on (or the game
+    /// is restarted). False when the list could not be opened.
+    /// </summary>
+    internal bool OpenReload()
+    {
+        try
+        {
+            return pluginInterface.OpenPluginInstallerTo(searchText: pluginInterface.InternalName);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            log($"RSC storage: the plugin list could not be opened ({exception.GetType().Name}).");
+            return false;
+        }
+    }
+
+    /// <summary>
     /// r6 (design section 4.4): "Decompress stored files", after the owner's
     /// confirmation. "Compress RSC files" is turned off first, so the two never
     /// run against each other. Null when recorded, otherwise why not.

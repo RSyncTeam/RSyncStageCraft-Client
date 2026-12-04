@@ -39,6 +39,13 @@ internal sealed class StorageLocationRun
     private StorageBackgroundWorker? background;
     private Task? backgroundTask;
     private string? workMessage;
+    private StorageCommitRecord? commitRead;
+    private readonly StorageSnapshot<IReadOnlyList<StorageLocationEntry>> knownLocations = new(TimeSpan.FromSeconds(2));
+    private readonly StorageSnapshot<IReadOnlyList<(string Staging, string? Refusal)>> setupFolders = new(TimeSpan.FromSeconds(2));
+    private readonly StorageSnapshot<StorageLocationState?> workState = new(TimeSpan.FromSeconds(2));
+    private readonly StorageSnapshot<bool> upgradeNotice = new(TimeSpan.FromSeconds(2));
+    private readonly StorageSnapshot<IReadOnlyList<(StorageLocationEntry Location, long? Bytes)>> oldDownloads = new(TimeSpan.FromMinutes(1));
+    private readonly StorageSnapshot<StorageClearDownloadsRequest?> clearPending = new(TimeSpan.FromSeconds(2));
     private StorageCompressionRecord? passRecord;
     private string? passMessage;
     private IReadOnlyList<string> folderNotes = [];
@@ -300,8 +307,8 @@ internal sealed class StorageLocationRun
         }
     }
 
-    /// <summary>r6: the locations used before (Settings lists each with "Use this data root").</summary>
-    internal IReadOnlyList<StorageLocationEntry> KnownLocations()
+    /// <summary>r6: the locations used before (Settings lists each with "Use this data root"). Read at most every 2 s (Settings draws every frame).</summary>
+    internal IReadOnlyList<StorageLocationEntry> KnownLocations() => knownLocations.Get(() =>
     {
         try
         {
@@ -311,7 +318,7 @@ internal sealed class StorageLocationRun
         {
             return [];
         }
-    }
+    });
 
     /// <summary>
     /// r6 (design section 5.1): "Use this data root" (null: the settings
@@ -383,8 +390,10 @@ internal sealed class StorageLocationRun
         }
     }
 
-    /// <summary>r6: this installation's unfinished setup folders, each with why it is only listed (null: removal may be offered).</summary>
-    internal IReadOnlyList<(string Staging, string? Refusal)> SetupFolders()
+    /// <summary>r6: this installation's unfinished setup folders, each with why it is only listed (null: removal may be offered). Read at most every 2 s.</summary>
+    internal IReadOnlyList<(string Staging, string? Refusal)> SetupFolders() => setupFolders.Get(ReadSetupFolders);
+
+    private IReadOnlyList<(string Staging, string? Refusal)> ReadSetupFolders()
     {
         try
         {
@@ -406,6 +415,7 @@ internal sealed class StorageLocationRun
             return "This installation's id is not in place.";
         try
         {
+            setupFolders.Reset();
             var refusal = StorageFirstLoad.Remove(Layout, id, staging);
             return refusal is null ? null : char.ToUpperInvariant(refusal[0]) + refusal[1..] + ".";
         }
@@ -437,15 +447,20 @@ internal sealed class StorageLocationRun
         }
     }
 
-    /// <summary>r6: the committed location this Ready load uses; null otherwise.</summary>
+    /// <summary>r6: the committed location this Ready load uses (read once, at its first use); null otherwise.</summary>
     internal StorageCommitRecord? Commit
     {
         get
         {
             if (!Ready)
                 return null;
-            return StorageFiles.Read(Layout.CommitPath, out StorageCommitRecord? commit) == StorageReadStatus.Read &&
-                StorageLayout.SameRoot(commit!.Root, Startup.ActiveRoot) ? commit : null;
+            lock (gate)
+            {
+                if (commitRead is null && StorageFiles.Read(Layout.CommitPath, out StorageCommitRecord? commit) == StorageReadStatus.Read &&
+                    StorageLayout.SameRoot(commit!.Root, Startup.ActiveRoot))
+                    commitRead = commit;
+                return commitRead;
+            }
         }
     }
 
@@ -544,8 +559,8 @@ internal sealed class StorageLocationRun
         });
     }
 
-    /// <summary>D-A: whether the one-time upgrade notice is due.</summary>
-    internal bool NeedsUpgradeConfirmation(bool settingOn) => Ready && StorageWork.NeedsUpgradeConfirmation(Layout, settingOn);
+    /// <summary>D-A: whether the one-time upgrade notice is due. Read at most every 2 s.</summary>
+    internal bool NeedsUpgradeConfirmation(bool settingOn) => Ready && settingOn && upgradeNotice.Get(() => StorageWork.NeedsUpgradeConfirmation(Layout, settingOn: true));
 
     /// <summary>D-A: the owner confirmed: existing files are compressed in the background from now on.</summary>
     internal string? ConfirmExistingFiles() => Report(StorageWork.ConfirmExistingFiles(Layout, locks), "Existing files are compressed in the background when RSC is idle.");
@@ -566,8 +581,8 @@ internal sealed class StorageLocationRun
     internal string? ResetInterrupt() =>
         Commit is { } commit ? Report(StorageWork.ResetInterrupt(Layout, locks, commit), "The file's stop was reset; work there starts again.") : NotReady;
 
-    /// <summary>r6: this location's compression state as recorded; null when not Ready or unreadable.</summary>
-    internal StorageLocationState? WorkState => Commit is { } commit ? StorageWork.Location(Layout, commit) : null;
+    /// <summary>r6: this location's compression state as recorded; null when not Ready or unreadable. Read at most every 2 s.</summary>
+    internal StorageLocationState? WorkState => workState.Get(() => Commit is { } commit ? StorageWork.Location(Layout, commit) : null);
 
     /// <summary>D-E: the saved looks that use the STOP's file, as the store lists them now.</summary>
     internal IReadOnlyList<(string Label, string ShortId)> StopLooks()
@@ -585,8 +600,8 @@ internal sealed class StorageLocationRun
     /// <summary>D-E: after "Remove these saved looks", the STOP goes once its file is gone.</summary>
     internal string? AfterRemoval() => Commit is { } commit ? Report(StorageWork.AfterRemoval(Layout, locks, commit), null) : NotReady;
 
-    /// <summary>5.1: the old download caches by location (not the active one), with their sizes.</summary>
-    internal IReadOnlyList<(StorageLocationEntry Location, long? Bytes)> OldDownloads()
+    /// <summary>5.1: the old download caches by location (not the active one), with their sizes. Measured at most once a minute.</summary>
+    internal IReadOnlyList<(StorageLocationEntry Location, long? Bytes)> OldDownloads() => oldDownloads.Get(() =>
     {
         try
         {
@@ -597,7 +612,7 @@ internal sealed class StorageLocationRun
         {
             return [];
         }
-    }
+    });
 
     /// <summary>5.1: "Clear old downloads", recorded for the next load. Null when recorded.</summary>
     internal string? RequestClearDownloads(StorageLocationEntry location, bool noOlderBuildConfirmed)
@@ -607,6 +622,7 @@ internal sealed class StorageLocationRun
             return NotReady;
         try
         {
+            clearPending.Reset();
             return StorageClearDownloads.Request(Layout, commit, location.CatalogueId, location.Root, noOlderBuildConfirmed);
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
@@ -615,16 +631,23 @@ internal sealed class StorageLocationRun
         }
     }
 
-    /// <summary>5.1: the pending "Clear old downloads" request, if any.</summary>
+    /// <summary>5.1: the pending "Clear old downloads" request, if any. Read at most every 2 s.</summary>
     internal StorageClearDownloadsRequest? ClearDownloadsPending =>
-        StorageClearDownloads.Read(Layout, out var request) == StorageReadStatus.Read ? request : null;
+        clearPending.Get(() => StorageClearDownloads.Read(Layout, out var request) == StorageReadStatus.Read ? request : null);
 
-    internal bool WithdrawClearDownloads() => StorageClearDownloads.Withdraw(Layout);
+    internal bool WithdrawClearDownloads()
+    {
+        var withdrawn = StorageClearDownloads.Withdraw(Layout);
+        clearPending.Reset();
+        return withdrawn;
+    }
 
     private const string NotReady = "Saved looks and downloads are not available at this load.";
 
     private string? Report(string? refusal, string? done)
     {
+        workState.Reset();
+        upgradeNotice.Reset();
         var text = refusal is null ? done : char.ToUpperInvariant(refusal[0]) + refusal[1..] + (refusal.EndsWith('.') ? string.Empty : ".");
         if (text is not null)
         {
@@ -803,5 +826,33 @@ internal sealed class StorageLocationRun
         {
         }
         return found;
+    }
+}
+
+/// <summary>r6: a value read from disk at most once per interval, for Settings, which draws every frame.</summary>
+internal sealed class StorageSnapshot<T>(TimeSpan interval)
+{
+    private readonly object sync = new();
+    private DateTime readAt = DateTime.MinValue;
+    private T value = default!;
+
+    internal T Get(Func<T> read)
+    {
+        lock (sync)
+        {
+            var now = DateTime.UtcNow;
+            if (now - readAt >= interval)
+            {
+                value = read();
+                readAt = now;
+            }
+            return value;
+        }
+    }
+
+    internal void Reset()
+    {
+        lock (sync)
+            readAt = DateTime.MinValue;
     }
 }

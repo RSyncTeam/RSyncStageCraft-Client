@@ -12,13 +12,16 @@ namespace RSyncStageCraft.Ui;
 /// store; its use is from the last Load saved looks, so nothing is read from
 /// disk here) and the download cache (its in-memory use). The connected
 /// server's quota is not shown here; Appearances shows it as server storage.
-/// S1: a location for both can be chosen here, as a pending choice only
-/// (<see cref="StorageLocationRun.Choose"/>); the move itself runs at the next
-/// load, never from this section. Nothing here copies, compresses, cleans or
-/// deletes anything. S2: "Compress new files" (off by default) and the
-/// compress, decompress and verify actions are likewise only recorded here
-/// (<see cref="StorageLocationRun.ChooseCompression"/>,
-/// <see cref="StorageLocationRun.WithdrawCompression"/>); they run at the next load.
+/// r6 (design section 7): the data root line, the locations used with "Use
+/// this data root" (recorded for the next reload, D-C, with "Reload now"),
+/// "Copy my saved looks here" (S1's move, at the next load), the root offers
+/// of 2.1 and 2.2, and compression without reloads: "Compress RSC files",
+/// the one-time upgrade notice (D-A), "Decompress stored files" with its
+/// scope, "Check stored files", the status line, a STOP with "Remove these
+/// saved looks" (D-E), and the old downloads with "Clear old downloads".
+/// Every action goes through <see cref="StorageLocationRun"/> or the
+/// connection; this section itself reads or changes no file. Each action that
+/// deletes, hands over or changes stored files asks for a confirmation first.
 /// </summary>
 internal sealed class StorageSection
 {
@@ -32,25 +35,43 @@ internal sealed class StorageSection
     internal const string CacheNote =
         "Files downloaded for looks that others share. They are kept up to the limit; files a shown actor uses are kept.";
 
-    internal const string LocationTitle = "Location of saved looks and downloads";
-    internal const string MoveNote =
-        "A move runs when the plugin next loads: saved looks are copied, verified, then switched over, and the old folder is kept, " +
-        "marked as moved, and never used again. Appearances are unavailable during that load; reload once more when it has finished. " +
-        "Downloads are not copied: the new location's download cache starts empty and others' looks are downloaded again as needed; " +
-        "the old download cache is left as it is.";
+    internal const string LocationTitle = "Data root (saved looks and downloads)";
+    internal const string OlderDefault = "Settings folder (older default)";
+    internal const string RedirectNote =
+        "\"Use this data root\" points saved looks and downloads at that folder from the next reload. Nothing is copied or marked, " +
+        "and the old data root stays usable. Its download cache (up to 10 GiB) stays on disk until you clear it below. " +
+        "Configuration and credentials stay in the plugin's settings folder.";
+    internal const string CopyNote =
+        "\"Copy my saved looks here\" copies your saved looks into an empty or new folder when the plugin next loads, verifies them, " +
+        "then switches over; the old folder is kept, marked as moved, and never used again. Appearances are unavailable during that load. " +
+        "Downloads are not copied.";
     internal const string DowngradeNote =
-        "After a move, do not go back to an older RSyncStageCraft build: it does not know about the new location and would open the old, moved-away folder.";
+        "After a data root change or a copy, do not go back to an older RSyncStageCraft build: it does not know about the new data root.";
+    internal const string TakeOverNote =
+        "Take over only if no other installation on this PC uses that folder with an older RSyncStageCraft build: an older build takes no " +
+        "root lock, so a take-over could succeed while it is still using the folder. An installation that is running this build holds the " +
+        "folder, and the take-over is then refused.";
 
     internal const string CompressionTitle = "Compression (NTFS, optional)";
     internal const string CompressionNote =
-        "Compression saves disk space only: the limits above still count each file's full size. A pass runs when the plugin next loads, " +
-        "with appearances unavailable for that load; reload once more when it has finished. Each file is checked against its hash after the change; " +
-        "a mismatch stops the pass and keeps the file as found.";
+        "Compression saves disk space only: the limits above still count each file's full size. \"Compress RSC files\" applies at once, " +
+        "with no reload: new files are compressed from then on, and existing files in RSC's own folders are compressed in the background, " +
+        "one at a time, while appearances are not in use. Turning it off stops compressing new files; nothing is decompressed " +
+        "automatically. Each changed file is checked against its hash; a mismatch stops the work and keeps the file as found.";
+    internal const string DecompressScope =
+        "Decompresses every saved-look and download file in the folders RSC compressed at this data root. It cannot tell a file RSC " +
+        "compressed from one you compressed yourself in the same folders, so it decompresses both. Files in folders you compressed " +
+        "yourself, or that RSC could not tell were its own, are left as they are.";
+    internal const string UpgradeNotice =
+        "This build compresses existing files in the background while \"Compress RSC files\" is on. Your setting was already on in an " +
+        "earlier build, so nothing existing is compressed until you confirm.";
 
     private string? message;
     private string? locationMessage;
     private string? compressionMessage;
     private string folderDraft = string.Empty;
+    private string? confirming;
+    private bool noOlderBuild;
 
     internal void Draw(PluginConnection connection)
     {
@@ -95,20 +116,23 @@ internal sealed class StorageSection
             ImGui.TextColored(Waiting, text);
 
         ImGui.Spacing();
-        DrawLocation(connection.Storage);
+        DrawLocation(connection);
         ImGui.Spacing();
         DrawCompression(connection);
+        ImGui.Spacing();
+        DrawOldDownloads(connection.Storage);
         ImGui.PopTextWrapPos();
     }
 
-    /// <summary>S1: the location in use, what this load did, and the pending choice. Choosing only records it for the next load.</summary>
-    private void DrawLocation(StorageLocationRun storage)
+    /// <summary>r6: the data root, what this load did, the root offers, the locations used, and the pending redirect or copy.</summary>
+    private void DrawLocation(PluginConnection connection)
     {
+        var storage = connection.Storage;
         ImGui.TextUnformatted(LocationTitle);
         var startup = storage.Startup;
         ImGui.TextDisabled(startup.Kind == StorageStartupKind.Unavailable
-            ? "In use: unavailable for this load."
-            : "In use: " + (startup.ActiveRoot ?? "the default location (this plugin's settings folder)"));
+            ? "Data root: unavailable for this load."
+            : "Data root: " + (startup.ActiveRoot ?? OlderDefault));
         foreach (var note in startup.Notes)
             ImGui.TextColored(Waiting, note);
         if (startup.Folders.Count != 0)
@@ -119,35 +143,137 @@ internal sealed class StorageSection
         }
         if (storage.MoveText is { } moving)
             ImGui.TextColored(Waiting, moving);
+        DrawRootIssue(storage, startup.RootIssue);
+        DrawSetupFolders(storage);
+
+        var (hasRedirect, redirectRoot) = storage.Redirect;
+        if (hasRedirect)
+        {
+            ImGui.TextUnformatted("At the next reload: use " + (redirectRoot ?? OlderDefault) + ".");
+            if (ImGui.Button("Reload now##storage-reload"))
+                locationMessage = connection.OpenReload()
+                    ? "Dalamud's plugin list is open at this plugin: turn it off and on there to reload (or restart the game)."
+                    : "The plugin list could not be opened; reload the plugin from Dalamud's plugin list, or restart the game.";
+            ImGui.SameLine();
+            if (ImGui.Button("Withdraw##storage-redirect"))
+                locationMessage = storage.WithdrawRoot() ? "The data root change was withdrawn." : "The data root change could not be withdrawn.";
+        }
         var (hasPending, pendingRoot) = storage.Pending;
         if (hasPending)
-            ImGui.TextUnformatted("At the next load: " + (pendingRoot is null ? "return to the default location." : "move to " + pendingRoot + "."));
+        {
+            ImGui.TextUnformatted("At the next load: " + (pendingRoot is null ? "copy saved looks back to the settings folder." : "copy saved looks to " + pendingRoot + "."));
+            if (ImGui.Button("Cancel the pending copy"))
+                locationMessage = storage.Withdraw() ? "The pending copy was cancelled." : "The pending copy could not be cancelled.";
+        }
 
         if (storage.Ready)
         {
+            var known = storage.KnownLocations().Where(location => !StorageLayout.SameRoot(location.Root, startup.ActiveRoot)).ToList();
+            if (known.Count != 0 || startup.ActiveRoot is not null)
+                ImGui.TextDisabled("Locations used before:");
+            foreach (var location in known)
+            {
+                using var row = ImRaii.PushId("location-" + location.CatalogueId + (location.Root ?? "-"));
+                ImGui.TextUnformatted("  " + (location.Root ?? OlderDefault) + (location.LastUsedUtcTicks > 0
+                    ? $" (last used {new DateTime(location.LastUsedUtcTicks, DateTimeKind.Utc).ToLocalTime():yyyy-MM-dd})"
+                    : string.Empty));
+                ImGui.SameLine();
+                if (ImGui.Button("Use this data root"))
+                    locationMessage = storage.ChooseRoot(location.Root) ?? "Recorded: this data root is used from the next reload.";
+            }
+            if (startup.ActiveRoot is not null && known.All(location => location.Root is not null))
+            {
+                if (ImGui.Button("Use the " + OlderDefault))
+                    locationMessage = storage.ChooseRoot(null) ?? "Recorded: the settings folder is used from the next reload.";
+            }
             ImGui.InputText("Folder##storage-root", ref folderDraft, StorageDestination.MaximumRootLength);
-            if (ImGui.Button("Move here at next load"))
-                locationMessage = storage.Choose(folderDraft) ?? "Recorded: the move runs when the plugin next loads.";
-            if (startup.ActiveRoot is not null)
-            {
-                ImGui.SameLine();
-                if (ImGui.Button("Return to the default at next load"))
-                    locationMessage = storage.Choose(null) ?? "Recorded: saved looks return to the default location when the plugin next loads.";
-            }
-            if (hasPending)
-            {
-                ImGui.SameLine();
-                if (ImGui.Button("Cancel the pending move"))
-                    locationMessage = storage.Withdraw() ? "The pending move was cancelled." : "The pending move could not be cancelled.";
-            }
+            if (ImGui.Button("Use this data root##storage-new-root"))
+                locationMessage = storage.ChooseRoot(folderDraft) ?? "Recorded: this data root is used from the next reload. Nothing was copied.";
+            ImGui.SameLine();
+            if (ImGui.Button("Copy my saved looks here"))
+                locationMessage = storage.Choose(folderDraft) ?? "Recorded: saved looks are copied there when the plugin next loads.";
         }
         if (locationMessage is { } said)
             ImGui.TextColored(Waiting, said);
-        ImGui.TextDisabled(MoveNote);
+        ImGui.TextDisabled(RedirectNote);
+        ImGui.TextDisabled(CopyNote);
         ImGui.TextDisabled(DowngradeNote);
     }
 
-    /// <summary>S2: the setting, the last pass and the actions. Each action is only recorded for the next load.</summary>
+    /// <summary>r6 (2.1, 2.2, 2.4, D-G): what this load could not use, with its offer. A take-over needs a confirmation.</summary>
+    private void DrawRootIssue(StorageLocationRun storage, StorageRootIssue? issue)
+    {
+        if (issue is null)
+            return;
+        ImGui.TextColored(Waiting, $"The data root {issue.Root} could not be used: {issue.Reason}.");
+        switch (issue.Offer)
+        {
+            case StorageRootOffer.TryAgain:
+                if (ImGui.Button("Try again"))
+                    locationMessage = storage.TryFirstLoadAgain() ?? "Recorded: the next reload tries again (three more attempts).";
+                break;
+            case StorageRootOffer.TakeOver:
+                ImGui.TextDisabled(TakeOverNote);
+                if (confirming != "take-over")
+                {
+                    if (ImGui.Button("Take over this data root"))
+                        confirming = "take-over";
+                }
+                else
+                {
+                    if (ImGui.Button("Confirm take-over"))
+                    {
+                        confirming = null;
+                        locationMessage = storage.TakeOver(issue.Root) ?? "This installation now owns the data root; reload to use it.";
+                    }
+                    ImGui.SameLine();
+                    if (ImGui.Button("Cancel##take-over"))
+                        confirming = null;
+                }
+                break;
+        }
+        if (issue.Offer is StorageRootOffer.ChooseRoot or StorageRootOffer.TakeOver)
+            ImGui.TextDisabled("Or choose a data root below; it is used from the next reload.");
+    }
+
+    /// <summary>r6 (2.2): unfinished setup folders are kept and listed; removal only with every proof, after a confirmation.</summary>
+    private void DrawSetupFolders(StorageLocationRun storage)
+    {
+        var folders = storage.SetupFolders();
+        if (folders.Count == 0)
+            return;
+        ImGui.TextDisabled("Unfinished setup folders (kept; nothing removes them automatically):");
+        foreach (var (staging, refusal) in folders)
+        {
+            using var row = ImRaii.PushId("setup-" + staging);
+            ImGui.TextUnformatted("  " + staging);
+            if (refusal is not null)
+            {
+                ImGui.TextDisabled("  Listed only: " + refusal + ".");
+                continue;
+            }
+            ImGui.SameLine();
+            var key = "remove-" + staging;
+            if (confirming != key)
+            {
+                if (ImGui.Button("Remove unfinished setup folder"))
+                    confirming = key;
+            }
+            else
+            {
+                if (ImGui.Button("Confirm removal"))
+                {
+                    confirming = null;
+                    locationMessage = storage.RemoveSetupFolder(staging) ?? "The unfinished setup folder was removed.";
+                }
+                ImGui.SameLine();
+                if (ImGui.Button("Cancel"))
+                    confirming = null;
+            }
+        }
+    }
+
+    /// <summary>r6 (sections 3, 4 and 7): the setting, the status line, a STOP and its way out, decompression and the check.</summary>
     private void DrawCompression(PluginConnection connection)
     {
         var storage = connection.Storage;
@@ -155,59 +281,172 @@ internal sealed class StorageSection
         // Owner request (2026-11-26): the explanation is a word-wrapped tooltip on a small info marker beside the title.
         HumanLookControls.Info(CompressionNote);
         var compressNew = connection.Configuration.CompressNewFiles;
-        if (ImGui.Checkbox("Compress new files##storage-compress-new", ref compressNew))
+        if (ImGui.Checkbox("Compress RSC files##storage-compress-new", ref compressNew))
         {
             connection.SetCompressNewFiles(compressNew);
             compressionMessage = compressNew
-                ? "Saved: from the next load, new files in the storage folders are compressed."
-                : "Saved: at the next load, the folders RSC set stop compressing new files (folders it did not set are left as they are).";
+                ? "Saved: new files are compressed from now on, and existing files in RSC's folders when RSC is idle."
+                : "Saved: new files are no longer compressed. Nothing was decompressed.";
+        }
+        if (storage.NeedsUpgradeConfirmation(connection.Configuration.CompressNewFiles))
+        {
+            ImGui.TextColored(Waiting, UpgradeNotice);
+            if (ImGui.Button("Compress existing files"))
+                compressionMessage = storage.ConfirmExistingFiles() ?? "Existing files are compressed in the background when RSC is idle.";
         }
         foreach (var note in storage.FolderNotes)
             ImGui.TextDisabled(note);
-        if (storage.PassText is { } passText)
-            ImGui.TextColored(Waiting, passText);
-        if (storage.PassRecord is { } record)
+        if (storage.WorkText is { } status)
+            ImGui.TextColored(Waiting, status);
+        var state = storage.WorkState;
+        if (state?.LastResult is { } result)
         {
-            var what = record.Action switch
-            {
-                StorageCompressionAction.Compress => "Compress existing files",
-                StorageCompressionAction.Decompress => "Decompress existing files",
-                _ => "Verify",
-            };
-            ImGui.TextUnformatted(record.State switch
-            {
-                StorageCompressionState.Pending => $"At the next load: {what}.",
-                StorageCompressionState.Running => $"{what}: attempt {record.Attempts} of {StorageCompressionRecord.MaximumAttempts} is running or was interrupted.",
-                _ => $"Last pass ({what}): {record.State}.",
-            });
-            if (record.Result is { } result)
-            {
-                ImGui.TextDisabled(result.Text);
-                if (result.Files != 0)
-                    ImGui.TextDisabled($"{result.Files} file(s): {AppearanceCaptureText.Size(result.LogicalBytes)}, on disk: {AppearanceCaptureText.Size(result.OnDiskBytes)}.");
-            }
+            ImGui.TextDisabled(result.Text);
+            if (result.Files != 0)
+                ImGui.TextDisabled($"{result.Files} file(s): {AppearanceCaptureText.Size(result.LogicalBytes)}, on disk: {AppearanceCaptureText.Size(result.OnDiskBytes)}.");
         }
-        if (storage.Ready)
+        if (state?.LastCheck is { } check)
+            ImGui.TextDisabled("Last check: " + check.Text);
+        if (state?.Stop is { } stop)
+            DrawStop(connection, stop);
+        if (storage.Ready && state is not null)
         {
-            if (storage.PassRecord is { Active: true })
+            if (state.CheckRequested)
+                ImGui.TextDisabled("A check of stored files is waiting for an idle moment.");
+            else if (ImGui.Button("Check stored files"))
+                compressionMessage = storage.RequestCheck() ?? "Stored files are checked when RSC is idle.";
+            if (state.Wanted == StorageWorkMode.Decompress)
             {
-                if (ImGui.Button("Withdraw the pending pass"))
-                    compressionMessage = storage.WithdrawCompression() ?? "The pending pass was withdrawn.";
+                ImGui.SameLine();
+                if (ImGui.Button("Stop decompression"))
+                    compressionMessage = storage.StopDecompression() ?? "Decompression stops between files.";
             }
-            else
+            else if (state.Stop is null)
             {
-                if (ImGui.Button("Compress existing files at next load"))
-                    compressionMessage = storage.ChooseCompression(StorageCompressionAction.Compress) ?? "Recorded: existing files are compressed when the plugin next loads.";
-                ImGui.SameLine();
-                if (ImGui.Button("Decompress existing files at next load"))
-                    compressionMessage = storage.ChooseCompression(StorageCompressionAction.Decompress) ?? "Recorded: existing files are decompressed when the plugin next loads.";
-                ImGui.SameLine();
-                if (ImGui.Button("Verify at next load"))
-                    compressionMessage = storage.ChooseCompression(StorageCompressionAction.Verify) ?? "Recorded: every stored file is checked against its hash when the plugin next loads.";
+                ImGui.TextDisabled(DecompressScope);
+                if (confirming != "decompress")
+                {
+                    if (ImGui.Button("Decompress stored files"))
+                        confirming = "decompress";
+                }
+                else
+                {
+                    if (ImGui.Button("Confirm decompression"))
+                    {
+                        confirming = null;
+                        compressionMessage = connection.DecompressStoredFiles() ??
+                            "\"Compress RSC files\" was turned off; stored files are decompressed when RSC is idle.";
+                    }
+                    ImGui.SameLine();
+                    if (ImGui.Button("Cancel##decompress"))
+                        confirming = null;
+                }
             }
         }
         if (compressionMessage is { } said)
             ImGui.TextColored(Waiting, said);
+    }
+
+    /// <summary>
+    /// r6 (4.7, D-E): the STOP, what it names, and its way out. A hash STOP is
+    /// cleared by a check that finds every file matching; an interrupt STOP
+    /// only by "Remove these saved looks" or the owner's reset, each confirmed.
+    /// </summary>
+    private void DrawStop(PluginConnection connection, StorageStopMarker stop)
+    {
+        var storage = connection.Storage;
+        ImGui.TextColored(Waiting, stop.Text);
+        if (stop.SavedLooks.Count != 0)
+            ImGui.TextDisabled("Saved looks that use this file: " + string.Join(", ", stop.SavedLooks.Select(label => "\"" + label + "\"")) + ".");
+        if (stop.InCache)
+            ImGui.TextDisabled("The download cache also holds this file; the cache removes a file it proves damaged and downloads it again.");
+        if (stop.SavedLooks.Count != 0)
+        {
+            if (confirming != "remove-looks")
+            {
+                if (ImGui.Button("Remove these saved looks"))
+                    confirming = "remove-looks";
+            }
+            else
+            {
+                ImGui.TextDisabled("Removes these saved looks from this PC through the saved looks' own removal; files another saved look uses are kept. " +
+                    "Published copies and placed actors are not changed.");
+                if (ImGui.Button("Confirm removal##looks"))
+                {
+                    confirming = null;
+                    connection.RemoveStopLooks();
+                    compressionMessage = "Removing the saved looks; the result is in the plugin log, and the stop goes once the file is gone.";
+                }
+                ImGui.SameLine();
+                if (ImGui.Button("Cancel##looks"))
+                    confirming = null;
+            }
+        }
+        if (stop.Kind == StorageStopKind.Interrupt)
+        {
+            if (confirming != "reset")
+            {
+                ImGui.SameLine();
+                if (ImGui.Button("Reset this stop"))
+                    confirming = "reset";
+            }
+            else
+            {
+                ImGui.TextDisabled("A reset lets the work try this file again; if it interrupts the work three more times, it stops again.");
+                if (ImGui.Button("Confirm reset"))
+                {
+                    confirming = null;
+                    compressionMessage = storage.ResetInterrupt() ?? "The stop was reset.";
+                }
+                ImGui.SameLine();
+                if (ImGui.Button("Cancel##reset"))
+                    confirming = null;
+            }
+        }
+    }
+
+    /// <summary>r6 (5.1): the old download caches and "Clear old downloads", carried out at the next load.</summary>
+    private void DrawOldDownloads(StorageLocationRun storage)
+    {
+        if (!storage.Ready)
+            return;
+        var old = storage.OldDownloads().Where(entry => entry.Bytes is > 0).ToList();
+        var pending = storage.ClearDownloadsPending;
+        if (old.Count == 0 && pending is null)
+            return;
+        ImGui.TextUnformatted("Old downloads");
+        if (pending is not null)
+        {
+            ImGui.TextUnformatted("At the next load: clear the old downloads at " + (pending.Root ?? OlderDefault) + ".");
+            if (ImGui.Button("Withdraw##clear-downloads"))
+                locationMessage = storage.WithdrawClearDownloads() ? "The request was withdrawn." : "The request could not be withdrawn.";
+        }
+        foreach (var (location, bytes) in old)
+        {
+            using var row = ImRaii.PushId("old-" + location.CatalogueId + (location.Root ?? "-"));
+            ImGui.TextUnformatted($"  {location.Root ?? OlderDefault}: {AppearanceCaptureText.Size(bytes ?? 0)}");
+            if (location.Root is null)
+                ImGui.Checkbox("No RSyncStageCraft build older than S1 is installed##older", ref noOlderBuild);
+            ImGui.SameLine();
+            var key = "clear-" + location.CatalogueId + (location.Root ?? "-");
+            if (confirming != key)
+            {
+                if (ImGui.Button("Clear old downloads"))
+                    confirming = key;
+            }
+            else
+            {
+                if (ImGui.Button("Confirm clearing"))
+                {
+                    confirming = null;
+                    locationMessage = storage.RequestClearDownloads(location, location.Root is null && noOlderBuild) ??
+                        "Recorded: the old downloads are cleared when the plugin next loads.";
+                }
+                ImGui.SameLine();
+                if (ImGui.Button("Cancel##clear"))
+                    confirming = null;
+            }
+        }
     }
 
     /// <summary>Opens the folder in the system's file browser. Nothing in it is read or changed.</summary>
