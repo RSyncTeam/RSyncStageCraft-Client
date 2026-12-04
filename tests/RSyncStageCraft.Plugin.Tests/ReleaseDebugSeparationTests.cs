@@ -1434,6 +1434,7 @@ public sealed class ReleaseDebugSeparationTests
     public void StorageOnlyShowsAndOpensFoldersAndAFolderMoveIsTheOnlyNewServerEdit()
     {
         // T-1: Settings, Storage shows locations and use and opens a folder; it moves, copies, deletes, trims or writes nothing.
+        // r6: its stored-file actions and "Clear old downloads" are records the background work or the next load carries out.
         // S1: its one write is the pending choice, through StorageLocationRun's Choose and Withdraw (checked below).
         static bool InStorage(MethodName caller) => caller.Type.StartsWith("RSyncStageCraft.Ui.StorageSection", StringComparison.Ordinal);
         Assert.True(Plugin.HasType("RSyncStageCraft.Ui.StorageSection"));
@@ -1487,10 +1488,23 @@ public sealed class ReleaseDebugSeparationTests
         var fromStorage = Plugin.CalledBy(caller => caller.Type.StartsWith("RSyncStageCraft.Ui.StorageSection", StringComparison.Ordinal))
             .Where(target => target.Type == "RSyncStageCraft.StorageLocationRun").Select(target => target.Name).Distinct().ToArray();
         Assert.Contains("Choose", fromStorage);
-        // S2 (a changed expectation): Settings, Storage also records and withdraws a compression pass, through StorageLocationRun only.
-        Assert.Contains("ChooseCompression", fromStorage);
-        Assert.All(fromStorage, name => Assert.True(name is "Choose" or "Withdraw" or "ChooseCompression" or "WithdrawCompression" ||
+        // r6 (a changed expectation): the compression pass record is no longer chosen in Settings, Storage; compression
+        // applies at once and runs in the background. Settings, Storage records the owner's choices through
+        // StorageLocationRun only: a move or redirect, a take-over, a setup-folder removal, the stored-file actions
+        // (4.3 to 4.7) and a "Clear old downloads" request, which is carried out only at a load.
+        Assert.DoesNotContain("ChooseCompression", fromStorage);
+        Assert.DoesNotContain("WithdrawCompression", fromStorage);
+        Assert.All(fromStorage, name => Assert.True(name is "Choose" or "Withdraw" or "ChooseRoot" or "WithdrawRoot" or "TakeOver" or
+            "TryFirstLoadAgain" or "RemoveSetupFolder" or "KnownLocations" or "SetupFolders" or "Redirect" or "ConfirmExistingFiles" or
+            "NeedsUpgradeConfirmation" or "RequestCheck" or "ResetInterrupt" or "StopDecompression" or "WorkState" or "WorkText" or
+            "OldDownloads" or "RequestClearDownloads" or "ClearDownloadsPending" or "WithdrawClearDownloads" ||
             name.StartsWith("get_", StringComparison.Ordinal), name));
+        // D-E: "Remove these saved looks" goes through the connection's one method, which uses the store's own removal,
+        // and only Settings, Storage calls it.
+        var removers = Plugin.ReferenceCallers(target =>
+            target.Type == "RSyncStageCraft.PluginConnection" && target.Name == "RemoveStopLooks").Distinct().ToArray();
+        Assert.NotEmpty(removers);
+        Assert.All(removers, caller => Assert.True(caller.Type.StartsWith("RSyncStageCraft.Ui.StorageSection", StringComparison.Ordinal), caller.ToString()));
     }
 
     [Fact]
@@ -1507,13 +1521,25 @@ public sealed class ReleaseDebugSeparationTests
         // The folder attribute is applied only at load, after the cache's constructor (through StorageLocationRun).
         Assert.Equal(new[] { new MethodName("RSyncStageCraft.StorageLocationRun", "ApplyFolderCompression") }, Plugin.ReferenceCallers(target =>
             target.Type == "RSyncStageCraft.Core.Storage.StorageCompressionFolders" && target.Name == "Apply").Distinct().ToArray());
-        Assert.Equal(new[] { new MethodName("RSyncStageCraft.PluginConnection", ".ctor") }, Plugin.ReferenceCallers(target =>
-            target.Type == "RSyncStageCraft.StorageLocationRun" && target.Name == "ApplyFolderCompression").Distinct().ToArray());
+        // r6 (a changed expectation): the folder attribute is also applied at once when the setting changes, from
+        // StorageLocationRun's ApplyCompressionNow (its retry loop), which PluginConnection's setter calls.
+        var appliers = Plugin.ReferenceCallers(target =>
+            target.Type == "RSyncStageCraft.StorageLocationRun" && target.Name == "ApplyFolderCompression").Distinct().ToArray();
+        Assert.Contains(new MethodName("RSyncStageCraft.PluginConnection", ".ctor"), appliers);
+        Assert.All(appliers, caller => Assert.True(caller == new MethodName("RSyncStageCraft.PluginConnection", ".ctor") ||
+            caller.Type.StartsWith("RSyncStageCraft.StorageLocationRun", StringComparison.Ordinal) &&
+            (caller.Type.Contains("ApplyCompressionNow", StringComparison.Ordinal) || caller.Name.Contains("ApplyCompressionNow", StringComparison.Ordinal)),
+            caller.ToString()));
+        Assert.Equal(new[] { new MethodName("RSyncStageCraft.PluginConnection", "SetCompressNewFiles") }, Plugin.ReferenceCallers(target =>
+            target.Type == "RSyncStageCraft.StorageLocationRun" && target.Name == "ApplyCompressionNow").Distinct().ToArray());
         // Settings, Storage never calls the native class.
         Assert.DoesNotContain(Plugin.CalledBy(caller => caller.Type.StartsWith("RSyncStageCraft.Ui.", StringComparison.Ordinal)), target =>
             target.Type is "RSyncStageCraft.Adapters.StorageNative" or "RSyncStageCraft.Adapters.NativeFileCompression");
-        foreach (var text in new[] { "Compress new files##storage-compress-new", "Compress existing files at next load", "Decompress existing files at next load" })
+        // r6: the setting is "Compress RSC files"; the next-load pass buttons are gone.
+        foreach (var text in new[] { "Compress RSC files##storage-compress-new", "Decompress stored files", "Check stored files", "Clear old downloads" })
             Assert.Contains(text, Plugin.UserStrings);
+        foreach (var text in new[] { "Compress existing files at next load", "Decompress existing files at next load" })
+            Assert.DoesNotContain(text, Plugin.UserStrings);
     }
 
     [Theory]

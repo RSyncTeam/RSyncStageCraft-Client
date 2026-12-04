@@ -1,0 +1,897 @@
+using System.Security.Cryptography;
+using RSyncStageCraft.Core.Actors.Humans;
+using RSyncStageCraft.Core.Storage;
+
+namespace RSyncStageCraft.Tests;
+
+/// <summary>
+/// r6 (design section 11): root coordination between two installations, the
+/// activity gate, the slot protocol, the background worker's transition
+/// table, a STOP kept by location, retention failing closed, held files
+/// skipped, the S2 r3 mirror and pass withdrawal, the migration refusal, and
+/// the 256 MiB cases. A fake <see cref="IFileCompression"/> over real files
+/// (no native call), fake slots, and the real record lock file.
+/// </summary>
+public sealed class StorageR6Tests : IDisposable
+{
+    private static readonly HumanCatalogueProcess GameA = new(4300, 638_000_000_000_000_011);
+    private static readonly HumanCatalogueProcess GameB = new(4400, 638_000_000_000_000_012);
+    private const long MiB = 1024 * 1024;
+
+    private readonly string root = Path.Combine(Path.GetTempPath(), "rsc-r6-storage", Guid.NewGuid().ToString("N"));
+    private readonly StorageLayout layout;
+    private readonly FakeLease lease = new();
+    private readonly FakeCompression compression = new();
+    private readonly FakeSlots slots = new();
+    private HumanCatalogueFixture? fixture;
+
+    public StorageR6Tests()
+    {
+        layout = new StorageLayout(Path.Combine(root, "config"));
+        Directory.CreateDirectory(layout.ConfigDirectory);
+    }
+
+    public void Dispose()
+    {
+        foreach (var folder in new[] { root, fixture?.Folder })
+        {
+            try
+            {
+                if (folder is not null)
+                    Directory.Delete(folder, recursive: true);
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+        }
+    }
+
+    // ---------- 2.1: two installations on one data root ----------
+
+    [Fact]
+    public void TwoInstallationsNeverUseOneDataRootAndATakeOverNeedsTheExclusiveHold()
+    {
+        var shared = Path.Combine(root, "data-root");
+        var (layoutA, rootsA, idA) = Installation("settings-a", shared);
+        var (layoutB, rootsB, idB) = Installation("settings-b", shared);
+        var notes = new List<string>();
+
+        Assert.Null(StorageRootAccess.Claim(layoutA, rootsA, idA, shared, takeOver: false, "test", notes));
+        var useA = StorageRootAccess.UseAtLoad(layoutA, rootsA, idA, shared, notes);
+        Assert.NotNull(useA.Hold);
+        Assert.True(useA.Owned);
+
+        // B is refused, and offered the take-over; the take-over fails while A holds the root.
+        var useB = StorageRootAccess.UseAtLoad(layoutB, rootsB, idB, shared, notes);
+        Assert.Null(useB.Hold);
+        Assert.Equal(StorageRootOffer.TakeOver, useB.Offer);
+        Assert.Equal(StorageRootAccess.InUseByAnother, StorageRootAccess.Claim(layoutB, rootsB, idB, shared, takeOver: true, "take-over", notes));
+        Assert.Equal(StorageReadStatus.Read, StorageRootAccess.ReadOwner(shared, out var owner));
+        Assert.Equal(idA, owner);
+
+        // A stops; the take-over succeeds; A is refused at its next load.
+        useA.Hold!.Dispose();
+        Assert.Null(StorageRootAccess.Claim(layoutB, rootsB, idB, shared, takeOver: true, "take-over", notes));
+        var again = StorageRootAccess.UseAtLoad(layoutA, rootsA, idA, shared, notes);
+        Assert.Null(again.Hold);
+        Assert.Equal(StorageRootAccess.OwnedByAnother, again.Refusal);
+        var nowB = StorageRootAccess.UseAtLoad(layoutB, rootsB, idB, shared, notes);
+        Assert.True(nowB.Owned);
+        nowB.Hold!.Dispose();
+    }
+
+    // ---------- 4.5: the gate ----------
+
+    [Fact]
+    public async Task TheGateGivesForegroundWorkPriorityAndQueuesItBehindOneFileWithoutBlocking()
+    {
+        var gate = new StorageActivityGate();
+        using (var entered = gate.TryEnter())
+        {
+            Assert.NotNull(entered);
+            // The worker never takes a file while foreground work is in the gate.
+            Assert.Null(gate.TryTakeFile());
+        }
+        var turn = gate.TryTakeFile();
+        Assert.NotNull(turn);
+        // Foreground entry is tried and never blocks; the awaited entry waits only for that one file.
+        Assert.Null(gate.TryEnter());
+        var queued = gate.EnterAsync();
+        Assert.False(queued.IsCompleted);
+        turn!.Dispose();
+        using var step = await queued.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, gate.Foreground);
+        Assert.Null(gate.TryTakeFile());
+    }
+
+    // ---------- 4.6: slots ----------
+
+    [Fact]
+    public void AStartingLoadTakesASlotThenPassesTheMaintenanceByteOrFailsClosedAfterThirtySeconds()
+    {
+        var clock = new DateTime(2026, 12, 4, 0, 0, 0, DateTimeKind.Utc);
+        var waited = TimeSpan.Zero;
+        void Wait(TimeSpan span)
+        {
+            waited += span;
+            clock += span;
+        }
+
+        var taken = StorageSlotUse.Begin(slots, Wait, () => clock, out var refusal);
+        Assert.NotNull(taken);
+        Assert.Null(refusal);
+        Assert.Equal(1, slots.MaintenanceTaken);
+        Assert.False(slots.MaintenanceHeld);
+
+        // A full slot range.
+        slots.Full = true;
+        Assert.Null(StorageSlotUse.Begin(slots, Wait, () => clock, out refusal));
+        Assert.Equal(StorageSlotUse.NoSlot, refusal);
+        Assert.True(waited >= StorageSlotUse.Bound);
+
+        // The worker of another process holds the maintenance byte: the slot is given back.
+        slots.Full = false;
+        slots.MaintenanceElsewhere = true;
+        Assert.Null(StorageSlotUse.Begin(slots, Wait, () => clock, out refusal));
+        Assert.Equal(StorageSlotUse.MaintenanceBusy, refusal);
+        Assert.Equal(1, slots.SlotsReleased);
+    }
+
+    [Fact]
+    public void TheWorkerPausesWhileAnotherSlotIsHeldOrTheMaintenanceByteIsTaken()
+    {
+        var files = Prepare(2);
+        slots.OthersInUse = true;
+        var worker = Worker();
+        Drain(worker);
+        Assert.DoesNotContain(compression.Log, line => line.StartsWith("open-write", StringComparison.Ordinal));
+        slots.OthersInUse = false;
+        slots.MaintenanceElsewhere = true;
+        Drain(worker);
+        Assert.DoesNotContain(compression.Log, line => line.StartsWith("open-write", StringComparison.Ordinal));
+        slots.MaintenanceElsewhere = false;
+        Drain(worker);
+        Assert.All(files, file => Assert.Contains(file, compression.Compressed));
+    }
+
+    // ---------- 4.1 and 4.3: the worker ----------
+
+    [Fact]
+    public void ExistingFilesInRscFoldersAreCompressedAndVerifiedWhileOthersAreNeverTouched()
+    {
+        var files = Prepare(3);
+        // A folder the user compressed before: its files are never touched.
+        var userFile = SeedFileIn(StorageCompressionFolders.ShardPrefix + "ff", userFolder: true);
+
+        Drain(Worker());
+
+        Assert.All(files, file => Assert.Contains(file, compression.Compressed));
+        Assert.DoesNotContain(userFile, compression.Compressed);
+        Assert.DoesNotContain(compression.Log, line => line.EndsWith(userFile, StringComparison.Ordinal) && !line.StartsWith("folder", StringComparison.Ordinal));
+        var state = State();
+        Assert.Empty(state.Entries);
+        Assert.Null(state.Stop);
+        Assert.NotNull(state.LastResult);
+        Assert.All(files, file => Assert.Equal(Hash(file), Path.GetFileName(file)));
+    }
+
+    [Fact]
+    public void NothingIsDecompressedAutomaticallyWhenTheSettingIsTurnedOff()
+    {
+        var files = Prepare(2);
+        Drain(Worker());
+        Assert.All(files, file => Assert.Contains(file, compression.Compressed));
+        compression.Log.Clear();
+
+        Drain(Worker(settingOn: () => false));
+
+        Assert.All(files, file => Assert.Contains(file, compression.Compressed));
+        Assert.DoesNotContain(compression.Log, line => line.StartsWith("set-off", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ExplicitDecompressionCoversOnlyRscFoldersAndEndsItsRequest()
+    {
+        var files = Prepare(2);
+        var userFile = SeedFileIn(StorageCompressionFolders.ShardPrefix + "fe", userFolder: true);
+        compression.Compressed.Add(userFile);
+        Drain(Worker());
+
+        Assert.Null(StorageWork.RequestDecompression(layout, Locks(), Commit()));
+        Drain(Worker(settingOn: () => false));
+
+        Assert.All(files, file => Assert.DoesNotContain(file, compression.Compressed));
+        Assert.Contains(userFile, compression.Compressed);
+        Assert.Equal(StorageWorkMode.None, State().Wanted);
+    }
+
+    [Fact]
+    public void RowsOneAndFiveToEightThreeCrashesBeforeAnyChangeRaiseTheInterruptStopWithoutOpeningTheFile()
+    {
+        var files = Prepare(1);
+        var target = Path.GetFileName(files[0]);
+        for (var crash = 0; crash < 3; crash++)
+        {
+            var worker = Worker();
+            worker.Checkpoint = (point, hash) =>
+            {
+                if (point == "begun" && hash == target)
+                    throw new Crash();
+            };
+            Assert.Throws<Crash>(() => Drain(worker));
+            var entry = State().Entry(target);
+            Assert.NotNull(entry);
+            Assert.True(entry!.Open);
+            Assert.Equal(crash, entry.Interrupted);
+        }
+
+        Drain(Worker());
+
+        var state = State();
+        Assert.Equal(StorageStopKind.Interrupt, state.Stop!.Kind);
+        Assert.Equal(target, state.Stop.Hash);
+        Assert.Equal(3, state.Entry(target)!.Interrupted);
+        // The file was never opened: every crash came before the open, and the fourth start stopped instead.
+        Assert.DoesNotContain(compression.Log, line => line.EndsWith(files[0], StringComparison.Ordinal));
+        // A check does not clear an interrupt STOP, and skips its file.
+        Assert.Null(StorageWork.RequestCheck(layout, Locks(), Commit()));
+        Drain(Worker());
+        Assert.Equal(StorageStopKind.Interrupt, State().Stop!.Kind);
+        Assert.DoesNotContain(compression.Log, line => line.EndsWith(files[0], StringComparison.Ordinal));
+        // The owner's reset removes the entry and the STOP.
+        Assert.Null(StorageWork.ResetInterrupt(layout, Locks(), Commit()));
+        Assert.Null(State().Stop);
+        Assert.Null(State().Entry(target));
+    }
+
+    [Fact]
+    public void RowsThreeAAndFourADiskFullAfterTheChangeIsHashedFirstThenCompletedWithoutCounting()
+    {
+        var files = Prepare(1);
+        var target = Path.GetFileName(files[0]);
+        var full = true;
+        compression.SetResult = _ => full ? CompressionCall.DiskFull : CompressionCall.Done;
+
+        var worker = Worker();
+        worker.Step();
+        var entry = State().Entry(target);
+        Assert.NotNull(entry);
+        Assert.False(entry!.Open);
+        Assert.True(entry.NeedsHash);
+        Assert.Equal(0, entry.Interrupted);
+
+        full = false;
+        compression.Log.Clear();
+        Drain(Worker());
+
+        Assert.Null(State().Entry(target));
+        Assert.Contains(files[0], compression.Compressed);
+        // Hashed first (a read), then changed.
+        var read = compression.Log.FindIndex(line => line == "read " + files[0]);
+        var set = compression.Log.FindIndex(line => line == "set-on " + files[0]);
+        Assert.True(read >= 0 && set > read);
+    }
+
+    [Fact]
+    public void RowTenARecoveryHashMismatchRaisesTheHashStopAndKeepsTheFileAsFound()
+    {
+        var files = Prepare(1);
+        var target = Path.GetFileName(files[0]);
+        var worker = Worker();
+        worker.Checkpoint = (point, hash) =>
+        {
+            if (point == "set" && hash == target)
+                throw new Crash();
+        };
+        Assert.Throws<Crash>(() => Drain(worker));
+        File.AppendAllText(files[0], "x");
+        var damaged = File.ReadAllBytes(files[0]);
+
+        Drain(Worker());
+
+        var state = State();
+        Assert.Equal(StorageStopKind.Hash, state.Stop!.Kind);
+        var entry = state.Entry(target)!;
+        Assert.False(entry.Open);
+        Assert.True(entry.NeedsHash);
+        Assert.Equal(1, entry.Interrupted);
+        Assert.Equal(damaged, File.ReadAllBytes(files[0]));
+        // Migration and "Clear old downloads" are refused at a location with a STOP.
+        Assert.NotNull(StorageWork.Refusal(layout, Commit().CatalogueId, Commit().Root, entriesToo: false));
+    }
+
+    [Fact]
+    public void RowTwelveCompressionSwitchedOffBeforeRecoveryCancelsAndKeepsTheCrashHistory()
+    {
+        var files = Prepare(1);
+        var target = Path.GetFileName(files[0]);
+        var worker = Worker();
+        worker.Checkpoint = (point, hash) =>
+        {
+            if (point == "set" && hash == target)
+                throw new Crash();
+        };
+        Assert.Throws<Crash>(() => Drain(worker));
+
+        Drain(Worker(settingOn: () => false));
+
+        var entry = State().Entry(target);
+        Assert.NotNull(entry);
+        Assert.False(entry!.Open);
+        Assert.Equal(StorageFileOperation.None, entry.Operation);
+        Assert.Equal(1, entry.Interrupted);
+        Assert.Null(State().Stop);
+
+        // Row 19: a later operation continues from that count.
+        Drain(Worker());
+        Assert.Null(State().Entry(target));
+        Assert.Contains(files[0], compression.Compressed);
+    }
+
+    [Fact]
+    public void RowSixteenAGoneFileIsRemovedWithItsHistoryAndNeverStops()
+    {
+        var files = Prepare(1);
+        var target = Path.GetFileName(files[0]);
+        var worker = Worker();
+        worker.Checkpoint = (point, hash) =>
+        {
+            if (point == "begun" && hash == target)
+                throw new Crash();
+        };
+        Assert.Throws<Crash>(() => Drain(worker));
+        File.Delete(files[0]);
+
+        Drain(Worker());
+
+        Assert.Null(State().Entry(target));
+        Assert.Null(State().Stop);
+    }
+
+    [Fact]
+    public void AStopAndAnOpenEntryAreKeptByLocationThroughANewGeneration()
+    {
+        var files = Prepare(2);
+        var target = Path.GetFileName(files[0]);
+        var worker = Worker();
+        worker.Checkpoint = (point, hash) =>
+        {
+            if (point == "begun" && hash == target)
+                throw new Crash();
+        };
+        Assert.Throws<Crash>(() => Drain(worker));
+        // A → B → A gives A a new generation; its entries and STOP are keyed by catalogue id and root.
+        var commit = Commit();
+        var returned = commit with { Generation = commit.Generation + 2 };
+        StorageFiles.Write(layout.CommitPath, returned);
+
+        Assert.True(State(returned).Entry(target)!.Open);
+        Assert.NotNull(StorageWork.Refusal(layout, returned.CatalogueId, returned.Root, entriesToo: true));
+        Drain(Worker(commit: returned));
+        Assert.Null(State(returned).Entry(target));
+    }
+
+    [Fact]
+    public void WorkRefusesWhenTheCommittedLocationChangedSinceTheLoadBegan()
+    {
+        Prepare(1);
+        var started = Commit();
+        StorageFiles.Write(layout.CommitPath, started with { Generation = started.Generation + 1 });
+
+        var worker = Worker(commit: started);
+        Drain(worker);
+
+        Assert.DoesNotContain(compression.Log, line => line.StartsWith("open-", StringComparison.Ordinal));
+        Assert.Contains("storage location changed", worker.Progress);
+    }
+
+    [Fact]
+    public void RetentionFailsClosedAndHeldFilesAreSkipped()
+    {
+        var files = Prepare(2);
+        // Another game process's retention journal pauses all work at the location.
+        Assert.True(HumanCatalogueJournal.TryWrite(layout.Catalogue(null), GameB, [Path.GetFileName(files[0])]));
+        Drain(Worker());
+        Assert.DoesNotContain(compression.Log, line => line.StartsWith("open-", StringComparison.Ordinal));
+        File.Delete(Path.Combine(layout.Catalogue(null), HumanCatalogueJournal.FileName));
+
+        // A file this process holds is never touched; the other is.
+        var held = Path.GetFileName(files[0]);
+        Drain(Worker(isHeld: hash => hash == held));
+        Assert.DoesNotContain(files[0], compression.Compressed);
+        Assert.Contains(files[1], compression.Compressed);
+        Assert.DoesNotContain(compression.Log, line => line.EndsWith(files[0], StringComparison.Ordinal));
+    }
+
+    // ---------- 4.7: the S2 r3 records ----------
+
+    [Fact]
+    public void TheS2R3FolderMirrorIsAlwaysBoundToTheActiveGenerationAndMergedBackCautiously()
+    {
+        Prepare(1);
+        var commit = Commit();
+        var returned = commit with { Generation = commit.Generation + 2 };
+        var notes = new List<string>();
+
+        Assert.True(StorageCompressionLocations.Before(layout, returned, StorageCompressionFolders.TryWrite, notes));
+
+        // An S2 r3 reader finds the record bound to the commit, so it never discards RSC's folders.
+        Assert.Equal(StorageReadStatus.Read, StorageCompressionFolders.Read(layout, out var mirror));
+        Assert.Equal(returned.Generation, mirror!.Generation);
+        Assert.Contains(mirror.Entries, entry => entry.Owner == StorageFolderOwner.Rsc);
+
+        // An S2 r3 build in between records a folder as the user's: the more cautious owner wins.
+        var changed = mirror.Entries.First(entry => entry.Owner == StorageFolderOwner.Rsc);
+        StorageFiles.Write(layout.CompressionFoldersPath, mirror with
+        {
+            Entries = mirror.Entries.Select(entry => entry.Name == changed.Name ? entry with { Owner = StorageFolderOwner.User } : entry).ToList(),
+        });
+        Assert.True(StorageCompressionLocations.Before(layout, returned, StorageCompressionFolders.TryWrite, notes));
+        Assert.Equal(StorageReadStatus.Read, StorageCompressionLocations.Read(layout, out var locations));
+        Assert.Equal(StorageFolderOwner.User, locations!.Locations.Single().Entries.Single(entry => entry.Name == changed.Name).Owner);
+    }
+
+    [Fact]
+    public void AnS2R3PendingPassIsWithdrawnOnceAndNeverRuns()
+    {
+        Prepare(1);
+        Assert.Null(StorageCompressionPass.Choose(layout, Locks(), StorageCompressionAction.Compress));
+        compression.Log.Clear();
+
+        var startup = StorageStartupResolver.Resolve(Context(GameA) with
+        {
+            Roots = new StorageRootContext(Path.Combine(root, "default-root"), Locks()) { Wait = _ => { }, SharedRetry = TimeSpan.Zero },
+            Slots = slots,
+        });
+
+        Assert.Equal(StorageStartupKind.Ready, startup.Kind);
+        Assert.Equal(StorageReadStatus.Read, StorageCompressionPass.Read(layout, out var pass));
+        Assert.Equal(StorageCompressionState.Withdrawn, pass!.State);
+        Assert.Empty(compression.Log);
+        startup.Hold?.Dispose();
+        startup.RootHold?.Dispose();
+    }
+
+    // ---------- 5.1 and 5.2: redirect at the next reload, then "Clear old downloads" ----------
+
+    [Fact]
+    public void ARedirectIsRecordedNowRefusedForEachCheckAndTakesEffectOnlyAtTheNextLoad()
+    {
+        Prepare(0);
+        var roots = new StorageRootContext(Path.Combine(root, "default-root"), Locks()) { Wait = _ => { }, SharedRetry = TimeSpan.Zero };
+        Load(roots);
+        Assert.Equal(StorageReadStatus.Read, StorageIdentity.Read(layout, out var identity));
+        var installId = identity!.Id;
+        var before = Commit();
+        Assert.Null(before.Root);
+        string? NoModFolder() => null;
+
+        // The refusals of 5.1, when chosen.
+        Assert.NotNull(StorageRedirect.Choose(layout, installId, null, before.Root, [], NoModFolder, _ => true));
+        var target = Path.Combine(root, "new-root");
+        Assert.Contains("local fixed drive", StorageRedirect.Choose(layout, installId, target, before.Root, [], NoModFolder, _ => false));
+        var staged = Path.Combine(root, "staged-root");
+        Directory.CreateDirectory(Path.Combine(staged, ".rsc-move-0001"));
+        Assert.Contains("unfinished", StorageRedirect.Choose(layout, installId, staged, before.Root, [], NoModFolder, _ => true));
+        var copy = Path.Combine(root, "copy-root");
+        CopyFolder(layout.DefaultCatalogue, layout.Catalogue(copy));
+        Assert.Contains("same catalogue id", StorageRedirect.Choose(layout, installId, copy, before.Root, [], NoModFolder, _ => true));
+        Assert.Equal(StorageReadStatus.Absent, StorageRedirect.Read(layout, out _));
+
+        // Accepted: recorded only; the active location is unchanged until the next load (D-C).
+        Assert.Null(StorageRedirect.Choose(layout, installId, target, before.Root, [], NoModFolder, _ => true));
+        Assert.Equal(StorageReadStatus.Read, StorageRedirect.Read(layout, out var choice));
+        Assert.True(StorageLayout.SameRoot(target, choice!.Root));
+        Assert.Equal(before, Commit());
+        Assert.False(Directory.Exists(layout.Catalogue(target)));
+
+        Load(roots);
+        var after = Commit();
+        Assert.True(StorageLayout.SameRoot(target, after.Root));
+        Assert.Equal(before.Generation + 1, after.Generation);
+        Assert.NotEqual(before.CatalogueId, after.CatalogueId);
+        Assert.Equal(StorageReadStatus.Read, StorageRootAccess.ReadOwner(target, out var owner));
+        Assert.Equal(installId, owner);
+        Assert.Equal(StorageReadStatus.Absent, StorageRedirect.Read(layout, out _));
+        // The previous location keeps its contents and is listed for a redirect back or "Clear old downloads".
+        Assert.True(File.Exists(Path.Combine(layout.DefaultCatalogue, StorageLayout.CatalogueIdFile)));
+        Assert.Contains(StorageKnownLocations.Read(layout), entry => entry.CatalogueId == before.CatalogueId && entry.Root is null);
+    }
+
+    [Fact]
+    public void ClearOldDownloadsIsRefusedWhereItMustBeAndDeletesOnlyTheOldCachesOwnFilesAtALoad()
+    {
+        Prepare(0);
+        var roots = new StorageRootContext(Path.Combine(root, "default-root"), Locks()) { Wait = _ => { }, SharedRetry = TimeSpan.Zero };
+        Load(roots);
+        Assert.Equal(StorageReadStatus.Read, StorageIdentity.Read(layout, out var identity));
+        var old = Commit();
+        var target = Path.Combine(root, "new-root");
+        Assert.Null(StorageRedirect.Choose(layout, identity!.Id, target, old.Root, [], () => null, _ => true));
+        Load(roots);
+        var active = Commit();
+        Assert.True(StorageLayout.SameRoot(target, active.Root));
+
+        // The old (settings folder) cache: two of its own files, and three files that are not its own.
+        var cache = layout.Cache(null);
+        var blobs = Path.Combine(cache, StorageCompressionScope.CacheFormat, StorageCompressionScope.CacheBlobs);
+        var temporary = Path.Combine(cache, StorageCompressionScope.CacheFormat, StorageCompressionScope.CacheTemporary);
+        var own = Path.Combine(blobs, "ab", "ab" + new string('0', 62));
+        var partial = Path.Combine(temporary, "partial-download");
+        var notAHash = Path.Combine(blobs, "ab", "readme.txt");
+        var wrongShard = Path.Combine(blobs, "ab", "cd" + new string('0', 62));
+        var besideTheCache = Path.Combine(cache, "notes.txt");
+        foreach (var path in new[] { own, partial, notAHash, wrongShard, besideTheCache })
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllBytes(path, new byte[100]);
+        }
+        Assert.Equal(200, StorageClearDownloads.Size(layout, null));
+
+        // Refused: the active cache, an unknown location, the older default without the owner's confirmation, a STOP there.
+        Assert.NotNull(StorageClearDownloads.Request(layout, active, active.CatalogueId, active.Root, noOlderBuildConfirmed: true));
+        Assert.NotNull(StorageClearDownloads.Request(layout, active, old.CatalogueId, Path.Combine(root, "unknown"), noOlderBuildConfirmed: true));
+        Assert.Equal(char.ToUpperInvariant(StorageClearDownloads.OlderBuildRefusal[0]) + StorageClearDownloads.OlderBuildRefusal[1..] + ".",
+            StorageClearDownloads.Request(layout, active, old.CatalogueId, null, noOlderBuildConfirmed: false));
+        Assert.Null(StorageCompressionStates.Change(layout, Locks(), record => record.With(record.LocationOrNew(old.CatalogueId, null) with
+        {
+            Stop = new StorageStopMarker(StorageStopKind.Interrupt, old.Generation, own[^64..], [], true, "test stop", DateTime.UtcNow.Ticks),
+        }), out _));
+        Assert.Contains("stopped", StorageClearDownloads.Request(layout, active, old.CatalogueId, null, noOlderBuildConfirmed: true));
+        Assert.Null(StorageCompressionStates.Change(layout, Locks(), record => record.With(record.LocationOrNew(old.CatalogueId, null) with { Stop = null }), out _));
+
+        // Recorded now; nothing is deleted until a load.
+        Assert.Null(StorageClearDownloads.Request(layout, active, old.CatalogueId, null, noOlderBuildConfirmed: true));
+        Assert.True(File.Exists(own));
+
+        // A load while another process holds a slot keeps the request and every file.
+        slots.OthersInUse = true;
+        Load(roots);
+        Assert.Equal(StorageReadStatus.Read, StorageClearDownloads.Read(layout, out _));
+        Assert.True(File.Exists(own));
+        Assert.True(File.Exists(partial));
+
+        // A load with the storage to itself deletes only the cache's own files, under the maintenance byte, and ends the request.
+        slots.OthersInUse = false;
+        var taken = slots.MaintenanceTaken;
+        Load(roots);
+        Assert.True(slots.MaintenanceTaken > taken);
+        Assert.False(File.Exists(own));
+        Assert.False(File.Exists(partial));
+        Assert.True(File.Exists(notAHash));
+        Assert.True(File.Exists(wrongShard));
+        Assert.True(File.Exists(besideTheCache));
+        Assert.True(Directory.Exists(Path.Combine(blobs, "ab")));
+        Assert.Equal(StorageReadStatus.Absent, StorageClearDownloads.Read(layout, out _));
+        // The saved looks at the old location are never touched.
+        Assert.True(File.Exists(Path.Combine(layout.DefaultCatalogue, StorageLayout.CatalogueIdFile)));
+    }
+
+    // ---------- 256 MiB (r6) ----------
+
+    [Fact]
+    public void A256MiBFileIsCompressedDecompressedWithinTheSpaceRuleAndChecked()
+    {
+        Prepare(0);
+        var file = SeedZeros(256 * MiB);
+        Drain(Worker());
+        Assert.Contains(file, compression.Compressed);
+
+        // The space rule: free space must cover this file's growth (128 MiB in the fake) plus the 64 MiB margin.
+        Assert.Null(StorageWork.RequestDecompression(layout, Locks(), Commit()));
+        var growth = 256 * MiB - 128 * MiB;
+        var free = growth + StorageStartupResolver.MinimumMarginBytes - 1;
+        Drain(Worker(settingOn: () => false, freeBytes: _ => free));
+        Assert.Contains(file, compression.Compressed);
+        Assert.False(State().Entry(Path.GetFileName(file))?.Open ?? false);
+        free += 1;
+        Drain(Worker(settingOn: () => false, freeBytes: _ => free));
+        Assert.DoesNotContain(file, compression.Compressed);
+
+        // "Check stored files" hashes it while holding the maintenance byte.
+        var heldWhileChecking = false;
+        Assert.Null(StorageWork.RequestCheck(layout, Locks(), Commit()));
+        var checker = Worker(settingOn: () => false);
+        checker.Checkpoint = (point, _) =>
+        {
+            if (point == "checked")
+                heldWhileChecking |= slots.MaintenanceHeld;
+        };
+        Drain(checker);
+        Assert.True(heldWhileChecking);
+        Assert.Contains("matched", State().LastCheck!.Text);
+    }
+
+    // ---------- helpers ----------
+
+    /// <summary>One load with root coordination and the fake slots, as production composes it; its holds are released after.</summary>
+    private void Load(StorageRootContext roots)
+    {
+        var startup = StorageStartupResolver.Resolve(Context(GameA) with { Roots = roots, Slots = slots });
+        Assert.Equal(StorageStartupKind.Ready, startup.Kind);
+        startup.Hold?.Dispose();
+        startup.RootHold?.Dispose();
+    }
+
+    private (StorageLayout Layout, StorageRootContext Roots, string Id) Installation(string settings, string dataRoot)
+    {
+        var installation = new StorageLayout(Path.Combine(root, settings));
+        Directory.CreateDirectory(installation.ConfigDirectory);
+        return (installation, new StorageRootContext(dataRoot, new FileStorageLocks(installation)) { Wait = _ => { }, SharedRetry = TimeSpan.Zero },
+            StorageFiles.NewId());
+    }
+
+    /// <summary>An installed catalogue at the settings folder's default, <paramref name="count"/> cached files, and the setting applied (RSC's folders set).</summary>
+    private List<string> Prepare(int count)
+    {
+        fixture = HumanCatalogueFixture.Create();
+        CopyFolder(fixture.Root, layout.DefaultCatalogue);
+        var startup = StorageStartupResolver.Resolve(Context(GameA));
+        startup.Hold?.Dispose();
+        Directory.CreateDirectory(FolderPath(StorageCompressionFolders.CacheBlobs));
+        Directory.CreateDirectory(FolderPath(StorageCompressionFolders.CacheTemporary));
+        var files = new List<string>();
+        for (var index = 0; index < count; index++)
+            files.Add(SeedFileIn(null, userFolder: false));
+        StorageCompressionFolders.Apply(layout, true, compression, Locks(), isLocalFixed: _ => true, perLocation: true);
+        Assert.Null(StorageWork.SettingChanged(layout, Locks(), Commit(), on: true));
+        // The saved looks' own stored files are compressed too; the tests follow the cache files.
+        return files;
+    }
+
+    /// <summary>A cache file named by its hash, in its shard (or in <paramref name="shard"/>'s folder, recorded as the user's when <paramref name="userFolder"/>).</summary>
+    private string SeedFileIn(string? shard, bool userFolder)
+    {
+        string path;
+        byte[] bytes;
+        do
+        {
+            bytes = RandomNumberGenerator.GetBytes(300);
+            var hash = Convert.ToHexStringLower(SHA256.HashData(bytes));
+            var name = shard ?? StorageCompressionFolders.ShardPrefix + hash[..2];
+            path = Path.Combine(FolderPath(name), hash);
+            if (shard is null || hash[..2] == shard[StorageCompressionFolders.ShardPrefix.Length..])
+                break;
+        }
+        while (true);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllBytes(path, bytes);
+        if (userFolder)
+        {
+            // The folder was compressed by the user before RSC applied the setting there: recorded as the user's.
+            var name = StorageCompressionFolders.ShardPrefix + Path.GetFileName(Path.GetDirectoryName(path)!);
+            Assert.Equal(StorageReadStatus.Read, StorageCompressionLocations.Read(layout, out var record));
+            var location = record!.Locations.Single();
+            var entries = location.Entries.Where(entry => entry.Name != name).Append(new StorageFolderEntry(name, StorageFolderOwner.User, StorageFolderState.Set)).ToList();
+            StorageFiles.Write(layout.CompressionLocationsPath, record with { Locations = [location with { Entries = entries }] });
+        }
+        return path;
+    }
+
+    /// <summary>A file of zeros of <paramref name="length"/> bytes, named by its hash in its shard.</summary>
+    private string SeedZeros(long length)
+    {
+        var temporary = Path.Combine(root, "zeros.tmp");
+        using (var stream = new FileStream(temporary, FileMode.CreateNew))
+            stream.SetLength(length);
+        string hash;
+        using (var stream = File.OpenRead(temporary))
+            hash = Convert.ToHexStringLower(SHA256.HashData(stream));
+        var path = Path.Combine(FolderPath(StorageCompressionFolders.ShardPrefix + hash[..2]), hash);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.Move(temporary, path);
+        // Its shard was set by the setting before it existed: still RSC's.
+        StorageCompressionFolders.Apply(layout, true, compression, Locks(), isLocalFixed: _ => true, perLocation: true);
+        return path;
+    }
+
+    private StorageBackgroundWorker Worker(Func<bool>? settingOn = null, Func<string, bool>? isHeld = null, Func<string, long?>? freeBytes = null,
+        StorageCommitRecord? commit = null) =>
+        new(new StorageWorkerContext(layout, commit ?? Commit(), Locks(), slots, slots.TryTakeSlot()!, compression, lease, GameA, "hv6-shared")
+        {
+            SettingOn = settingOn ?? (() => true),
+            IsHeld = isHeld ?? (_ => false),
+            FreeBytes = freeBytes ?? (_ => long.MaxValue / 4),
+            RetentionMarkerSet = () => false,
+            Gate = new StorageActivityGate(),
+            UtcNow = () => DateTime.UtcNow,
+            Delay = (_, _) => Task.CompletedTask,
+        });
+
+    /// <summary>Steps the worker until it has had enough turns for every file, as idle moments would give it.</summary>
+    private static void Drain(StorageBackgroundWorker worker)
+    {
+        for (var step = 0; step < 400; step++)
+            worker.Step();
+    }
+
+    private StorageStartupContext Context(HumanCatalogueProcess process) =>
+        new(layout, process, lease, [], () => Path.Combine(root, "mods"), "hv6-shared", () => false, _ => true, _ => long.MaxValue / 4)
+        {
+            Locks = Locks(),
+            Compression = compression,
+        };
+
+    private FileStorageLocks Locks() => new(layout);
+
+    private StorageCommitRecord Commit()
+    {
+        Assert.Equal(StorageReadStatus.Read, StorageFiles.Read(layout.CommitPath, out StorageCommitRecord? commit));
+        return commit!;
+    }
+
+    private StorageLocationState State(StorageCommitRecord? commit = null)
+    {
+        var at = commit ?? Commit();
+        var record = StorageCompressionStates.Current(layout);
+        Assert.NotNull(record);
+        return record!.LocationOrNew(at.CatalogueId, at.Root);
+    }
+
+    private string FolderPath(string name) => StorageCompressionFolders.PathOf(layout, null, name);
+
+    private static string Hash(string path) => Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(path)));
+
+    private static void CopyFolder(string from, string to)
+    {
+        Directory.CreateDirectory(to);
+        foreach (var file in Directory.EnumerateFiles(from, "*", SearchOption.AllDirectories))
+        {
+            var target = Path.Combine(to, Path.GetRelativePath(from, file));
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            File.Copy(file, target);
+        }
+    }
+
+    private sealed class Crash : Exception
+    {
+    }
+
+    private sealed class FakeLease : IStorageMoveLease
+    {
+        public string? Value { get; set; }
+
+        public string? Read() => Value;
+
+        public void Write(string? value) => Value = value;
+    }
+
+    /// <summary>The slots of one process: always free unless the test says otherwise; the maintenance byte recorded.</summary>
+    private sealed class FakeSlots : IStorageSlots
+    {
+        public bool Full { get; set; }
+
+        public bool OthersInUse { get; set; }
+
+        public bool MaintenanceElsewhere { get; set; }
+
+        public bool MaintenanceHeld { get; private set; }
+
+        public int MaintenanceTaken { get; private set; }
+
+        public int SlotsReleased { get; private set; }
+
+        public StorageSlotHold? TryTakeSlot() => Full ? null : new Slot(this);
+
+        public StorageLockHold? TryMaintenance()
+        {
+            if (MaintenanceElsewhere || MaintenanceHeld)
+                return null;
+            MaintenanceHeld = true;
+            MaintenanceTaken++;
+            return new Maintenance(this);
+        }
+
+        public bool OtherSlotsInUse(int ownSlot) => OthersInUse;
+
+        private sealed class Slot(FakeSlots owner) : StorageSlotHold
+        {
+            public override int Slot => 0;
+
+            protected override void Release() => owner.SlotsReleased++;
+        }
+
+        private sealed class Maintenance(FakeSlots owner) : StorageLockHold
+        {
+            public override bool Exclusive => true;
+
+            protected override void Release() => owner.MaintenanceHeld = false;
+        }
+    }
+
+    /// <summary>NTFS compression simulated over real files, as in the S2 tests: real handles with the worker's sharing, "compressed" a set of paths.</summary>
+    private sealed class FakeCompression : IFileCompression
+    {
+        public HashSet<string> Compressed { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public List<string> Log { get; } = [];
+
+        public Func<string, CompressionCall> SetResult { get; set; } = _ => CompressionCall.Done;
+
+        public string? VolumeRefusal(string folder) => null;
+
+        public bool? IsFolderCompressed(string folder) => Directory.Exists(folder) ? Compressed.Contains(folder) : null;
+
+        public bool SetFolder(string folder, bool on)
+        {
+            Add((on ? "folder-on " : "folder-off ") + folder);
+            if (on)
+                Compressed.Add(folder);
+            else
+                Compressed.Remove(folder);
+            return true;
+        }
+
+        public CompressionOpen Open(string path, bool write, out ICompressionFile? file)
+        {
+            file = null;
+            FileStream stream;
+            try
+            {
+                stream = new FileStream(path, FileMode.Open, write ? FileAccess.ReadWrite : FileAccess.Read, write ? FileShare.None : FileShare.Read);
+            }
+            catch (FileNotFoundException)
+            {
+                return CompressionOpen.Failed;
+            }
+            catch (IOException)
+            {
+                return CompressionOpen.Busy;
+            }
+            Add((write ? "open-write " : "open-read ") + path);
+            file = new FakeFile(this, path, stream);
+            return CompressionOpen.Opened;
+        }
+
+        public long? OnDiskBytes(string path) => Compressed.Contains(path) ? new FileInfo(path).Length / 2 : new FileInfo(path).Length;
+
+        private void Add(string entry)
+        {
+            lock (Log)
+                Log.Add(entry);
+        }
+
+        private sealed class FakeFile(FakeCompression owner, string path, FileStream stream) : ICompressionFile
+        {
+            public bool? IsCompressed() => owner.Compressed.Contains(path);
+
+            public CompressionCall Set(bool on)
+            {
+                owner.Add((on ? "set-on " : "set-off ") + path);
+                var result = owner.SetResult(path);
+                if (result == CompressionCall.Done)
+                {
+                    if (on)
+                        owner.Compressed.Add(path);
+                    else
+                        owner.Compressed.Remove(path);
+                }
+                return result;
+            }
+
+            public int Read(Span<byte> buffer, long offset)
+            {
+                if (offset == 0)
+                    owner.Add("read " + path);
+                return RandomAccess.Read(stream.SafeFileHandle, buffer, offset);
+            }
+
+            public DateTime LastWriteTimeUtc
+            {
+                get => File.GetLastWriteTimeUtc(stream.SafeFileHandle);
+                set => File.SetLastWriteTimeUtc(stream.SafeFileHandle, value);
+            }
+
+            public long? OnDiskBytes() => owner.Compressed.Contains(path) ? stream.Length / 2 : stream.Length;
+
+            public void Dispose()
+            {
+                owner.Add("close " + path);
+                stream.Dispose();
+            }
+        }
+    }
+}
