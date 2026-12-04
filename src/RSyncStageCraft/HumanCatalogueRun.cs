@@ -432,6 +432,32 @@ internal sealed class HumanCatalogueRun
         Debug.SaveEnded(ticket, false, null, waiting);
     }
 
+    /// <summary>
+    /// r6 (design section 4.7, D-E): "Remove these saved looks", after the
+    /// owner's confirmation: each look through the store's own removal, which
+    /// keeps any file another look still names, then the list again. Refused
+    /// as a delete step is (a retention record of this load, or unloading).
+    /// Never retried. Returns one line per look.
+    /// </summary>
+    internal async Task<IReadOnlyList<string>> RemoveLooksAsync(IReadOnlyList<(string Label, string ShortId)> looks, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(looks);
+        if (shutDown)
+            return ["Nothing was removed: the plugin is unloading."];
+        if (journalRefusal is not null)
+            return [$"Nothing was removed: {journalRefusal}."];
+        var lines = new List<string>();
+        foreach (var (label, shortId) in looks)
+        {
+            var result = await Store().DeleteAsync(shortId, label, cancellationToken).ConfigureAwait(false);
+            lines.Add(result.Deleted
+                ? HumanCatalogueManageCommand.Deleted(label, shortId, result)
+                : $"saved look \"{label}\" ({shortId}) was not removed: {result.Refusal}.");
+        }
+        List();
+        return lines;
+    }
+
     private HumanCatalogueStore Store()
     {
         lock (gate)

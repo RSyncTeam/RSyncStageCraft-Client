@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
 using RSyncStageCraft.Core.Connection;
+using RSyncStageCraft.Core.Storage;
 
 namespace RSyncStageCraft.Core.Appearance;
 
@@ -159,6 +160,8 @@ public sealed class AppearanceTransferClient : IDisposable
         Action<int>? missing = null,
         Action<AppearanceUploadProgress>? progress = null)
     {
+        // r6 (design section 4.5): foreground storage work enters the gate; it waits only for the one file the background worker holds.
+        using var storageActivity = await StorageActivityGate.Shared.EnterAsync(cancellationToken).ConfigureAwait(false);
         ArgumentNullException.ThrowIfNull(manifest);
         ArgumentNullException.ThrowIfNull(sources);
         if (Prepare() is not { } target)
@@ -220,6 +223,8 @@ public sealed class AppearanceTransferClient : IDisposable
         AppearanceManifestReadOptions readOptions = AppearanceManifestReadOptions.FormatOneOnly,
         Action<AppearanceDownloadProgress>? progress = null)
     {
+        // r6 (design section 4.5): foreground storage work enters the gate; it waits only for the one file the background worker holds.
+        using var storageActivity = await StorageActivityGate.Shared.EnterAsync(cancellationToken).ConfigureAwait(false);
         if (Prepare() is not { } target)
             return new(new(AppearanceTransferStatus.Disabled));
         AppearanceProgress.Report(progress, new AppearanceDownloadProgress(AppearanceDownloadStage.ReadingManifest, 0, 0, 0, 0));
@@ -306,6 +311,8 @@ public sealed class AppearanceTransferClient : IDisposable
     /// </summary>
     public async Task<AppearanceGlamourerRead> ReadGlamourerStateAsync(ContentHash bundleId, long maximumBytes, CancellationToken cancellationToken = default)
     {
+        // r6 (design section 4.5): foreground storage work enters the gate; it waits only for the one file the background worker holds.
+        using var storageActivity = await StorageActivityGate.Shared.EnterAsync(cancellationToken).ConfigureAwait(false);
         if (Prepare() is not { } target)
             return new(new(AppearanceTransferStatus.Disabled));
         var read = await ManifestAsync(target, bundleId, cancellationToken).ConfigureAwait(false);
@@ -504,6 +511,8 @@ public sealed class AppearanceTransferClient : IDisposable
     public async Task<AppearanceBundleHoldResult> HoldBundleAsync(
         ContentHash bundleId, ushort? puppetRaceCode, AppearanceReceiveOptions receive, CancellationToken cancellationToken = default)
     {
+        // r6 (design section 4.5): foreground storage work enters the gate; it waits only for the one file the background worker holds.
+        using var storageActivity = await StorageActivityGate.Shared.EnterAsync(cancellationToken).ConfigureAwait(false);
         ArgumentNullException.ThrowIfNull(receive);
         if (Prepare() is not { } target)
             return new(new(AppearanceTransferStatus.Disabled));

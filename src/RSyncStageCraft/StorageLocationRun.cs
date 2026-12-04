@@ -31,7 +31,14 @@ internal sealed class StorageLocationRun
     private readonly StorageCompressionWorker? pass;
     private readonly Task? passWorker;
     private readonly FileStorageLocks locks;
+    private readonly FileStorageSlots slots;
+    private readonly HumanCatalogueProcess process;
+    private readonly ProcessStorageMoveLease lease;
     private readonly NativeFileCompression compression = new();
+    private StorageSlotHold? slot;
+    private StorageBackgroundWorker? background;
+    private Task? backgroundTask;
+    private string? workMessage;
     private StorageCompressionRecord? passRecord;
     private string? passMessage;
     private IReadOnlyList<string> folderNotes = [];
@@ -51,8 +58,10 @@ internal sealed class StorageLocationRun
         Forbidden = forbidden ?? throw new ArgumentNullException(nameof(forbidden));
         ModFolder = modFolder ?? throw new ArgumentNullException(nameof(modFolder));
         this.log = log ?? throw new ArgumentNullException(nameof(log));
-        var lease = new ProcessStorageMoveLease();
+        this.process = process;
+        var lease = this.lease = new ProcessStorageMoveLease();
         locks = new FileStorageLocks(layout);
+        slots = new FileStorageSlots(layout);
         // r6: every load coordinates its data root (design section 2.1); the final path from an open handle is the canonical one.
         Roots = new StorageRootContext(StorageLayout.NewInstallationRoot, locks) { CanonicalFolder = StorageNative.FinalFolderPath };
         StorageStartup startup;
@@ -65,6 +74,7 @@ internal sealed class StorageLocationRun
                     Locks = locks,
                     Compression = compression,
                     Roots = Roots,
+                    Slots = slots,
                 });
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
@@ -72,6 +82,42 @@ internal sealed class StorageLocationRun
             // The type only: an exception message may name a path.
             startup = new StorageStartup(StorageStartupKind.Unavailable, null, null, null, null, null, false,
                 [$"Saved looks and downloads are unavailable for this load: the storage location could not be checked ({exception.GetType().Name})."], []);
+        }
+        // r6 (design section 4.6, D-B): a Ready load takes one slot, then locks and releases the maintenance byte, before any
+        // stored file is touched (the download cache's first read included). No slot within 30 s: the load fails closed.
+        if (startup.Kind == StorageStartupKind.Ready)
+        {
+            StorageSlotHold? taken;
+            string? slotRefusal;
+            try
+            {
+                taken = StorageSlotUse.Begin(slots, Roots.Wait, Roots.UtcNow, out slotRefusal);
+            }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
+            {
+                taken = null;
+                slotRefusal = $"storage busy: the storage slots could not be checked ({exception.GetType().Name})";
+            }
+            if (taken is null)
+            {
+                startup.Hold?.Dispose();
+                startup.RootHold?.Dispose();
+                startup = startup with
+                {
+                    Kind = StorageStartupKind.Unavailable,
+                    CatalogueRoot = null,
+                    CacheRoot = null,
+                    Hold = null,
+                    RootHold = null,
+                    Notes = startup.Notes.Append($"Saved looks and downloads are unavailable for this load: {slotRefusal}.").ToList(),
+                };
+            }
+            else
+            {
+                slot = taken;
+                if (FileStorageSlots.StreamOf(taken) is { } slotStream)
+                    StorageInUseRetention.Register(slotStream);
+            }
         }
         Startup = startup;
         // S2: a Ready load keeps its shared in-use lock for the whole load; it stays with any files retained at unload.
@@ -391,6 +437,203 @@ internal sealed class StorageLocationRun
         }
     }
 
+    /// <summary>r6: the committed location this Ready load uses; null otherwise.</summary>
+    internal StorageCommitRecord? Commit
+    {
+        get
+        {
+            if (!Ready)
+                return null;
+            return StorageFiles.Read(Layout.CommitPath, out StorageCommitRecord? commit) == StorageReadStatus.Read &&
+                StorageLayout.SameRoot(commit!.Root, Startup.ActiveRoot) ? commit : null;
+        }
+    }
+
+    /// <summary>r6: the status line: the background worker's step or result, or the last owner action's outcome.</summary>
+    internal string? WorkText => background?.Progress ?? ActionText;
+
+    /// <summary>r6: the last owner action's outcome (shown beside the status line).</summary>
+    internal string? ActionText
+    {
+        get
+        {
+            lock (gate)
+                return workMessage;
+        }
+    }
+
+    /// <summary>r6: true while this load's background worker runs.</summary>
+    internal bool WorkRunning => backgroundTask is { IsCompleted: false };
+
+    /// <summary>
+    /// r6 (design sections 4.3 to 4.6): starts this Ready load's background
+    /// worker, after the cache, the store and the runner were composed. It
+    /// runs only while this installation owns the data root, and only when
+    /// NTFS compression is available. <paramref name="settingOn"/> is read
+    /// again before each file.
+    /// </summary>
+    internal void StartBackground(Func<bool> settingOn)
+    {
+        ArgumentNullException.ThrowIfNull(settingOn);
+        if (!Ready || backgroundTask is not null || slot is not { } own || shutDown)
+            return;
+        if (!Startup.RootOwned)
+        {
+            workMessage = "Stored-file work does not run: this installation does not own the data root (it is used for saved looks and downloads only).";
+            return;
+        }
+        if (Commit is not { } commit)
+        {
+            workMessage = "Stored-file work does not run: the storage location record could not be read.";
+            return;
+        }
+        var worker = new StorageBackgroundWorker(new StorageWorkerContext(Layout, commit, locks, slots, own, compression, lease, process,
+            HumanSharedActorRun.HoldFolder)
+        {
+            SettingOn = settingOn,
+            FreeBytes = StorageDestination.FreeBytes,
+            RetentionMarkerSet = () => HumanCatalogueRetentionMarker.IsSet(process, out _),
+        });
+        background = worker;
+        backgroundTask = Task.Run(async () =>
+        {
+            try
+            {
+                await worker.RunAsync(stopping.Token).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
+            {
+                // The type only. An open file entry stays open; the next start counts it as interrupted.
+                if (!shutDown)
+                    log($"RSC storage: stored-file work stopped unexpectedly ({exception.GetType().Name}).");
+            }
+        });
+    }
+
+    /// <summary>
+    /// r6 (design section 4.2): "Compress RSC files" applied at once, in the
+    /// running process: the folder sequence runs off the framework thread.
+    /// If another game process holds the record lock, it is retried once a
+    /// second for up to 30 s, then left to the next idle moment.
+    /// </summary>
+    internal void ApplyCompressionNow(bool on)
+    {
+        if (!Ready)
+            return;
+        _ = Task.Run(async () =>
+        {
+            var until = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+            while (!stopping.IsCancellationRequested)
+            {
+                ApplyFolderCompression(on);
+                if (!FolderNotes.Contains(StorageCompressionFolders.LockBusyNote) || DateTime.UtcNow >= until)
+                    break;
+                lock (gate)
+                    workMessage = "Compression setting: waiting for another game process.";
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(1), stopping.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+            }
+            if (Commit is { } commit)
+                Report(StorageWork.SettingChanged(Layout, locks, commit, on), on ? "New files are compressed from now on." : "New files are no longer compressed. Nothing was decompressed.");
+        });
+    }
+
+    /// <summary>D-A: whether the one-time upgrade notice is due.</summary>
+    internal bool NeedsUpgradeConfirmation(bool settingOn) => Ready && StorageWork.NeedsUpgradeConfirmation(Layout, settingOn);
+
+    /// <summary>D-A: the owner confirmed: existing files are compressed in the background from now on.</summary>
+    internal string? ConfirmExistingFiles() => Report(StorageWork.ConfirmExistingFiles(Layout, locks), "Existing files are compressed in the background when RSC is idle.");
+
+    /// <summary>4.4: "Decompress stored files", after the confirmation; the caller has turned the setting off first.</summary>
+    internal string? RequestDecompression() =>
+        Commit is { } commit ? Report(StorageWork.RequestDecompression(Layout, locks, commit), "Decompressing stored files when RSC is idle.") : NotReady;
+
+    /// <summary>4.4: "Stop decompression".</summary>
+    internal string? StopDecompression() =>
+        Commit is { } commit ? Report(StorageWork.StopDecompression(Layout, locks, commit), "Decompression stops between files.") : NotReady;
+
+    /// <summary>4.7: "Check stored files".</summary>
+    internal string? RequestCheck() =>
+        Commit is { } commit ? Report(StorageWork.RequestCheck(Layout, locks, commit), "Stored files are checked when RSC is idle.") : NotReady;
+
+    /// <summary>4.7: the owner's reset of an interrupt STOP (confirmed).</summary>
+    internal string? ResetInterrupt() =>
+        Commit is { } commit ? Report(StorageWork.ResetInterrupt(Layout, locks, commit), "The file's stop was reset; work there starts again.") : NotReady;
+
+    /// <summary>r6: this location's compression state as recorded; null when not Ready or unreadable.</summary>
+    internal StorageLocationState? WorkState => Commit is { } commit ? StorageWork.Location(Layout, commit) : null;
+
+    /// <summary>D-E: the saved looks that use the STOP's file, as the store lists them now.</summary>
+    internal IReadOnlyList<(string Label, string ShortId)> StopLooks()
+    {
+        try
+        {
+            return Commit is { } commit ? StorageWork.StopLooks(Layout, commit).Looks : [];
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return [];
+        }
+    }
+
+    /// <summary>D-E: after "Remove these saved looks", the STOP goes once its file is gone.</summary>
+    internal string? AfterRemoval() => Commit is { } commit ? Report(StorageWork.AfterRemoval(Layout, locks, commit), null) : NotReady;
+
+    /// <summary>5.1: the old download caches by location (not the active one), with their sizes.</summary>
+    internal IReadOnlyList<(StorageLocationEntry Location, long? Bytes)> OldDownloads()
+    {
+        try
+        {
+            return KnownLocations().Where(location => !StorageLayout.SameRoot(location.Root, Startup.ActiveRoot))
+                .Select(location => (location, StorageClearDownloads.Size(Layout, location.Root))).ToList();
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            return [];
+        }
+    }
+
+    /// <summary>5.1: "Clear old downloads", recorded for the next load. Null when recorded.</summary>
+    internal string? RequestClearDownloads(StorageLocationEntry location, bool noOlderBuildConfirmed)
+    {
+        ArgumentNullException.ThrowIfNull(location);
+        if (Commit is not { } commit)
+            return NotReady;
+        try
+        {
+            return StorageClearDownloads.Request(Layout, commit, location.CatalogueId, location.Root, noOlderBuildConfirmed);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            return $"The request could not be saved ({exception.GetType().Name}).";
+        }
+    }
+
+    /// <summary>5.1: the pending "Clear old downloads" request, if any.</summary>
+    internal StorageClearDownloadsRequest? ClearDownloadsPending =>
+        StorageClearDownloads.Read(Layout, out var request) == StorageReadStatus.Read ? request : null;
+
+    internal bool WithdrawClearDownloads() => StorageClearDownloads.Withdraw(Layout);
+
+    private const string NotReady = "Saved looks and downloads are not available at this load.";
+
+    private string? Report(string? refusal, string? done)
+    {
+        var text = refusal is null ? done : char.ToUpperInvariant(refusal[0]) + refusal[1..] + (refusal.EndsWith('.') ? string.Empty : ".");
+        if (text is not null)
+        {
+            lock (gate)
+                workMessage = text;
+        }
+        return refusal;
+    }
+
     /// <summary>S2: records a pass for the next load; null when recorded, otherwise why not (nothing written).</summary>
     internal string? ChooseCompression(StorageCompressionAction action)
     {
@@ -423,7 +666,7 @@ internal sealed class StorageLocationRun
         IReadOnlyList<string> notes;
         try
         {
-            notes = StorageCompressionFolders.Apply(Layout, on, compression, locks, isLocalFixed: StorageDestination.LocalFixedDrive);
+            notes = StorageCompressionFolders.Apply(Layout, on, compression, locks, isLocalFixed: StorageDestination.LocalFixedDrive, perLocation: true);
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
@@ -483,6 +726,17 @@ internal sealed class StorageLocationRun
         {
             // The record stays Running and the next load counts the attempt.
         }
+        try
+        {
+            // r6: the background worker stops between files; an in-flight native call is never interrupted.
+            if (backgroundTask is not null && !backgroundTask.Wait(UnloadWait))
+                log("RSC storage: stored-file work did not stop within the 5 s bound (a file's native call may still be running); " +
+                    "a reload in this game process waits until it has.");
+        }
+        catch (AggregateException)
+        {
+            // An open file entry stays open; the next start counts it as interrupted.
+        }
     }
 
     /// <summary>
@@ -492,6 +746,7 @@ internal sealed class StorageLocationRun
     /// </summary>
     internal void ReleaseInUse()
     {
+        Interlocked.Exchange(ref slot, null)?.Dispose();
         Interlocked.Exchange(ref rootHold, null)?.Dispose();
         Interlocked.Exchange(ref inUse, null)?.Dispose();
     }

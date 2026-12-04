@@ -69,6 +69,9 @@ public static class StorageCompressionFolders
     public const string CacheTemporary = "cache:v1/tmp";
     public const string ShardPrefix = "cache:v1/blobs/";
 
+    /// <summary>The note when another load or game process holds the record lock (r6: the running process retries on it).</summary>
+    public const string LockBusyNote = "Folder compression was not applied at this load: storage compression is in use by another load or game process.";
+
     /// <summary>The fixed folders, in the order they are set (after the shards): the parent of the shards last.</summary>
     private static readonly string[] SetOrder = [CacheTemporary, CatalogueBlobs, CacheBlobs];
 
@@ -78,7 +81,7 @@ public static class StorageCompressionFolders
     /// <paramref name="writer"/> is a test seam (it must read back).
     /// </summary>
     public static IReadOnlyList<string> Apply(StorageLayout layout, bool settingOn, IFileCompression? compression, IStorageLocks locks,
-        Func<StorageLayout, StorageCompressionFolderRecord, bool>? writer = null, Func<string, bool>? isLocalFixed = null)
+        Func<StorageLayout, StorageCompressionFolderRecord, bool>? writer = null, Func<string, bool>? isLocalFixed = null, bool perLocation = false)
     {
         ArgumentNullException.ThrowIfNull(layout);
         ArgumentNullException.ThrowIfNull(locks);
@@ -95,7 +98,7 @@ public static class StorageCompressionFolders
         using var hold = locks.TryRecord();
         if (hold is null)
         {
-            notes.Add("Folder compression was not applied at this load: storage compression is in use by another load or game process.");
+            notes.Add(LockBusyNote);
             return notes;
         }
         if (StorageFiles.Read(layout.CommitPath, out StorageCommitRecord? commit) != StorageReadStatus.Read)
@@ -108,6 +111,24 @@ public static class StorageCompressionFolders
             notes.Add("Folder compression was not applied: the saved looks folder could not be confirmed.");
             return notes;
         }
+        // r6 (design section 4.7): the location's own entry is mirrored into the S2 r3 record first, and taken back after.
+        if (perLocation && !StorageCompressionLocations.Before(layout, commit!, writer, notes))
+            return notes;
+        try
+        {
+            ApplyLocked(layout, commit!, settingOn, compression, writer, isLocalFixed, notes);
+        }
+        finally
+        {
+            if (perLocation)
+                StorageCompressionLocations.After(layout, commit!, notes);
+        }
+        return notes;
+    }
+
+    private static void ApplyLocked(StorageLayout layout, StorageCommitRecord commit, bool settingOn, IFileCompression compression,
+        Func<StorageLayout, StorageCompressionFolderRecord, bool> writer, Func<string, bool>? isLocalFixed, List<string> notes)
+    {
         var status = Read(layout, out var existing);
         if (status == StorageReadStatus.Absent)
         {
@@ -122,7 +143,7 @@ public static class StorageCompressionFolders
             if (!writer(layout, existing))
             {
                 notes.Add("The folder compression record could not be written; no folder was changed.");
-                return notes;
+                return;
             }
         }
         var run = new Run(layout, commit.Root, compression, writer, notes);
@@ -134,12 +155,12 @@ public static class StorageCompressionFolders
                 if (isLocalFixed is not null && !isLocalFixed(folder))
                 {
                     notes.Add("Folder compression was not applied: the storage location is not on a local fixed drive.");
-                    return notes;
+                    return;
                 }
                 if (compression.VolumeRefusal(folder) is { } refusal)
                 {
                     notes.Add("Folder compression was not applied: " + refusal.TrimEnd('.') + ".");
-                    return notes;
+                    return;
                 }
             }
             run.Enable(existing!);
@@ -148,7 +169,6 @@ public static class StorageCompressionFolders
         {
             run.Disable(existing!);
         }
-        return notes;
     }
 
     /// <summary>The record, if it can be read and every entry is one of the fixed names; otherwise Unreadable.</summary>

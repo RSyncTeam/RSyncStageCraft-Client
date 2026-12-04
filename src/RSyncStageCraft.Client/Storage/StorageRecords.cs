@@ -105,6 +105,9 @@ internal static class StorageFiles
 {
     internal const int MaximumRecordBytes = 64 * 1024;
 
+    /// <summary>r6: the bound for the per-location folder and state records (259 folder entries per location).</summary>
+    internal const int MaximumLocationRecordBytes = 1024 * 1024;
+
     private static readonly JsonSerializerOptions Options = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -172,7 +175,10 @@ internal static class StorageFiles
         }
     }
 
-    internal static StorageReadStatus Read<T>(string file, out T? value) where T : class
+    internal static StorageReadStatus Read<T>(string file, out T? value) where T : class => Read(file, out value, MaximumRecordBytes);
+
+    /// <summary>r6: as <see cref="Read{T}(string, out T)"/>, with a larger bound for the per-location records.</summary>
+    internal static StorageReadStatus Read<T>(string file, out T? value, int maximumBytes) where T : class
     {
         value = null;
         try
@@ -180,7 +186,7 @@ internal static class StorageFiles
             var info = new FileInfo(file);
             if (!info.Exists)
                 return Directory.Exists(file) ? StorageReadStatus.Unreadable : StorageReadStatus.Absent;
-            if (IsLink(info) || info.Length is 0 or > MaximumRecordBytes)
+            if (IsLink(info) || info.Length == 0 || info.Length > maximumBytes)
                 return StorageReadStatus.Unreadable;
             value = JsonSerializer.Deserialize<T>(File.ReadAllBytes(file), Options);
             return value is null ? StorageReadStatus.Unreadable : StorageReadStatus.Read;

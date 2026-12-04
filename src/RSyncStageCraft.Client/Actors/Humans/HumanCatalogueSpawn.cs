@@ -51,11 +51,13 @@ public sealed class HumanCatalogueHold : IDisposable
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(use);
-        return new HumanCatalogueHold(hash, size, filePath, stream, new StoredOwner(stream, use));
+        // r6 (design section 4.5): named while held; a detached handle is never disposed, so it stays named until the game exits.
+        StorageHeldFiles.Add(hash);
+        return new HumanCatalogueHold(hash, size, filePath, stream, new StoredOwner(hash, stream, use));
     }
 
     /// <summary>Candidate S: closes the handle, then releases the store use, once.</summary>
-    private sealed class StoredOwner(FileStream stream, IDisposable use) : IDisposable
+    private sealed class StoredOwner(string hash, FileStream stream, IDisposable use) : IDisposable
     {
         private int disposed;
 
@@ -70,6 +72,7 @@ public sealed class HumanCatalogueHold : IDisposable
             finally
             {
                 use.Dispose();
+                StorageHeldFiles.Remove(hash);
             }
         }
     }

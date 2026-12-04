@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
+using RSyncStageCraft.Core.Storage;
 
 namespace RSyncStageCraft.Core.Appearance;
 
@@ -81,6 +82,8 @@ public sealed class AppearanceCacheLease : IDisposable
         this.cache = cache;
         Blob = blob;
         Path = path;
+        // r6 (design section 4.5): the background worker never touches a file this process holds.
+        StorageHeldFiles.Add(blob.Hash.Value);
     }
 
     public AppearanceBlobRef Blob { get; }
@@ -91,7 +94,10 @@ public sealed class AppearanceCacheLease : IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref released, 1) == 0)
+        {
             cache.Unpin(Blob.Hash);
+            StorageHeldFiles.Remove(Blob.Hash.Value);
+        }
     }
 
     public override string ToString() => $"Cache lease {Blob.Hash.Value}";
@@ -122,6 +128,8 @@ public sealed class AppearanceCacheHeldLease : IDisposable
         this.bytes = bytes;
         Blob = blob;
         Path = path;
+        // r6: named while held; a handle detached at unload is never disposed, so it stays named until the game exits.
+        StorageHeldFiles.Add(blob.Hash.Value);
     }
 
     public AppearanceBlobRef Blob { get; }
@@ -162,7 +170,14 @@ public sealed class AppearanceCacheHeldLease : IDisposable
         if (Interlocked.Exchange(ref released, 1) != 0)
             return;
         Volatile.Write(ref bytes, null);
-        cache.ReleaseHeld(Blob.Hash, Interlocked.Exchange(ref file, null));
+        try
+        {
+            cache.ReleaseHeld(Blob.Hash, Interlocked.Exchange(ref file, null));
+        }
+        finally
+        {
+            StorageHeldFiles.Remove(Blob.Hash.Value);
+        }
     }
 
     public override string ToString() => $"Held cache lease {Blob.Hash.Value}";
@@ -373,6 +388,8 @@ public sealed class AppearanceBlobCache
     /// </summary>
     public async Task<(AppearanceCacheState State, string? Path)> TryGetAsync(AppearanceBlobRef blob, CancellationToken cancellationToken = default)
     {
+        // r6 (design section 4.5): foreground storage work enters the gate; it waits only for the one file the background worker holds.
+        using var storageActivity = await StorageActivityGate.Shared.EnterAsync(cancellationToken).ConfigureAwait(false);
         if (blob is not { IsValid: true })
             return (AppearanceCacheState.Missing, null);
         await Hook("verify:before-lock", blob.Hash).ConfigureAwait(false);
@@ -393,6 +410,8 @@ public sealed class AppearanceBlobCache
     /// </summary>
     public async Task<(AppearanceCacheState State, AppearanceCacheLease? Lease)> AcquireAsync(AppearanceBlobRef blob, CancellationToken cancellationToken = default)
     {
+        // r6 (design section 4.5): foreground storage work enters the gate; it waits only for the one file the background worker holds.
+        using var storageActivity = await StorageActivityGate.Shared.EnterAsync(cancellationToken).ConfigureAwait(false);
         if (blob is not { IsValid: true })
             return (AppearanceCacheState.Missing, null);
         await Hook("verify:before-lock", blob.Hash).ConfigureAwait(false);
@@ -422,6 +441,8 @@ public sealed class AppearanceBlobCache
     public async Task<(AppearanceCacheState State, AppearanceCacheHeldLease? Lease)> AcquireHeldAsync(
         AppearanceBlobRef blob, long maximumBytes, CancellationToken cancellationToken = default)
     {
+        // r6 (design section 4.5): foreground storage work enters the gate; it waits only for the one file the background worker holds.
+        using var storageActivity = await StorageActivityGate.Shared.EnterAsync(cancellationToken).ConfigureAwait(false);
         ArgumentOutOfRangeException.ThrowIfNegative(maximumBytes);
         if (blob is not { IsValid: true })
             return (AppearanceCacheState.Missing, null);
@@ -459,6 +480,8 @@ public sealed class AppearanceBlobCache
     public async Task<(AppearanceCacheReserveStatus Status, AppearanceCacheReservation? Reservation)> TryReserveAsync(
         long bytes, CancellationToken cancellationToken = default)
     {
+        // r6 (design section 4.5): foreground storage work enters the gate; it waits only for the one file the background worker holds.
+        using var storageActivity = await StorageActivityGate.Shared.EnterAsync(cancellationToken).ConfigureAwait(false);
         ArgumentOutOfRangeException.ThrowIfNegative(bytes);
         await evictionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -510,6 +533,8 @@ public sealed class AppearanceBlobCache
 
     private async Task<AppearanceCacheTrim> SetLimitCoreAsync(long limitBytes, CancellationToken cancellationToken)
     {
+        // r6 (design section 4.5): an eviction is foreground storage work.
+        using var storageActivity = await StorageActivityGate.Shared.EnterAsync(cancellationToken).ConfigureAwait(false);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limitBytes);
         await evictionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -534,6 +559,8 @@ public sealed class AppearanceBlobCache
     /// </summary>
     public async Task<AppearanceCacheTrim> ClearUnusedAsync(CancellationToken cancellationToken = default)
     {
+        // r6 (design section 4.5): foreground storage work enters the gate; it waits only for the one file the background worker holds.
+        using var storageActivity = await StorageActivityGate.Shared.EnterAsync(cancellationToken).ConfigureAwait(false);
         await evictionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -557,6 +584,8 @@ public sealed class AppearanceBlobCache
     public async Task<(AppearanceCacheStoreStatus Status, AppearanceEnvelopeStatus Envelope, AppearancePayloadStatus Payload)> StoreEnvelopeAsync(
         Stream envelope, AppearanceBlobRef expected, CancellationToken cancellationToken = default)
     {
+        // r6 (design section 4.5): foreground storage work enters the gate; it waits only for the one file the background worker holds.
+        using var storageActivity = await StorageActivityGate.Shared.EnterAsync(cancellationToken).ConfigureAwait(false);
         var (status, envelopeStatus, payloadStatus, lease) = await StoreCoreAsync(envelope, expected, pin: false, cancellationToken).ConfigureAwait(false);
         lease?.Dispose();
         return (status, envelopeStatus, payloadStatus);
@@ -569,6 +598,8 @@ public sealed class AppearanceBlobCache
     public async Task<(AppearanceCacheStoreStatus Status, AppearanceCacheLease? Lease)> StoreAndAcquireEnvelopeAsync(
         Stream envelope, AppearanceBlobRef expected, CancellationToken cancellationToken = default)
     {
+        // r6 (design section 4.5): foreground storage work enters the gate; it waits only for the one file the background worker holds.
+        using var storageActivity = await StorageActivityGate.Shared.EnterAsync(cancellationToken).ConfigureAwait(false);
         var (status, _, _, lease) = await StoreCoreAsync(envelope, expected, pin: true, cancellationToken).ConfigureAwait(false);
         return (status, lease);
     }

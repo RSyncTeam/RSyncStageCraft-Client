@@ -116,6 +116,9 @@ public sealed record StorageStartupContext(
     /// </summary>
     public StorageRootContext? Roots { get; init; }
 
+    /// <summary>r6 (design section 4.6): the per-load slots, for "Clear old downloads" at a load (null: it is refused).</summary>
+    public IStorageSlots? Slots { get; init; }
+
     /// <summary>S2 test seam: the pass record's writer (it reads back).</summary>
     internal Func<StorageLayout, StorageCompressionRecord, bool> PassWriter { get; init; } = StorageCompressionPass.TryWrite;
 }
@@ -296,6 +299,10 @@ public static class StorageStartupResolver
             // A move or pass may start only under both locks.
             var allowStart = hold.Exclusive && recordLock is not null && !postponed;
 
+            // r6 (D-D): an older build's pending pass is withdrawn once, after the lease check, under the record lock.
+            if (context.Roots is not null)
+                WithdrawLegacyPass(context, recordLock, notes);
+
             // 5. Only now, S1's mutating steps (and S2's admission).
             StorageStartup result;
             try
@@ -358,7 +365,8 @@ public static class StorageStartupResolver
             move = commitStatus != StorageReadStatus.Read || !StorageLayout.SameRoot(pending!.Root, commit!.Root);
         }
         // A pass record that cannot be read starts nothing, so it needs no exclusive lock.
-        var pass = StorageCompressionPass.IsActive(layout);
+        // r6 (D-D): with root coordination no pass is ever admitted; a pending one is only withdrawn, under the record lock.
+        var pass = context.Roots is null && StorageCompressionPass.IsActive(layout);
         // S2 r1: an absent location record means this load would write the first one (an unreadable one is Unavailable, written by nobody).
         var firstRecord = StorageFiles.Read(layout.CommitPath, out StorageCommitRecord? _) == StorageReadStatus.Absent;
         // r6: a copied or moved settings folder, and a pending redirect.
@@ -547,6 +555,39 @@ public static class StorageStartupResolver
     }
 
     /// <summary>
+    /// r6 (design section 4.7, D-D): the S2 r3 pass record is read for display
+    /// only. A Pending or Running request in it is withdrawn once, in S2 r3's
+    /// own format, under the record lock (the resolver's, or one taken for
+    /// this write only). A rollback to S2 r3 then runs no left-over pass, and
+    /// a new S2 r3 choice made during a rollback is withdrawn the same way at
+    /// the next load of this build, with a note.
+    /// </summary>
+    private static void WithdrawLegacyPass(StorageStartupContext context, StorageLockHold? recordLock, List<string> notes)
+    {
+        var layout = context.Layout;
+        if (!StorageCompressionPass.IsActive(layout))
+            return;
+        var own = recordLock is null ? context.Locks.TryRecord() : null;
+        if (recordLock is null && own is null)
+        {
+            notes.Add("An older build's compression choice is pending; it does not run in this build, and is withdrawn at a later load (its record is in use now).");
+            return;
+        }
+        try
+        {
+            if (StorageCompressionPass.Read(layout, out var pass) != StorageReadStatus.Read || !pass!.Active)
+                return;
+            notes.Add(context.PassWriter(layout, pass with { State = StorageCompressionState.Withdrawn })
+                ? "An older build's compression choice was withdrawn: this build compresses in the background, with no reload."
+                : "An older build's compression choice could not be withdrawn; it does not run in this build.");
+        }
+        finally
+        {
+            own?.Dispose();
+        }
+    }
+
+    /// <summary>
     /// S2 (design r4, section 5.3): a Pending or Running pass record with no
     /// pending move, under both locks (<paramref name="allowStart"/>):
     /// binding, the attempt cap, admission, the lease, then the attempt
@@ -557,6 +598,12 @@ public static class StorageStartupResolver
     {
         var layout = context.Layout;
         var active = commit.Root;
+        // r6: the load-time pass and its load kind are replaced by the background worker (4.5); "Clear old downloads" runs here instead.
+        if (context.Roots is not null)
+        {
+            StorageClearDownloads.AtLoad(context, commit, allowStart, postponed, notes);
+            return Ready(active, layout, notes, folders, null, hasPending: false);
+        }
         var status = StorageCompressionPass.Read(layout, out var pass);
         if (status == StorageReadStatus.Unreadable)
         {
@@ -933,6 +980,9 @@ public static class StorageStartupResolver
         plan = null;
         var layout = context.Layout;
         var source = layout.Catalogue(commit.Root);
+        // r6 (design sections 4.7 and 5.3): never from a location with a STOP or an unfinished file entry.
+        if (context.Roots is not null && StorageWork.Refusal(layout, commit.CatalogueId, commit.Root, entriesToo: true) is { } work)
+            return work;
         // Nothing may hold or have kept a stored file: both retention journals, and this process's marker.
         // S2: a journal of another game process is cleared only when its process id is positively absent; otherwise it is kept and refuses.
         switch (HumanCatalogueJournal.AtLoad(source, context.Process, context.JournalCleanup, out _))

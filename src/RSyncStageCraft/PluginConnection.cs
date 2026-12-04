@@ -275,6 +275,9 @@ internal sealed class PluginConnection
                 hv5 = null;
                 log($"RSC HV-5 runner not loaded ({exception.GetType().Name}).");
             }
+            // r6 (design section 4.3): the background worker starts once the cache, the store and the runner are composed.
+            if (appearanceCache is not null)
+                Storage.StartBackground(() => Configuration.CompressNewFiles);
         }
         framework.Update += OnFrameworkUpdate;
         location.Changed += OnLocationChanged;
@@ -378,7 +381,7 @@ internal sealed class PluginConnection
         return deleted;
     }
 
-    /// <summary>S2: "Compress new files" (saved now; applied to the folders at the next load).</summary>
+    /// <summary>r6 (design section 4.2): "Compress RSC files", saved now and applied to the folders at once, with no reload.</summary>
     internal void SetCompressNewFiles(bool on)
     {
         lock (gate)
@@ -386,6 +389,53 @@ internal sealed class PluginConnection
             Configuration.CompressNewFiles = on;
             pluginInterface.SavePluginConfig(Configuration);
         }
+        Storage.ApplyCompressionNow(on);
+    }
+
+    /// <summary>
+    /// r6 (design section 4.4): "Decompress stored files", after the owner's
+    /// confirmation. "Compress RSC files" is turned off first, so the two never
+    /// run against each other. Null when recorded, otherwise why not.
+    /// </summary>
+    internal string? DecompressStoredFiles()
+    {
+        if (Configuration.CompressNewFiles)
+            SetCompressNewFiles(false);
+        return Storage.RequestDecompression();
+    }
+
+    /// <summary>
+    /// r6 (design section 4.7, D-E): "Remove these saved looks", after the
+    /// owner's confirmation, through the store's own removal; then the STOP
+    /// goes once its file is gone. Runs off the framework thread.
+    /// </summary>
+    internal void RemoveStopLooks()
+    {
+        if (hv5 is not { } run)
+        {
+            log("RSC storage: the saved looks are not available at this load; nothing was removed.");
+            return;
+        }
+        var looks = Storage.StopLooks();
+        if (looks.Count == 0)
+        {
+            Storage.AfterRemoval();
+            return;
+        }
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                foreach (var line in await run.RemoveLooksAsync(looks, CancellationToken.None).ConfigureAwait(false))
+                    log("RSC storage: " + line);
+                Storage.AfterRemoval();
+            }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
+            {
+                // The type only: an exception message may name a path.
+                log($"RSC storage: removing the saved looks failed ({exception.GetType().Name}).");
+            }
+        });
     }
 
     internal void SetEnabled(bool enabled)

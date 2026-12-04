@@ -40,6 +40,9 @@ public sealed class StorageLayout
     /// <summary>r6 (design section 4.6): the per-load slots and the maintenance byte.</summary>
     public const string SlotsFile = "storage-use-slots.lock";
 
+    /// <summary>r6 (design section 5.1): a "Clear old downloads" request, carried out at the next load under the exclusive in-use lock.</summary>
+    public const string ClearDownloadsFile = "storage-clear-old-downloads.json";
+
     /// <summary>r6 (design section 2.1): this installation's id and the settings folder it was issued for. Create-only.</summary>
     public const string InstallIdFile = "install-id";
 
@@ -96,6 +99,18 @@ public sealed class StorageLayout
 
     /// <summary>S2: the folder-ownership record.</summary>
     public string CompressionFoldersPath => Path.Combine(ConfigDirectory, CompressionFoldersFile);
+
+    /// <summary>r6: the per-location folder-ownership record.</summary>
+    public string CompressionLocationsPath => Path.Combine(ConfigDirectory, CompressionLocationsFile);
+
+    /// <summary>r6: the per-location compression state record.</summary>
+    public string CompressionStatePath => Path.Combine(ConfigDirectory, CompressionStateFile);
+
+    /// <summary>r6: the per-load slot lock file.</summary>
+    public string SlotsPath => Path.Combine(ConfigDirectory, SlotsFile);
+
+    /// <summary>r6: a pending "Clear old downloads" request.</summary>
+    public string ClearDownloadsPath => Path.Combine(ConfigDirectory, ClearDownloadsFile);
 
     /// <summary>r6: this installation's id file.</summary>
     public string InstallIdPath => Path.Combine(ConfigDirectory, InstallIdFile);

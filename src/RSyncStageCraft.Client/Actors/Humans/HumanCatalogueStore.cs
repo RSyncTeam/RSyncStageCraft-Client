@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Security.Cryptography;
 using RSyncStageCraft.Core.Appearance;
+using RSyncStageCraft.Core.Storage;
 
 namespace RSyncStageCraft.Core.Actors.Humans;
 
@@ -164,6 +165,8 @@ public sealed class HumanCatalogueStore
     /// </summary>
     public async Task<HumanCatalogueImportStatus> ImportAsync(string sourceFile, AppearanceBlobRef expected, CancellationToken cancellationToken)
     {
+        // r6 (design section 4.5): foreground storage work enters the gate; it waits only for the one file the background worker holds.
+        using var storageActivity = await StorageActivityGate.Shared.EnterAsync(cancellationToken).ConfigureAwait(false);
         ArgumentException.ThrowIfNullOrWhiteSpace(sourceFile);
         ArgumentNullException.ThrowIfNull(expected);
         if (!expected.IsValid)
@@ -341,6 +344,8 @@ public sealed class HumanCatalogueStore
     /// </summary>
     public async Task<(HumanCatalogueHold? Hold, string? Problem)> HoldAsync(HumanCatalogueBlob blob, CancellationToken cancellationToken)
     {
+        // r6 (design section 4.5): foreground storage work enters the gate; it waits only for the one file the background worker holds.
+        using var storageActivity = await StorageActivityGate.Shared.EnterAsync(cancellationToken).ConfigureAwait(false);
         ArgumentNullException.ThrowIfNull(blob);
         if (!ContentHash.TryParse(blob.Hash, out var hash))
             return (null, "has no valid hash");
@@ -495,6 +500,8 @@ public sealed class HumanCatalogueStore
     /// </summary>
     public async Task<HumanCatalogueDeleteResult> DeleteAsync(string shortId, string label, CancellationToken cancellationToken)
     {
+        // r6 (design section 4.5): foreground storage work enters the gate; it waits only for the one file the background worker holds.
+        using var storageActivity = await StorageActivityGate.Shared.EnterAsync(cancellationToken).ConfigureAwait(false);
         ArgumentNullException.ThrowIfNull(shortId);
         ArgumentNullException.ThrowIfNull(label);
         static HumanCatalogueDeleteResult Refused(string why) => new(false, why, 0, 0, 0);
@@ -554,6 +561,22 @@ public sealed class HumanCatalogueStore
         {
             writer.Release();
         }
+    }
+
+    /// <summary>
+    /// r6 (design section 4.7, D-E): the saved looks that name the stored file
+    /// <paramref name="hash"/>, by label and short id, read only; and how many
+    /// entry files could not be read (one of them might name it too).
+    /// </summary>
+    public static (IReadOnlyList<(string Label, string ShortId)> Looks, int Unreadable) UsingReadOnly(string root, string hash)
+    {
+        ArgumentNullException.ThrowIfNull(hash);
+        var store = new HumanCatalogueStore(root, DefaultLimitBytes, readOnly: true);
+        var (found, unreadable) = store.ReadEntries();
+        var looks = found.Where(entry => entry.Blobs.Any(blob => string.Equals(blob.Hash, hash, StringComparison.Ordinal)))
+            .OrderBy(entry => entry.CapturedUtc).ThenBy(entry => entry.EntryId)
+            .Select(entry => (entry.Label, entry.ShortId)).ToList();
+        return (looks, unreadable);
     }
 
     /// <summary>True if an entry already uses <paramref name="label"/> (ignoring case).</summary>
