@@ -76,6 +76,19 @@ public sealed class StorageMoveWorker
     public (StorageRootContext Roots, string InstallId)? Claims { get; set; }
 
     private StorageLockHold? hold;
+    private StorageLockHold? sourceRoot;
+
+    /// <summary>
+    /// r6 (design section 2.1): the worker also owns the source data root's
+    /// shared hold, so no other installation can take that root over while
+    /// its saved looks are copied and marked. Released with the in-use lock.
+    /// </summary>
+    public void OwnSourceRoot(StorageLockHold rootHold)
+    {
+        ArgumentNullException.ThrowIfNull(rootHold);
+        if (Interlocked.CompareExchange(ref sourceRoot, rootHold, null) is not null)
+            throw new InvalidOperationException("The move worker already owns a source root hold.");
+    }
 
     /// <summary>
     /// S2: the worker owns the load's exclusive in-use lock from here. It is
@@ -137,7 +150,8 @@ public sealed class StorageMoveWorker
         finally
         {
             StorageMoveLease.Release(lease, leaseValue);
-            // S2: the in-use lock last.
+            // r6: the source root's hold, then (S2) the in-use lock last.
+            Interlocked.Exchange(ref sourceRoot, null)?.Dispose();
             Interlocked.Exchange(ref hold, null)?.Dispose();
         }
     }

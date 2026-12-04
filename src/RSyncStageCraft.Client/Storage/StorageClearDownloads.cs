@@ -61,7 +61,8 @@ public static class StorageClearDownloads
     }
 
     /// <summary>Records the request for the next load. Null when recorded, otherwise why not (nothing written).</summary>
-    public static string? Request(StorageLayout layout, StorageCommitRecord active, string catalogueId, string? root, bool noOlderBuildConfirmed)
+    public static string? Request(StorageLayout layout, StorageCommitRecord active, string catalogueId, string? root, bool noOlderBuildConfirmed,
+        string? installId)
     {
         ArgumentNullException.ThrowIfNull(layout);
         ArgumentNullException.ThrowIfNull(active);
@@ -71,6 +72,8 @@ public static class StorageClearDownloads
             return "That location is not in the list of locations used.";
         if (root is null && !noOlderBuildConfirmed)
             return char.ToUpperInvariant(OlderBuildRefusal[0]) + OlderBuildRefusal[1..] + ".";
+        if (Ownership(layout, root, installId) is { } owner)
+            return char.ToUpperInvariant(owner[0]) + owner[1..] + ".";
         if (StorageWork.Refusal(layout, catalogueId, root, entriesToo: false) is { } work)
             return char.ToUpperInvariant(work[0]) + work[1..] + ".";
         try
@@ -121,6 +124,18 @@ public static class StorageClearDownloads
         if (refusal is not null)
         {
             notes.Add($"Old downloads were not cleared: {refusal}. The request stays pending; withdraw it in Settings, Storage.");
+            return;
+        }
+        // Design 2.1: another root's files only under its exclusive root lock, so no other installation is using or taking it over.
+        using var rootLock = request!.Root is { } oldRoot ? context.Roots!.Locks.TryRoot(oldRoot, exclusive: true) : null;
+        if (request.Root is not null && rootLock is null)
+        {
+            notes.Add("Old downloads were not cleared: that data root is in use by another installation or game. The request stays pending.");
+            return;
+        }
+        if (Ownership(layout, request.Root, context.InstallId) is { } owner)
+        {
+            notes.Add($"Old downloads were not cleared: {owner}. The request stays pending; withdraw it in Settings, Storage.");
             return;
         }
         // The maintenance byte with no slot held: no stored-file work and no other new-build load is using the storage.
@@ -174,7 +189,7 @@ public static class StorageClearDownloads
     private static string? Refusal(StorageStartupContext context, StorageCommitRecord active, StorageClearDownloadsRequest request)
     {
         var layout = context.Layout;
-        if (context.Slots is null)
+        if (context.Slots is null || context.Roots is null)
             return "this build cannot check the storage slots";
         if (StorageLayout.SameRoot(request.Root, active.Root))
             return "that is the active data root's download cache";
@@ -186,6 +201,29 @@ public static class StorageClearDownloads
         if (StorageWork.RetentionPause(layout, location, context.Process, context.SharedHoldFolder, context.RetentionMarkerSet) is { } retention)
             return retention;
         return null;
+    }
+
+    /// <summary>
+    /// Design 2.1: another data root's cache is cleared only while its owner
+    /// file names this installation and the root is not on the inherited list
+    /// (a copied settings folder's roots need the take-over first). The
+    /// settings folder's older default belongs to this settings folder.
+    /// </summary>
+    private static string? Ownership(StorageLayout layout, string? root, string? installId)
+    {
+        if (root is null)
+            return null;
+        if (installId is null)
+            return "this installation's identity is not known at this load";
+        if (StorageIdentity.InheritedRoots(layout).Any(inherited => StorageLayout.SameRoot(inherited, root)))
+            return "that data root came with a copied settings folder; take it over first";
+        return StorageRootAccess.ReadOwner(root, out var owner) switch
+        {
+            StorageReadStatus.Read when owner == installId => null,
+            StorageReadStatus.Read => StorageRootAccess.OwnedByAnother,
+            StorageReadStatus.Absent => "that data root has no owner file naming this installation",
+            _ => "that data root's owner file could not be read",
+        };
     }
 
     /// <summary>The cache's own files at a root: hash-named files in its shard folders, and the files in its temporary folder. Null when reached through a link.</summary>

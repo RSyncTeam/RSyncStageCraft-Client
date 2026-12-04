@@ -152,6 +152,7 @@ internal sealed class StorageLocationRun
             move = begun;
             if (begun is null)
             {
+                startup.RootHold?.Dispose();
                 startup.Hold?.Dispose();
                 moveText = $"The move was not started: {refusal}.";
                 log("RSC storage: " + moveText);
@@ -161,6 +162,8 @@ internal sealed class StorageLocationRun
                 // S2: the worker owns the exclusive in-use lock and releases it after the lease, when it has wholly exited.
                 if (startup.Hold is { } exclusive)
                     begun.Own(exclusive);
+                if (startup.RootHold is { } sourceRoot)
+                    begun.OwnSourceRoot(sourceRoot);
                 // r6 (design section 2.3): the destination is claimed before the copy and again before the commit.
                 if (startup.InstallId is { } id)
                     begun.Claims = (Roots, id);
@@ -601,7 +604,7 @@ internal sealed class StorageLocationRun
     internal string? AfterRemoval() => Commit is { } commit ? Report(StorageWork.AfterRemoval(Layout, locks, commit), null) : NotReady;
 
     /// <summary>5.1: the old download caches by location (not the active one), with their sizes. Measured at most once a minute.</summary>
-    internal IReadOnlyList<(StorageLocationEntry Location, long? Bytes)> OldDownloads() => oldDownloads.Get(() =>
+    internal IReadOnlyList<(StorageLocationEntry Location, long? Bytes)> OldDownloads() => oldDownloads.GetInBackground(() =>
     {
         try
         {
@@ -612,7 +615,7 @@ internal sealed class StorageLocationRun
         {
             return [];
         }
-    });
+    }, []);
 
     /// <summary>5.1: "Clear old downloads", recorded for the next load. Null when recorded.</summary>
     internal string? RequestClearDownloads(StorageLocationEntry location, bool noOlderBuildConfirmed)
@@ -623,7 +626,7 @@ internal sealed class StorageLocationRun
         try
         {
             clearPending.Reset();
-            return StorageClearDownloads.Request(Layout, commit, location.CatalogueId, location.Root, noOlderBuildConfirmed);
+            return StorageClearDownloads.Request(Layout, commit, location.CatalogueId, location.Root, noOlderBuildConfirmed, Startup.InstallId);
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
@@ -854,5 +857,41 @@ internal sealed class StorageSnapshot<T>(TimeSpan interval)
     {
         lock (sync)
             readAt = DateTime.MinValue;
+    }
+
+    private int refreshing;
+
+    /// <summary>
+    /// As <see cref="Get"/>, but a stale value is read again on the thread
+    /// pool, never on the caller's thread: the caller gets the last value
+    /// (<paramref name="initial"/> before the first read finishes).
+    /// </summary>
+    internal T GetInBackground(Func<T> read, T initial)
+    {
+        lock (sync)
+        {
+            if (readAt == DateTime.MinValue && refreshing == 0)
+                value = initial;
+            if (DateTime.UtcNow - readAt >= interval && Interlocked.CompareExchange(ref refreshing, 1, 0) == 0)
+            {
+                _ = Task.Run(() =>
+                {
+                    try
+                    {
+                        var next = read();
+                        lock (sync)
+                        {
+                            value = next;
+                            readAt = DateTime.UtcNow;
+                        }
+                    }
+                    finally
+                    {
+                        Volatile.Write(ref refreshing, 0);
+                    }
+                });
+            }
+            return value;
+        }
     }
 }

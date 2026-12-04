@@ -199,6 +199,11 @@ public sealed class StorageR6Tests : IDisposable
         var userFile = SeedFileIn(StorageCompressionFolders.ShardPrefix + "fe", userFolder: true);
         compression.Compressed.Add(userFile);
         Drain(Worker());
+        // As in Settings: the setting is turned off first, which clears RSC's folders' attribute (the S2 r3 record drops them).
+        StorageCompressionFolders.Apply(layout, false, compression, Locks(), isLocalFixed: _ => true, perLocation: true);
+        Assert.Null(StorageWork.SettingChanged(layout, Locks(), Commit(), on: false));
+        Assert.Empty(StorageCompressionLocations.RscFolders(layout, Commit().CatalogueId, Commit().Root));
+        Assert.NotEmpty(StorageCompressionLocations.RscFolders(layout, Commit().CatalogueId, Commit().Root, decompression: true));
 
         Assert.Null(StorageWork.RequestDecompression(layout, Locks(), Commit()));
         Drain(Worker(settingOn: () => false));
@@ -336,19 +341,59 @@ public sealed class StorageR6Tests : IDisposable
     {
         var files = Prepare(1);
         var target = Path.GetFileName(files[0]);
-        var worker = Worker();
-        worker.Checkpoint = (point, hash) =>
+        // Three crashes leave the entry open with two counted; the next start would be the third, which for a present file is the STOP.
+        for (var crash = 0; crash < 3; crash++)
         {
-            if (point == "begun" && hash == target)
-                throw new Crash();
-        };
-        Assert.Throws<Crash>(() => Drain(worker));
+            var worker = Worker();
+            worker.Checkpoint = (point, hash) =>
+            {
+                if (point == "begun" && hash == target)
+                    throw new Crash();
+            };
+            Assert.Throws<Crash>(() => Drain(worker));
+        }
+        Assert.Equal(2, State().Entry(target)!.Interrupted);
         File.Delete(files[0]);
 
         Drain(Worker());
 
         Assert.Null(State().Entry(target));
         Assert.Null(State().Stop);
+    }
+
+    [Fact]
+    public void RecoveryActsOnTheCopyThatWasChangedNeverOnTheSavedLooksCopyInAUserFolder()
+    {
+        var files = Prepare(1);
+        var target = Path.GetFileName(files[0]);
+        // The saved looks hold a file of the same hash, in a folder recorded as the user's.
+        var storeFolder = FolderPath(StorageCompressionFolders.CatalogueBlobs);
+        var storeCopy = Path.Combine(storeFolder, target + StorageCompressionScope.StoreBlobExtension);
+        Directory.CreateDirectory(storeFolder);
+        File.Copy(files[0], storeCopy);
+        Assert.Equal(StorageReadStatus.Read, StorageCompressionLocations.Read(layout, out var record));
+        var location = record!.Locations.Single();
+        var entries = location.Entries.Where(entry => entry.Name != StorageCompressionFolders.CatalogueBlobs)
+            .Append(new StorageFolderEntry(StorageCompressionFolders.CatalogueBlobs, StorageFolderOwner.User, StorageFolderState.Set)).ToList();
+        StorageFiles.Write(layout.CompressionLocationsPath, record with { Locations = [location with { Entries = entries }] });
+        compression.Log.Clear();
+
+        var worker = Worker();
+        worker.Checkpoint = (point, hash) =>
+        {
+            if (point == "set" && hash == target)
+                throw new Crash();
+        };
+        Assert.Throws<Crash>(() => Drain(worker));
+        Assert.True(State().Entry(target)!.Open);
+        Assert.Null(State().Entry(target, store: true));
+
+        Drain(Worker());
+
+        Assert.Null(State().Entry(target));
+        Assert.Contains(files[0], compression.Compressed);
+        Assert.DoesNotContain(storeCopy, compression.Compressed);
+        Assert.DoesNotContain(compression.Log, line => line.EndsWith(storeCopy, StringComparison.Ordinal));
     }
 
     [Fact]
@@ -473,11 +518,19 @@ public sealed class StorageR6Tests : IDisposable
         Assert.NotNull(StorageRedirect.Choose(layout, installId, null, before.Root, [], NoModFolder, _ => true));
         var target = Path.Combine(root, "new-root");
         Assert.Contains("local fixed drive", StorageRedirect.Choose(layout, installId, target, before.Root, [], NoModFolder, _ => false));
+        // A non-empty root this installation never used, with no owner file, needs the take-over (2.1) before any other check.
+        var stranger = Path.Combine(root, "stranger-root");
+        Directory.CreateDirectory(Path.Combine(stranger, "something"));
+        Assert.Contains("take over", StorageRedirect.Choose(layout, installId, stranger, before.Root, [], NoModFolder, _ => true),
+            StringComparison.OrdinalIgnoreCase);
+        // Roots this installation used before (listed) reach the remaining checks.
         var staged = Path.Combine(root, "staged-root");
         Directory.CreateDirectory(Path.Combine(staged, ".rsc-move-0001"));
+        Assert.True(StorageKnownLocations.Touch(layout, StorageFiles.NewId(), staged, DateTime.UtcNow));
         Assert.Contains("unfinished", StorageRedirect.Choose(layout, installId, staged, before.Root, [], NoModFolder, _ => true));
         var copy = Path.Combine(root, "copy-root");
         CopyFolder(layout.DefaultCatalogue, layout.Catalogue(copy));
+        Assert.True(StorageKnownLocations.Touch(layout, StorageFiles.NewId(), copy, DateTime.UtcNow));
         Assert.Contains("same catalogue id", StorageRedirect.Choose(layout, installId, copy, before.Root, [], NoModFolder, _ => true));
         Assert.Equal(StorageReadStatus.Absent, StorageRedirect.Read(layout, out _));
 
@@ -532,19 +585,28 @@ public sealed class StorageR6Tests : IDisposable
         Assert.Equal(200, StorageClearDownloads.Size(layout, null));
 
         // Refused: the active cache, an unknown location, the older default without the owner's confirmation, a STOP there.
-        Assert.NotNull(StorageClearDownloads.Request(layout, active, active.CatalogueId, active.Root, noOlderBuildConfirmed: true));
-        Assert.NotNull(StorageClearDownloads.Request(layout, active, old.CatalogueId, Path.Combine(root, "unknown"), noOlderBuildConfirmed: true));
+        Assert.NotNull(StorageClearDownloads.Request(layout, active, active.CatalogueId, active.Root, noOlderBuildConfirmed: true, identity!.Id));
+        Assert.NotNull(StorageClearDownloads.Request(layout, active, old.CatalogueId, Path.Combine(root, "unknown"), noOlderBuildConfirmed: true, identity!.Id));
         Assert.Equal(char.ToUpperInvariant(StorageClearDownloads.OlderBuildRefusal[0]) + StorageClearDownloads.OlderBuildRefusal[1..] + ".",
-            StorageClearDownloads.Request(layout, active, old.CatalogueId, null, noOlderBuildConfirmed: false));
+            StorageClearDownloads.Request(layout, active, old.CatalogueId, null, noOlderBuildConfirmed: false, identity!.Id));
         Assert.Null(StorageCompressionStates.Change(layout, Locks(), record => record.With(record.LocationOrNew(old.CatalogueId, null) with
         {
             Stop = new StorageStopMarker(StorageStopKind.Interrupt, old.Generation, own[^64..], [], true, "test stop", DateTime.UtcNow.Ticks),
         }), out _));
-        Assert.Contains("stopped", StorageClearDownloads.Request(layout, active, old.CatalogueId, null, noOlderBuildConfirmed: true));
+        Assert.Contains("stopped", StorageClearDownloads.Request(layout, active, old.CatalogueId, null, noOlderBuildConfirmed: true, identity!.Id));
         Assert.Null(StorageCompressionStates.Change(layout, Locks(), record => record.With(record.LocationOrNew(old.CatalogueId, null) with { Stop = null }), out _));
 
+        // Refused: a data root whose owner file names another installation, though this one used it before (2.1).
+        var takenOver = Path.Combine(root, "taken-over-root");
+        Directory.CreateDirectory(takenOver);
+        Assert.True(StorageRootAccess.TryReplaceOwner(takenOver, StorageFiles.NewId()));
+        Assert.True(StorageKnownLocations.Touch(layout, StorageFiles.NewId(), takenOver, DateTime.UtcNow));
+        var otherLocation = StorageKnownLocations.Read(layout).Single(entry => StorageLayout.SameRoot(entry.Root, takenOver));
+        Assert.Contains(StorageRootAccess.OwnedByAnother, StorageClearDownloads.Request(layout, active, otherLocation.CatalogueId, takenOver,
+            noOlderBuildConfirmed: true, identity!.Id), StringComparison.OrdinalIgnoreCase);
+
         // Recorded now; nothing is deleted until a load.
-        Assert.Null(StorageClearDownloads.Request(layout, active, old.CatalogueId, null, noOlderBuildConfirmed: true));
+        Assert.Null(StorageClearDownloads.Request(layout, active, old.CatalogueId, null, noOlderBuildConfirmed: true, identity!.Id));
         Assert.True(File.Exists(own));
 
         // A load while another process holds a slot keeps the request and every file.

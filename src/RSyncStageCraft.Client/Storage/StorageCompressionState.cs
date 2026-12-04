@@ -16,9 +16,12 @@ public enum StorageFileOperation
 /// is removed. <see cref="Open"/>: an attempt began and has not ended in a
 /// known way. <see cref="NeedsHash"/>: the file may have changed and is not
 /// yet verified. <see cref="Interrupted"/>: attempts that ended with no known
-/// outcome (a crash), kept across changes of operation.
+/// outcome (a crash), kept across changes of operation. <see cref="Store"/>:
+/// the file is the saved looks' <c>blobs/&lt;hash&gt;.blob</c>, not the
+/// download cache's file of the same hash; the two are separate entries, so
+/// recovery always acts on the copy that was changed.
 /// </summary>
-public sealed record StorageFileEntry(string Hash, StorageFileOperation Operation, bool Open, bool NeedsHash, int Interrupted);
+public sealed record StorageFileEntry(string Hash, StorageFileOperation Operation, bool Open, bool NeedsHash, int Interrupted, bool Store = false);
 
 /// <summary>r6 (design section 4.7): why work at a location stopped.</summary>
 [JsonConverter(typeof(JsonStringEnumConverter<StorageStopKind>))]
@@ -93,14 +96,24 @@ public sealed record StorageLocationState(
     public bool Is(string catalogueId, string? root) =>
         string.Equals(CatalogueId, catalogueId, StringComparison.Ordinal) && StorageLayout.SameRoot(Root, root);
 
-    public StorageFileEntry? Entry(string hash) => Entries.FirstOrDefault(entry => string.Equals(entry.Hash, hash, StringComparison.Ordinal));
+    /// <summary>The entry of one copy: the download cache's file (<paramref name="store"/> false) or the saved looks' file.</summary>
+    public StorageFileEntry? Entry(string hash, bool store = false) =>
+        Entries.FirstOrDefault(entry => entry.Store == store && string.Equals(entry.Hash, hash, StringComparison.Ordinal));
 
-    /// <summary>This location with <paramref name="entry"/> replacing the file's entry (null removes it).</summary>
-    public StorageLocationState WithEntry(string hash, StorageFileEntry? entry)
+    /// <summary>This location with <paramref name="entry"/> replacing that copy's entry (null removes it).</summary>
+    public StorageLocationState WithEntry(string hash, StorageFileEntry? entry, bool store = false)
     {
-        var rest = Entries.Where(known => !string.Equals(known.Hash, hash, StringComparison.Ordinal));
-        return this with { Entries = (entry is null ? rest : rest.Append(entry)).OrderBy(known => known.Hash, StringComparer.Ordinal).ToList() };
+        var copy = entry?.Store ?? store;
+        var rest = Entries.Where(known => !(known.Store == copy && string.Equals(known.Hash, hash, StringComparison.Ordinal)));
+        return this with { Entries = Ordered(entry is null ? rest : rest.Append(entry)) };
     }
+
+    /// <summary>This location without any entry for <paramref name="hash"/>, in either copy.</summary>
+    public StorageLocationState WithoutHash(string hash) =>
+        this with { Entries = Ordered(Entries.Where(known => !string.Equals(known.Hash, hash, StringComparison.Ordinal))) };
+
+    private static List<StorageFileEntry> Ordered(IEnumerable<StorageFileEntry> entries) =>
+        entries.OrderBy(known => known.Hash, StringComparer.Ordinal).ThenBy(known => known.Store).ToList();
 }
 
 /// <summary>
@@ -137,10 +150,15 @@ public sealed record StorageCompressionStateRecord(string Format, bool ExistingF
         while (others.Count >= MaximumLocations)
         {
             var idle = others.FirstOrDefault(known => known.Entries.Count == 0 && known.Stop is null && known.Wanted == StorageWorkMode.None && !known.CheckRequested);
+            // Then one that keeps only results or a compression wish (the worker reads the setting itself); never one with
+            // file entries, a STOP, a decompression request or a check request.
+            idle ??= others.FirstOrDefault(known => known.Entries.Count == 0 && known.Stop is null && known.Wanted != StorageWorkMode.Decompress &&
+                !known.CheckRequested);
             if (idle is null)
                 break;
             others.Remove(idle);
         }
+        // Still full: the caller's write is refused (see ChangeLocked), so the record never exceeds its bound.
         others.Add(location);
         return this with { Locations = others };
     }
@@ -155,6 +173,7 @@ public static class StorageCompressionStates
 {
     public const string Busy = "storage compression is being changed by another load or game process";
     public const string Unreadable = "the storage compression state could not be read; nothing was changed (see Settings, Storage)";
+    public const string TooMany = "too many data roots or files have unfinished stored-file work; nothing was changed (resolve a stop in Settings, Storage)";
 
     public static StorageReadStatus Read(StorageLayout layout, out StorageCompressionStateRecord? value)
     {
@@ -208,6 +227,10 @@ public static class StorageCompressionStates
             written = current;
             return null;
         }
+        // A record over its bounds would read back as unreadable and pause all work for good: refused before it is written.
+        if (next.Locations.Count > StorageCompressionStateRecord.MaximumLocations ||
+            next.Locations.Any(location => location.Entries.Count > StorageCompressionStateRecord.MaximumEntries))
+            return TooMany;
         if (!TryWrite(layout, next))
             return "the storage compression state could not be written; nothing was changed";
         written = next;
@@ -248,15 +271,23 @@ public static class StorageCompressionStates
             location.Entries is not null && location.Entries.Count <= StorageCompressionStateRecord.MaximumEntries &&
             location.Entries.All(entry => entry is not null && StorageCompressionScope.IsHash(entry.Hash) && Enum.IsDefined(entry.Operation) &&
                 entry.Interrupted is >= 0 and <= StorageBackgroundWorker.InterruptLimit) &&
-            location.Entries.Select(entry => entry.Hash).Distinct(StringComparer.Ordinal).Count() == location.Entries.Count &&
+            location.Entries.Select(entry => (entry.Hash, entry.Store)).Distinct().Count() == location.Entries.Count &&
             (location.Stop is null || Enum.IsDefined(location.Stop.Kind) && location.Stop.SavedLooks is not null &&
                 (location.Stop.Hash is null || StorageCompressionScope.IsHash(location.Stop.Hash)))) &&
         record.Locations.Select(location => (location.CatalogueId, Root: location.Root is null ? null : StorageLayout.Normalize(location.Root).ToUpperInvariant()))
             .Distinct().Count() == record.Locations.Count;
 }
 
-/// <summary>r6 (design section 4.7): one location's folder owners, keyed by catalogue id and root (never by generation).</summary>
-public sealed record StorageLocationFolders(string CatalogueId, string? Root, bool Applied, IReadOnlyList<StorageFolderEntry> Entries)
+/// <summary>
+/// r6 (design section 4.7): one location's folder owners, keyed by catalogue
+/// id and root (never by generation). <see cref="Cleared"/>: folders that were
+/// RSC's and whose attribute RSC cleared when the setting was turned off.
+/// The S2 r3 record drops such a folder; this record keeps it, so "Decompress
+/// stored files" still knows which folders' files RSC compressed. Never
+/// mirrored into the S2 r3 record.
+/// </summary>
+public sealed record StorageLocationFolders(string CatalogueId, string? Root, bool Applied, IReadOnlyList<StorageFolderEntry> Entries,
+    IReadOnlyList<string>? Cleared = null)
 {
     public bool Is(string catalogueId, string? root) =>
         string.Equals(CatalogueId, catalogueId, StringComparison.Ordinal) && StorageLayout.SameRoot(Root, root);
@@ -360,18 +391,43 @@ public static class StorageCompressionLocations
         var status = Read(layout, out var record);
         if (status == StorageReadStatus.Unreadable)
             return;
-        var entry = new StorageLocationFolders(commit.CatalogueId, commit.Root, applied!.Applied, applied.Entries);
+        var before = record?.Locations.FirstOrDefault(location => location.Is(commit.CatalogueId, commit.Root));
+        var entry = new StorageLocationFolders(commit.CatalogueId, commit.Root, applied!.Applied, applied.Entries, Cleared(before, applied.Entries));
         if (!Save(layout, record ?? StorageCompressionLocationsRecord.Empty, entry, applied))
             notes.Add("The per-location folder record could not be updated; the next application records it again.");
     }
 
-    /// <summary>The folders RSC owns at a location (for "Decompress stored files" and the worker's scope).</summary>
-    public static IReadOnlyList<string> RscFolders(StorageLayout layout, string catalogueId, string? root)
+    /// <summary>
+    /// The folders RSC owns at a location. For compression (the default): RSC's
+    /// folders whose attribute is set. For <paramref name="decompression"/>
+    /// and recovery: also the folders RSC set and later cleared, since their
+    /// files may still be compressed; never a folder any record names as the
+    /// user's or uncertain.
+    /// </summary>
+    public static IReadOnlyList<string> RscFolders(StorageLayout layout, string catalogueId, string? root, bool decompression = false)
     {
         if (Read(layout, out var record) != StorageReadStatus.Read)
             return [];
-        return record!.Locations.FirstOrDefault(location => location.Is(catalogueId, root))?.Entries
-            .Where(entry => entry.Owner == StorageFolderOwner.Rsc && entry.State == StorageFolderState.Set).Select(entry => entry.Name).ToList() ?? [];
+        if (record!.Locations.FirstOrDefault(location => location.Is(catalogueId, root)) is not { } location)
+            return [];
+        var set = location.Entries.Where(entry => entry.Owner == StorageFolderOwner.Rsc && entry.State == StorageFolderState.Set).Select(entry => entry.Name);
+        if (!decompression)
+            return set.ToList();
+        var named = location.Entries.Select(entry => entry.Name).ToHashSet(StringComparer.Ordinal);
+        return set.Concat((location.Cleared ?? []).Where(name => !named.Contains(name))).Distinct(StringComparer.Ordinal).ToList();
+    }
+
+    /// <summary>
+    /// The cleared folders after an application: those cleared before and not
+    /// named now, plus RSC's folders that the application dropped (it cleared
+    /// them). A folder named again (set again, or recorded as another owner's) leaves the list.
+    /// </summary>
+    private static List<string> Cleared(StorageLocationFolders? before, IReadOnlyList<StorageFolderEntry> now)
+    {
+        var named = now.Select(entry => entry.Name).ToHashSet(StringComparer.Ordinal);
+        var dropped = (before?.Entries ?? []).Where(entry => entry.Owner == StorageFolderOwner.Rsc && !named.Contains(entry.Name)).Select(entry => entry.Name);
+        return (before?.Cleared ?? []).Concat(dropped).Where(name => !named.Contains(name)).Distinct(StringComparer.Ordinal)
+            .OrderBy(name => name, StringComparer.Ordinal).ToList();
     }
 
     /// <summary>
@@ -417,7 +473,11 @@ public static class StorageCompressionLocations
                 return false;
             others.Remove(unused);
         }
-        others.Add(entry with { Entries = entry.Entries.OrderBy(known => known.Name, StringComparer.Ordinal).ToList() });
+        others.Add(entry with
+        {
+            Entries = entry.Entries.OrderBy(known => known.Name, StringComparer.Ordinal).ToList(),
+            Cleared = (entry.Cleared ?? []).OrderBy(name => name, StringComparer.Ordinal).ToList(),
+        });
         var next = new StorageCompressionLocationsRecord(StorageCompressionLocationsRecord.CurrentFormat, others, mirror);
         try
         {
@@ -441,7 +501,8 @@ public static class StorageCompressionLocations
         left.Entries.OrderBy(entry => entry.Name, StringComparer.Ordinal).SequenceEqual(right.Entries.OrderBy(entry => entry.Name, StringComparer.Ordinal));
 
     private static bool SameLocation(StorageLocationFolders left, StorageLocationFolders right) =>
-        left.Is(right.CatalogueId, right.Root) && left.Applied == right.Applied && left.Entries.SequenceEqual(right.Entries);
+        left.Is(right.CatalogueId, right.Root) && left.Applied == right.Applied && left.Entries.SequenceEqual(right.Entries) &&
+        (left.Cleared ?? []).SequenceEqual(right.Cleared ?? []);
 
     private static bool Valid(StorageCompressionLocationsRecord record) =>
         record.Format == StorageCompressionLocationsRecord.CurrentFormat && record.Locations is not null &&
@@ -450,5 +511,6 @@ public static class StorageCompressionLocations
             (location.Root is null || StorageDestination.Normalize(location.Root, out _) is not null) && location.Entries is not null &&
             location.Entries.All(entry => entry is not null && StorageCompressionFolders.IsName(entry.Name) && Enum.IsDefined(entry.Owner) &&
                 Enum.IsDefined(entry.State)) &&
-            location.Entries.Select(entry => entry.Name).Distinct(StringComparer.Ordinal).Count() == location.Entries.Count);
+            location.Entries.Select(entry => entry.Name).Distinct(StringComparer.Ordinal).Count() == location.Entries.Count &&
+            (location.Cleared ?? []).All(name => StorageCompressionFolders.IsName(name)));
 }

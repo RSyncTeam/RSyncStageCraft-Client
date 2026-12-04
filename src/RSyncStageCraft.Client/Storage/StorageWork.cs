@@ -70,7 +70,7 @@ public static class StorageWork
     public static string? RequestDecompression(StorageLayout layout, IStorageLocks locks, StorageCommitRecord commit)
     {
         ArgumentNullException.ThrowIfNull(commit);
-        if (StorageCompressionLocations.RscFolders(layout, commit.CatalogueId, commit.Root).Count == 0)
+        if (StorageCompressionLocations.RscFolders(layout, commit.CatalogueId, commit.Root, decompression: true).Count == 0)
             return "RSC's records name none of the folders at this data root as RSC's; there is nothing it may decompress";
         return ChangeLocation(layout, locks, commit, location => location.Stop is not null
             ? null
@@ -102,7 +102,7 @@ public static class StorageWork
     /// </summary>
     public static string? ResetInterrupt(StorageLayout layout, IStorageLocks locks, StorageCommitRecord commit) =>
         ChangeLocation(layout, locks, commit, location => location.Stop is { Kind: StorageStopKind.Interrupt, Hash: { } hash }
-            ? location.WithEntry(hash, null) with { Stop = null }
+            ? location.WithoutHash(hash) with { Stop = null }
             : null, location => location.Stop is { Kind: StorageStopKind.Interrupt } ? null : "no file interrupts the work here");
 
     /// <summary>
@@ -117,7 +117,7 @@ public static class StorageWork
                 return null;
             var store = Path.Combine(layout.Catalogue(commit.Root), StorageCompressionScope.StoreBlobs, hash + StorageCompressionScope.StoreBlobExtension);
             var cache = Path.Combine(layout.Cache(commit.Root), StorageCompressionScope.CacheFormat, StorageCompressionScope.CacheBlobs, hash[..2], hash);
-            return File.Exists(store) || File.Exists(cache) ? null : location.WithEntry(hash, null) with { Stop = null };
+            return File.Exists(store) || File.Exists(cache) ? null : location.WithoutHash(hash) with { Stop = null };
         }, null);
 
     /// <summary>The STOP's saved looks as the store lists them now (label and short id), for "Remove these saved looks".</summary>

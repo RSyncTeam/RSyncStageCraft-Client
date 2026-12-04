@@ -135,11 +135,12 @@ public sealed record StorageStartupContext(
 /// lock, or the load is unavailable.
 /// </param>
 /// <param name="RedirectPending">r6: a pending redirect differs from the active location; it commits only under the exclusive lock.</param>
+/// <param name="ClearPending">r6 (5.1): a "Clear old downloads" request is present; it runs only under the exclusive lock and the record lock.</param>
 public sealed record StorageInspection(bool JournalPresent, bool MovePending, bool PassPending, bool FirstRecordPending = false,
-    bool IdentityPending = false, bool RedirectPending = false)
+    bool IdentityPending = false, bool RedirectPending = false, bool ClearPending = false)
 {
     /// <summary>Exclusive is chosen from what is present, never from what would start.</summary>
-    public bool NeedsExclusive => JournalPresent || MovePending || PassPending || FirstRecordPending || IdentityPending || RedirectPending;
+    public bool NeedsExclusive => JournalPresent || MovePending || PassPending || FirstRecordPending || IdentityPending || RedirectPending || ClearPending;
 
     /// <summary>S2 r1: what present needs the exclusive lock or nothing (a move journal, a first record; r6: a fresh install id).</summary>
     public bool ExclusiveOrNothing => JournalPresent || FirstRecordPending || IdentityPending;
@@ -244,7 +245,7 @@ public static class StorageStartupResolver
         StorageLockHold? hold = null;
         try
         {
-            if (first.MovePending || first.PassPending)
+            if (first.MovePending || first.PassPending || first.ClearPending)
             {
                 recordLock = context.Locks.TryRecord();
                 if (recordLock is null)
@@ -372,7 +373,9 @@ public static class StorageStartupResolver
         // r6: a copied or moved settings folder, and a pending redirect.
         var identity = context.Roots is { } roots && StorageIdentity.NeedsExclusive(layout, roots);
         var redirect = context.Roots is not null && StorageRedirect.Differs(layout);
-        return new StorageInspection(journal, move, pass, firstRecord, identity, redirect);
+        // r6 (5.1): any request file, readable or not (an unreadable one is removed under the lock).
+        var clear = context.Roots is not null && (File.Exists(layout.ClearDownloadsPath) || Directory.Exists(layout.ClearDownloadsPath));
+        return new StorageInspection(journal, move, pass, firstRecord, identity, redirect, clear);
     }
 
     /// <summary>
@@ -474,6 +477,11 @@ public static class StorageStartupResolver
         {
             rootUse?.Hold?.Dispose();
             throw;
+        }
+        if (result.Kind == StorageStartupKind.MoveStarting)
+        {
+            // r6 (2.1): a migration keeps the source root's hold; the move worker owns it until it has wholly exited.
+            return result with { RootHold = rootUse?.Hold, InstallId = installId };
         }
         if (result.Kind != StorageStartupKind.Ready)
         {

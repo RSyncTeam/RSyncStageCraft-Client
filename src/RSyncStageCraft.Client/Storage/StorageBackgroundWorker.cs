@@ -68,10 +68,13 @@ public sealed class StorageBackgroundWorker
     private static readonly TimeSpan PausedPoll = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan BlockedPoll = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan IdlePoll = TimeSpan.FromSeconds(30);
+    private const int WriteAttempts = 5;
+    private static readonly TimeSpan WriteRetry = TimeSpan.FromMilliseconds(100);
 
     private readonly StorageWorkerContext context;
     private readonly string workerId = StorageFiles.NewId();
     private readonly Dictionary<string, DateTime> busyUntil = new(StringComparer.Ordinal);
+    private readonly List<Func<StorageLocationState, StorageLocationState?>> unwritten = [];
     private Round? round;
     private CheckRound? check;
     private int started;
@@ -140,6 +143,12 @@ public sealed class StorageBackgroundWorker
             progress = "Stored-file work is paused: " + blocked + ".";
             return BlockedPoll;
         }
+        // An outcome that could not be recorded is written before anything else, so no finished attempt is ever counted as interrupted.
+        if (Flush() is { } unrecorded)
+        {
+            progress = "Stored-file work is paused: " + unrecorded + ".";
+            return BlockedPoll;
+        }
         if (StorageCompressionStates.Current(layout) is not { } record)
         {
             progress = "Stored-file work is paused: " + StorageCompressionStates.Unreadable + ".";
@@ -153,7 +162,7 @@ public sealed class StorageBackgroundWorker
         {
             if (location.Stop is not null)
                 return Stopped(location);
-            Change(state => state.WithEntry(stale.Hash, Cancelled(stale)));
+            Record(state => state.WithEntry(stale.Hash, Cancelled(stale), stale.Store));
             return TimeSpan.Zero;
         }
         // "Check stored files" runs with a STOP raised (it skips an interrupt STOP's file); nothing else does.
@@ -161,16 +170,22 @@ public sealed class StorageBackgroundWorker
             return CheckStep(location);
         if (location.Stop is not null)
             return Stopped(location);
-        // Recovery first: an entry open or needing a hash, whatever the setting (4.3).
-        var recovering = location.Entries.FirstOrDefault(entry => entry.Open || entry.NeedsHash);
-        if (recovering is null && wanted == StorageFileOperation.None)
+        // Recovery first: an entry open or needing a hash, whatever the setting (4.3). A held file's entry waits; the others go on.
+        var open = location.Entries.Where(entry => entry.Open || entry.NeedsHash).ToList();
+        var recovering = open.FirstOrDefault(entry => !context.IsHeld(entry.Hash));
+        if (recovering is not null)
+            return WithFile(recovering.Hash, () => Attempt(location, recovering.Hash, recovering.Store, PathOf(recovering.Hash, recovering.Store), wanted, null));
+        if (open.Count != 0)
+        {
+            progress = "Stored-file work is waiting: a file it must finish checking is in use by a drawn appearance.";
+            return PausedPoll;
+        }
+        if (wanted == StorageFileOperation.None)
         {
             round = null;
             progress = location.LastResult?.Text;
             return IdlePoll;
         }
-        if (recovering is not null)
-            return WithFile(recovering.Hash, () => Attempt(location, recovering.Hash, PathOf(recovering.Hash), wanted, null));
         return RoundStep(location, wanted);
     }
 
@@ -214,11 +229,11 @@ public sealed class StorageBackgroundWorker
             IReadOnlyList<StorageCompressionFile> files;
             try
             {
-                files = InScope(StorageCompressionScope.List(context.Layout, context.Commit.Root).Files);
+                files = InScope(StorageCompressionScope.List(context.Layout, context.Commit.Root).Files, wanted == StorageFileOperation.Decompress);
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
-                RaiseStop(StorageStopKind.Listing, null,
+                RaiseStop(StorageStopKind.Listing, null, false,
                     $"STOP: the stored files could not be listed ({exception.GetType().Name}). Nothing was changed. Run \"Check stored files\" once the folders are readable.");
                 return TimeSpan.Zero;
             }
@@ -241,7 +256,7 @@ public sealed class StorageBackgroundWorker
             }
             progress = Status(wanted, round, location);
             var counting = round;
-            return WithFile(file.Hash, () => Attempt(location, file.Hash, file.Path, wanted, counting));
+            return WithFile(file.Hash, () => Attempt(location, file.Hash, IsStore(file.Path), file.Path, wanted, counting));
         }
         // Every file reached: one result write, then idle until something changes. Busy files are tried again after their wait.
         var text = round.Busy == 0
@@ -251,20 +266,24 @@ public sealed class StorageBackgroundWorker
         var finished = round;
         round = null;
         if (finished.Files.Count > 0 || location.LastResult is null)
-            Change(state => state with { LastResult = result });
+            Record(state => state with { LastResult = result });
         progress = text;
         if (wanted == StorageFileOperation.Decompress && finished.Busy == 0)
         {
             // 4.4: decompression ends when every file is done; the request is withdrawn so nothing more runs.
-            Change(state => state.Wanted == StorageWorkMode.Decompress ? state with { Wanted = StorageWorkMode.None } : null);
+            Record(state => state.Wanted == StorageWorkMode.Decompress ? state with { Wanted = StorageWorkMode.None } : null);
         }
         return finished.Busy == 0 ? IdlePoll : BusyRetry;
     }
 
-    /// <summary>Files in RSC's own folders only (4.1): never one in a user's, uncertain or unrecorded folder.</summary>
-    private IReadOnlyList<StorageCompressionFile> InScope(IReadOnlyList<StorageCompressionFile> files)
+    /// <summary>
+    /// Files in RSC's own folders only (4.1): never one in a user's, uncertain
+    /// or unrecorded folder. <paramref name="decompression"/> (and recovery)
+    /// also covers RSC's folders that were cleared when the setting was turned off.
+    /// </summary>
+    private IReadOnlyList<StorageCompressionFile> InScope(IReadOnlyList<StorageCompressionFile> files, bool decompression)
     {
-        var owned = StorageCompressionLocations.RscFolders(context.Layout, context.Commit.CatalogueId, context.Commit.Root).ToHashSet(StringComparer.Ordinal);
+        var owned = StorageCompressionLocations.RscFolders(context.Layout, context.Commit.CatalogueId, context.Commit.Root, decompression).ToHashSet(StringComparer.Ordinal);
         return files.Where(file => FolderName(file.Path) is { } name && owned.Contains(name)).ToList();
     }
 
@@ -284,14 +303,15 @@ public sealed class StorageBackgroundWorker
             : null;
     }
 
-    /// <summary>The path a hash names at this location: the store's file if present, otherwise the cache's.</summary>
-    private string PathOf(string hash)
-    {
-        var store = Path.Combine(context.Layout.Catalogue(context.Commit.Root), StorageCompressionScope.StoreBlobs, hash + StorageCompressionScope.StoreBlobExtension);
-        if (File.Exists(store))
-            return store;
-        return Path.Combine(context.Layout.Cache(context.Commit.Root), StorageCompressionScope.CacheFormat, StorageCompressionScope.CacheBlobs, hash[..2], hash);
-    }
+    /// <summary>The path of one copy of a hash at this location: the saved looks' file (<paramref name="store"/>) or the download cache's.</summary>
+    private string PathOf(string hash, bool store) => store
+        ? Path.Combine(context.Layout.Catalogue(context.Commit.Root), StorageCompressionScope.StoreBlobs, hash + StorageCompressionScope.StoreBlobExtension)
+        : Path.Combine(context.Layout.Cache(context.Commit.Root), StorageCompressionScope.CacheFormat, StorageCompressionScope.CacheBlobs, hash[..2], hash);
+
+    /// <summary>True when a scope file is the saved looks' copy rather than the download cache's.</summary>
+    private bool IsStore(string path) =>
+        string.Equals(Path.GetDirectoryName(path), StorageCompressionFolders.PathOf(context.Layout, context.Commit.Root, StorageCompressionFolders.CatalogueBlobs),
+            StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// The gate, the maintenance byte and the slot check around one file
@@ -328,6 +348,13 @@ public sealed class StorageBackgroundWorker
             progress = "Stored-file work is paused while appearances are in use.";
             return PausedPoll;
         }
+        // Checked again now that no foreground step can start: a lease taken in between is respected.
+        if (context.IsHeld(hash))
+        {
+            busyUntil[hash] = context.UtcNow() + BusyRetry;
+            progress = "Stored-file work is waiting: a file it needs is in use by a drawn appearance.";
+            return PausedPoll;
+        }
         return work();
     }
 
@@ -337,10 +364,10 @@ public sealed class StorageBackgroundWorker
     /// belongs to (null for a recovery): there, a file with no entry is first
     /// probed read-only and skipped if already in the wanted state.
     /// </summary>
-    private TimeSpan Attempt(StorageLocationState seen, string hash, string path, StorageFileOperation wanted, Round? counting)
+    private TimeSpan Attempt(StorageLocationState seen, string hash, bool store, string path, StorageFileOperation wanted, Round? counting)
     {
         var compression = context.Compression;
-        var known = seen.Entry(hash);
+        var known = seen.Entry(hash, store);
         if (counting is not null && known is null)
         {
             // Step 1: a read-only probe; a file already in the wanted state is skipped without a write handle.
@@ -365,14 +392,21 @@ public sealed class StorageBackgroundWorker
         // Step 2: begin the attempt. If the entry was left open, that attempt was interrupted: it is counted first.
         StorageFileEntry? begun = null;
         var stopped = false;
+        var gone = false;
         var refusal = Change(state =>
         {
             if (state.Stop is not null)
                 return null;
-            var entry = state.Entry(hash);
+            var entry = state.Entry(hash, store);
             var interrupted = entry is { Open: true } ? entry.Interrupted + 1 : entry?.Interrupted ?? 0;
             var operation = wanted != StorageFileOperation.None ? wanted : entry?.Operation ?? StorageFileOperation.None;
-            begun = new StorageFileEntry(hash, operation, true, entry?.NeedsHash ?? false, Math.Min(interrupted, InterruptLimit));
+            begun = new StorageFileEntry(hash, operation, true, entry?.NeedsHash ?? false, Math.Min(interrupted, InterruptLimit), store);
+            if (!File.Exists(path))
+            {
+                // Rows 16 and 16a: a file that is gone is removed with its crash history; never an interrupt STOP, whatever its count.
+                gone = true;
+                return entry is null ? null : state.WithEntry(hash, null, store);
+            }
             if (interrupted >= InterruptLimit)
             {
                 // Rows 8 and 14: the interrupt STOP instead of the fourth attempt; the file is not opened or hashed.
@@ -389,15 +423,20 @@ public sealed class StorageBackgroundWorker
             progress = "Stored-file work is paused: " + refusal + ".";
             return BlockedPoll;
         }
+        if (gone)
+        {
+            counting?.Skip();
+            return TimeSpan.Zero;
+        }
         if (stopped || begun is null)
             return TimeSpan.Zero;
         var recovering = known is not null && (known.Open || known.NeedsHash);
         Checkpoint?.Invoke("begun", hash);
 
-        // Rows 16 and 16a: a file that is gone is removed with its crash history, after the attempt was counted. Never an interrupt STOP.
+        // A file that went between the begin and the open: removed as in row 16.
         if (!File.Exists(path))
         {
-            Change(state => state.WithEntry(hash, null));
+            Record(state => state.WithEntry(hash, null, store));
             counting?.Skip();
             return TimeSpan.Zero;
         }
@@ -407,7 +446,7 @@ public sealed class StorageBackgroundWorker
         if (state0 != CompressionOpen.Opened || handle is null)
         {
             handle?.Dispose();
-            EndOrderly(hash, needsHash: begun.NeedsHash);
+            EndOrderly(hash, store, needsHash: begun.NeedsHash);
             if (state0 == CompressionOpen.Busy)
                 return Busy(hash, counting);
             counting?.Skip();
@@ -426,16 +465,19 @@ public sealed class StorageBackgroundWorker
                 if (!string.Equals(recovered, hash, StringComparison.Ordinal))
                 {
                     // Rows 10 and 13.
-                    RaiseStop(StorageStopKind.Hash, hash, recovered is null
+                    RaiseStop(StorageStopKind.Hash, hash, store, recovered is null
                         ? $"STOP: stored file {Short(hash)} could not be read back on recovery. It was kept as found; nothing more was changed."
                         : $"STOP: stored file {Short(hash)} does not match its hash on recovery. It was kept as found, not deleted, rewritten or decompressed.",
                         entry => entry with { Open = false, NeedsHash = true });
                     return TimeSpan.Zero;
                 }
-                if (begun.Operation == StorageFileOperation.None || begun.Operation != wanted)
+                // 4.1: a folder that is no longer RSC's (recorded as the user's, uncertain, or not recorded) is verified only, never changed.
+                var owned = InScope([new StorageCompressionFile(path, hash, 0)], decompression: true).Count == 1;
+                if (begun.Operation == StorageFileOperation.None || begun.Operation != wanted || !owned)
                 {
                     // Rows 12 and 15a: verified, and no longer requested: cancelled.
-                    Change(state => state.WithEntry(hash, Cancelled(begun with { NeedsHash = false })));
+                    var cancelled = begun with { NeedsHash = false };
+                    Record(state => state.WithEntry(hash, Cancelled(cancelled), store));
                     return TimeSpan.Zero;
                 }
                 // Row 11: continues at step 3 with the entry still open; the count is unchanged.
@@ -460,7 +502,8 @@ public sealed class StorageBackgroundWorker
                     var free = context.FreeBytes(Path.GetDirectoryName(path)!);
                     if (free is null || free.Value < growth + margin)
                     {
-                        EndOrderly(hash, needsHash: false);
+                        EndOrderly(hash, store, needsHash: false);
+                        Busy(hash, counting);
                         progress = "Decompression is paused: not enough free space. It continues at a later idle moment.";
                         return BusyRetry;
                     }
@@ -472,8 +515,8 @@ public sealed class StorageBackgroundWorker
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                 {
-                    EndOrderly(hash, needsHash: false);
-                    RaiseStop(StorageStopKind.Hash, hash, $"STOP: stored file {Short(hash)}'s time could not be read ({exception.GetType().Name}). It was kept as found.");
+                    EndOrderly(hash, store, needsHash: false);
+                    RaiseStop(StorageStopKind.Hash, hash, store, $"STOP: stored file {Short(hash)}'s time could not be read ({exception.GetType().Name}). It was kept as found.");
                     return TimeSpan.Zero;
                 }
                 // Step 4.
@@ -482,7 +525,8 @@ public sealed class StorageBackgroundWorker
                 if (call == CompressionCall.DiskFull)
                 {
                     // Row 3a: an orderly end after the change began; the file is hashed before the next change.
-                    EndOrderly(hash, needsHash: true);
+                    EndOrderly(hash, store, needsHash: true);
+                    Busy(hash, counting);
                     progress = "Stored-file work is paused: the disk is full. It continues at a later idle moment.";
                     return BusyRetry;
                 }
@@ -490,7 +534,7 @@ public sealed class StorageBackgroundWorker
                 Checkpoint?.Invoke("hashed", hash);
                 if (after is null || !string.Equals(after, hash, StringComparison.Ordinal))
                 {
-                    RaiseStop(StorageStopKind.Hash, hash, after is null
+                    RaiseStop(StorageStopKind.Hash, hash, store, after is null
                         ? $"STOP: stored file {Short(hash)} could not be read back after the change. It was kept as found; nothing more was changed."
                         : $"STOP: stored file {Short(hash)} does not match its hash after the change. It was kept as found, not deleted, rewritten or decompressed.",
                         entry => entry with { Open = false, NeedsHash = true });
@@ -506,14 +550,14 @@ public sealed class StorageBackgroundWorker
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                 {
-                    RaiseStop(StorageStopKind.Hash, hash, $"STOP: stored file {Short(hash)}'s time or size could not be read ({exception.GetType().Name}). It was kept as found.",
+                    RaiseStop(StorageStopKind.Hash, hash, store, $"STOP: stored file {Short(hash)}'s time or size could not be read ({exception.GetType().Name}). It was kept as found.",
                         entry => entry with { Open = false, NeedsHash = true });
                     return TimeSpan.Zero;
                 }
                 if (call == CompressionCall.Failed)
                 {
                     // Its state could not be set; it verified unchanged. Retried later, like a busy file.
-                    EndOrderly(hash, needsHash: false);
+                    EndOrderly(hash, store, needsHash: false);
                     return Busy(hash, counting);
                 }
                 changed = true;
@@ -521,7 +565,7 @@ public sealed class StorageBackgroundWorker
         }
         Checkpoint?.Invoke("closed", hash);
         // Step 5 (row 2): complete and verified; the entry is removed.
-        Change(state => state.WithEntry(hash, null));
+        Record(state => state.WithEntry(hash, null, store));
         busyUntil.Remove(hash);
         counting?.Completed(changed, length, fileOnDisk ?? length);
         return TimeSpan.Zero;
@@ -540,7 +584,7 @@ public sealed class StorageBackgroundWorker
             {
                 // The check itself could not list the files: it ends, and any STOP stays.
                 var failed = $"The check could not list the stored files ({exception.GetType().Name}); nothing was changed.";
-                Change(state => state with { CheckRequested = false, LastCheck = new StorageWorkResult(0, 0, 0, 0, 0, 0, context.UtcNow().Ticks, failed) });
+                Record(state => state with { CheckRequested = false, LastCheck = new StorageWorkResult(0, 0, 0, 0, 0, 0, context.UtcNow().Ticks, failed) });
                 progress = failed;
                 return TimeSpan.Zero;
             }
@@ -588,7 +632,8 @@ public sealed class StorageBackgroundWorker
         {
             var first = finished.Mismatched[0];
             text = $"The check found {finished.Mismatched.Count} file(s) that do not match their hash; they were kept as found.";
-            RaiseStop(StorageStopKind.Hash, first,
+            // An interrupt STOP already raised is kept (its D-E choice stays offered); the check's result is recorded with it.
+            RaiseStop(StorageStopKind.Hash, first, false,
                 $"STOP: stored file {Short(first)} does not match its hash (found by \"Check stored files\"). It was kept as found, not deleted or rewritten.",
                 null, state => state with { CheckRequested = false, LastCheck = new StorageWorkResult(finished.Files.Count, 0, finished.Matched, finished.Skipped,
                     finished.Logical, finished.OnDisk, now, text) });
@@ -598,12 +643,11 @@ public sealed class StorageBackgroundWorker
             text = finished.Skipped == 0
                 ? $"Every stored file matched its hash ({finished.Matched} file(s))."
                 : $"{finished.Matched} file(s) matched their hash; {finished.Skipped} in use or skipped were not read.";
-            Change(state =>
+            Record(state =>
             {
                 var result = new StorageWorkResult(finished.Files.Count, 0, finished.Matched, finished.Skipped, finished.Logical, finished.OnDisk, now, text);
-                // A hash or listing STOP is cleared by a check that finds every file matching; an interrupt STOP never is.
-                var clear = state.Stop is { Kind: not StorageStopKind.Interrupt } stop &&
-                    (finished.Skipped == 0 || stop.Hash is { } stopped && finished.Files.All(file => file.Hash != stopped));
+                // 4.7: a hash or listing STOP is cleared only by a check that read every file and found each matching; an interrupt STOP never is.
+                var clear = state.Stop is { Kind: not StorageStopKind.Interrupt } && finished.Skipped == 0;
                 return state with { CheckRequested = false, LastCheck = result, Stop = clear ? null : state.Stop };
             });
         }
@@ -619,21 +663,22 @@ public sealed class StorageBackgroundWorker
     }
 
     /// <summary>Rows 3 and 3a: an orderly end; the count is unchanged.</summary>
-    private void EndOrderly(string hash, bool needsHash) =>
-        Change(state => state.Entry(hash) is { } entry ? state.WithEntry(hash, entry with { Open = false, NeedsHash = entry.NeedsHash || needsHash }) : null);
+    private void EndOrderly(string hash, bool store, bool needsHash) =>
+        Record(state => state.Entry(hash, store) is { } entry ? state.WithEntry(hash, entry with { Open = false, NeedsHash = entry.NeedsHash || needsHash }) : null);
 
     /// <summary>Cancelling: operation none and not open; removed when it has no crash history.</summary>
     private static StorageFileEntry? Cancelled(StorageFileEntry entry) =>
         entry.Interrupted == 0 ? null : entry with { Operation = StorageFileOperation.None, Open = false };
 
-    private void RaiseStop(StorageStopKind kind, string? hash, string text, Func<StorageFileEntry, StorageFileEntry>? entryChange = null,
+    private void RaiseStop(StorageStopKind kind, string? hash, bool store, string text, Func<StorageFileEntry, StorageFileEntry>? entryChange = null,
         Func<StorageLocationState, StorageLocationState>? also = null)
     {
         var stop = Stop(kind, hash, text);
-        Change(state =>
+        Record(state =>
         {
-            var next = state with { Stop = stop };
-            if (hash is not null && entryChange is not null && next.Entry(hash) is { } entry)
+            // An interrupt STOP is never replaced by another STOP: it is cleared only by D-E or the owner's reset.
+            var next = state.Stop is { Kind: StorageStopKind.Interrupt } ? state : state with { Stop = stop };
+            if (hash is not null && entryChange is not null && next.Entry(hash, store) is { } entry)
                 next = next.WithEntry(hash, entryChange(entry));
             return also is null ? next : also(next);
         });
@@ -660,16 +705,53 @@ public sealed class StorageBackgroundWorker
         return new StorageStopMarker(kind, context.Commit.Generation, hash, looks, inCache, text, context.UtcNow().Ticks);
     }
 
-    /// <summary>One change to this location's state, under the record lock for that write only. Null when written (or nothing to write).</summary>
+    /// <summary>
+    /// One change to this location's state, under the record lock for that
+    /// write only, tried a few times while the lock is busy. Null when written
+    /// (or nothing to write). Used for a start, which writes nothing when it
+    /// cannot be recorded (row 17).
+    /// </summary>
     private string? Change(Func<StorageLocationState, StorageLocationState?> change)
     {
         var commit = context.Commit;
-        return StorageCompressionStates.Change(context.Layout, context.Locks, record =>
+        string? failure = null;
+        for (var attempt = 0; attempt < WriteAttempts; attempt++)
         {
-            var location = record.LocationOrNew(commit.CatalogueId, commit.Root);
-            var next = change(location);
-            return next is null ? null : record.With(next);
-        }, out _);
+            if (attempt > 0)
+                Thread.Sleep(WriteRetry);
+            failure = StorageCompressionStates.Change(context.Layout, context.Locks, record =>
+            {
+                var location = record.LocationOrNew(commit.CatalogueId, commit.Root);
+                var next = change(location);
+                return next is null ? null : record.With(next);
+            }, out _);
+            if (failure != StorageCompressionStates.Busy)
+                break;
+        }
+        return failure;
+    }
+
+    /// <summary>
+    /// An outcome that must not be lost (an end, a completion, a STOP, a
+    /// result): written as <see cref="Change"/>, and when it still cannot be
+    /// written, kept in order and written before this worker does anything else.
+    /// </summary>
+    private void Record(Func<StorageLocationState, StorageLocationState?> change)
+    {
+        if (unwritten.Count != 0 || Change(change) is not null)
+            unwritten.Add(change);
+    }
+
+    /// <summary>Writes the outcomes kept by <see cref="Record"/>, oldest first. Null when none remains.</summary>
+    private string? Flush()
+    {
+        while (unwritten.Count != 0)
+        {
+            if (Change(unwritten[0]) is { } failure)
+                return failure;
+            unwritten.RemoveAt(0);
+        }
+        return null;
     }
 
     private string Status(StorageFileOperation wanted, Round current, StorageLocationState location)
