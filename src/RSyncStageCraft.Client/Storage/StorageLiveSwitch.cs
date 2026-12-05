@@ -6,7 +6,13 @@ namespace RSyncStageCraft.Core.Storage;
 /// <param name="Mode">The root's mode in force (recorded before anything was created there).</param>
 /// <param name="Hold">The target's shared root hold; the caller owns it.</param>
 /// <param name="Owned">This installation owns the target.</param>
-public sealed record StorageSwitchTarget(string Root, string CatalogueId, StorageRootMode Mode, StorageLockHold Hold, bool Owned);
+/// <param name="FreshId">
+/// A separate copy (D-J): <paramref name="CatalogueId"/> is new and not
+/// written yet. <see cref="StorageLiveSwitch.Commit"/> writes it under the
+/// record lock, just before the records, so a switch refused before its commit
+/// leaves the copy's files as they were.
+/// </param>
+public sealed record StorageSwitchTarget(string Root, string CatalogueId, StorageRootMode Mode, StorageLockHold Hold, bool Owned, bool FreshId = false);
 
 /// <summary>
 /// Live data root (design r6, sections 2, 4, 7 and 8): the record steps of
@@ -121,11 +127,8 @@ public static class StorageLiveSwitch
                     id = found!;
                     break;
                 case StorageReadStatus.Read:
-                    // D-J, confirmed: the one file RSC writes in a hand copy.
-                    id = StorageFiles.NewId();
-                    StorageFiles.WriteText(Path.Combine(catalogue, StorageLayout.CatalogueIdFile), id);
-                    notes.Add("The saved looks there were given a new catalogue id, as a separate copy.");
-                    break;
+                    // D-J, confirmed: the one file RSC writes in a hand copy, written only at the commit (FreshId).
+                    return new StorageSwitchTarget(full, StorageFiles.NewId(), recorded, hold, Owned: true, FreshId: true);
                 case StorageReadStatus.Absent:
                     id = StorageFiles.NewId();
                     StorageFiles.WriteText(Path.Combine(catalogue, StorageLayout.CatalogueIdFile), id);
@@ -158,11 +161,13 @@ public static class StorageLiveSwitch
     /// (the leaving catalogue's kept by catalogue, then <c>storage-history.json</c>
     /// describing the new one); and last the location record at the next
     /// generation, which decides. A pending "Clear old downloads" for the new
-    /// root is withdrawn. Returns the new commit, or null with the reason (no
-    /// write was made when the re-read differed).
+    /// root is withdrawn. With <paramref name="writeFreshId"/> (a separate copy)
+    /// the copy's fresh catalogue id is written first, after the re-read.
+    /// Returns the new commit, or null with the reason (no write was made when
+    /// the re-read differed).
     /// </summary>
     public static StorageCommitRecord? Commit(StorageLayout layout, StorageCommitRecord active, string root, string catalogueId, DateTime utcNow,
-        List<string> notes, out string? refusal)
+        List<string> notes, out string? refusal, bool writeFreshId = false)
     {
         ArgumentNullException.ThrowIfNull(layout);
         ArgumentNullException.ThrowIfNull(active);
@@ -174,6 +179,21 @@ public static class StorageLiveSwitch
             return null;
         }
         var next = new StorageCommitRecord(StorageCommitRecord.CurrentFormat, active.Generation + 1, root, catalogueId);
+        if (writeFreshId)
+        {
+            // D-J, a separate copy: its fresh catalogue id, the one file RSC writes in a hand copy, written first; if it cannot be
+            // written, no record is.
+            try
+            {
+                StorageFiles.WriteText(Path.Combine(layout.Catalogue(root), StorageLayout.CatalogueIdFile), catalogueId);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                refusal = $"the separate copy's catalogue id could not be written ({exception.GetType().Name})";
+                return null;
+            }
+            notes.Add("The saved looks there were given a new catalogue id, as a separate copy.");
+        }
         try
         {
             // 5.1: the locations list, both roots touched.

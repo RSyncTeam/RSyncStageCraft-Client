@@ -1039,6 +1039,9 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
                 storage = await EnterStorageAsync(cancellationToken).ConfigureAwait(false);
                 if (storage is null)
                     refusal = StorageUnavailable;
+                else if (storage.Session?.JournalRefusal is { } sessionRefusal)
+                    // Live data root: the refusal of the session captured now (a switch may have committed while this waited).
+                    refusal = sessionRefusal;
                 else
                     // TP: the sink holds this pipeline instance, never the object id.
                     (ready, refusal) = await ports.PrepareAsync(target, storage.Session, read, Say, pipeline.Report, cancellationToken).ConfigureAwait(false);

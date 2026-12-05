@@ -360,7 +360,7 @@ internal sealed class StorageSection
         var handsOff = session.Cache.Mode == AppearanceCacheMode.HandsOff;
         ImGui.TextDisabled(handsOff ? "Mode: hands-off. " + HandsOffNote : "Mode: managed. " + ManagedNote);
         if (ImGui.Button("Scan/Refresh##storage-refresh"))
-            Background("Scanning the data root (read only)...", async () => DescribeRefresh(await storage.RefreshAsync(CancellationToken.None).ConfigureAwait(false)));
+            Background("Scanning the data root (read only)...", async () => DescribeRefresh(await storage.ScanAndRefreshAsync(CancellationToken.None).ConfigureAwait(false)));
         Confirmed("clear-unused", "Clear unused downloads", "Removes downloaded files that no shown actor uses. Saved looks are not touched.",
             () => storage.ClearUnusedDownloadsAsync(CancellationToken.None));
         ImGui.SameLine();

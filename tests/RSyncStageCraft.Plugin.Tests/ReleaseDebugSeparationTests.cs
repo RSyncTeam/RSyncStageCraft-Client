@@ -1436,6 +1436,10 @@ public sealed class ReleaseDebugSeparationTests
         // T-1: Settings, Storage shows locations and use and opens a folder; it moves, copies, deletes, trims or writes nothing.
         // r6: its stored-file actions and "Clear old downloads" are records the background work or the next load carries out.
         // S1: its one write is the pending choice, through StorageLocationRun's Choose and Withdraw (checked below).
+        // Live data root (a changed expectation, design r6 section 7): the confirmed explicit actions (clear unused or damaged
+        // downloads, remove leftover temporary files, let RSC manage a root, clear a stale retention record) and Scan/Refresh
+        // run through StorageLocationRun's own methods (listed in the next test); this section still calls no delete, trim,
+        // refresh or file API itself.
         static bool InStorage(MethodName caller) => caller.Type.StartsWith("RSyncStageCraft.Ui.StorageSection", StringComparison.Ordinal);
         Assert.True(Plugin.HasType("RSyncStageCraft.Ui.StorageSection"));
         var calls = Plugin.CalledBy(InStorage).ToArray();
@@ -1506,7 +1510,7 @@ public sealed class ReleaseDebugSeparationTests
             "NeedsUpgradeConfirmation" or "RequestCheck" or "ResetInterrupt" or "StopDecompression" or "WorkState" or "WorkText" or
             "OldDownloads" or "RequestClearDownloads" or "ClearDownloadsPending" or "WithdrawClearDownloads" or "WithdrawFirstLoadChoice" or
             "HasLocationRecord" or "ChooseFirstRoot" or "CheckRoot" or "ScanRoot" or "SwitchAsync" or "LeftoverRedirect" or "DismissRedirect" or
-            "RefreshAsync" or "ClearUnusedDownloadsAsync" or "RemoveDamagedDownloadsAsync" or "RemoveLeftoverTemporaryFilesAsync" or
+            "ScanAndRefreshAsync" or "ClearUnusedDownloadsAsync" or "RemoveDamagedDownloadsAsync" or "RemoveLeftoverTemporaryFilesAsync" or
             "ManageRootAsync" or "ClearStaleRetentionAsync" ||
             name.StartsWith("get_", StringComparison.Ordinal), name));
         // D-E: "Remove these saved looks" goes through the connection's one method, which uses the store's own removal,

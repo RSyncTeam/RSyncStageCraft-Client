@@ -308,16 +308,27 @@ public sealed class StorageSessionSource
     /// The old sessions that nothing uses any more (no use, and
     /// <paramref name="holding"/> false: no hold set tagged with it holds a
     /// file) are disposed, which releases their root holds. Returns how many.
+    /// <paramref name="holding"/> is called outside this source's lock (it may
+    /// take the caller's own locks, which may in turn read <see cref="Current"/>);
+    /// a session is removed only if it still drains and still has no use.
     /// </summary>
     public int Sweep(Func<StorageSession, bool> holding)
     {
         ArgumentNullException.ThrowIfNull(holding);
-        List<StorageSession> ended;
+        StorageSession[] candidates;
+        lock (sync)
+            candidates = draining.Where(session => session.Uses == 0).ToArray();
+        var idle = candidates.Where(session => !holding(session)).ToList();
+        var ended = new List<StorageSession>();
         lock (sync)
         {
-            ended = draining.Where(session => session.Uses == 0 && !holding(session)).ToList();
-            foreach (var session in ended)
-                draining.Remove(session);
+            foreach (var session in idle)
+            {
+                // A use counted meanwhile keeps it. New uses start only through the current session, which a draining one
+                // never is again (A to B to A composes a new session for A).
+                if (session.Uses == 0 && draining.Remove(session))
+                    ended.Add(session);
+            }
         }
         foreach (var session in ended)
             session.Dispose();

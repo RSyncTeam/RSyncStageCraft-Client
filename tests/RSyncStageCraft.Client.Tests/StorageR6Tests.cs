@@ -888,6 +888,14 @@ public sealed class StorageR6Tests : IDisposable
         // Confirmed "Use as a separate copy": accepted, and the catalogue id file is the one file changed there.
         Assert.Null(StorageLiveSwitch.Validate(layout, identity.Id, copy, before, [], PenumbraModFolder(), _ => true, separateCopy: true, out isHandCopy));
         Assert.True(isHandCopy);
+        // Prepared but never committed (a refusal, a cancellation or an unload before step 5): the copy's id is unchanged.
+        var notes = new List<string>();
+        var prepared = StorageLiveSwitch.Prepare(layout, roots, identity.Id, copy, StorageRootMode.Managed, separateCopy: true, notes, out var prepareRefusal);
+        Assert.Null(prepareRefusal);
+        Assert.True(prepared!.FreshId);
+        Assert.NotEqual(before.CatalogueId, prepared.CatalogueId);
+        prepared.Hold.Dispose();
+        Assert.Equal(before.CatalogueId, File.ReadAllText(idFile).Trim());
         var after = Switch(roots, identity.Id, copy, separateCopy: true);
         Assert.NotEqual(before.CatalogueId, after.CatalogueId);
         Assert.Equal(after.CatalogueId, File.ReadAllText(idFile).Trim());
@@ -1148,7 +1156,8 @@ public sealed class StorageR6Tests : IDisposable
         {
             using var record = Locks().TryRecord();
             Assert.NotNull(record);
-            var next = StorageLiveSwitch.Commit(layout, active, prepared.Root, prepared.CatalogueId, DateTime.UtcNow, notes, out refusal);
+            var next = StorageLiveSwitch.Commit(layout, active, prepared.Root, prepared.CatalogueId, DateTime.UtcNow, notes, out refusal,
+                writeFreshId: prepared.FreshId);
             Assert.Null(refusal);
             Assert.NotNull(next);
             Assert.Equal(next, Commit());

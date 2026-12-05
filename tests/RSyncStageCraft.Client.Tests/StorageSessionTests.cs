@@ -124,6 +124,42 @@ public sealed class StorageSessionTests : IDisposable
     }
 
     [Fact]
+    public void TheSweepAsksWhetherASessionHoldsOutsideTheSourcesLock()
+    {
+        // Review of 6a6fe00: the caller's predicate takes its own lock, and another thread holding that lock may read Current.
+        // With the predicate called inside the source's lock, the two would wait for each other.
+        var source = new StorageSessionSource();
+        var old = Session("swept-old", AppearanceCacheMode.Managed, StorageRootMode.Managed, new Hold());
+        Assert.Null(source.MakeCurrent(old));
+        var next = Session("swept-next", AppearanceCacheMode.Managed, StorageRootMode.Managed, new Hold());
+        Assert.Same(old, source.MakeCurrent(next));
+        var readOnAnotherThread = false;
+        Assert.Equal(1, source.Sweep(session =>
+        {
+            readOnAnotherThread = Task.Run(() => source.Current).Wait(TimeSpan.FromSeconds(10));
+            return false;
+        }));
+        Assert.True(readOnAnotherThread);
+        Assert.True(old.Disposed);
+
+        // A use counted after the predicate was asked keeps the session.
+        var third = Session("swept-third", AppearanceCacheMode.Managed, StorageRootMode.Managed, new Hold());
+        Assert.Same(next, source.MakeCurrent(third));
+        StorageSessionUse? late = null;
+        Assert.Equal(0, source.Sweep(session =>
+        {
+            late = session.TryUse();
+            return false;
+        }));
+        Assert.False(next.Disposed);
+        late!.Dispose();
+        Assert.Equal(1, source.Sweep(_ => false));
+        Assert.True(next.Disposed);
+        source.Close();
+        third.Dispose();
+    }
+
+    [Fact]
     public void ARootHoldTakenForRetentionIsLeftOpenByDisposal()
     {
         var hold = new Hold();
