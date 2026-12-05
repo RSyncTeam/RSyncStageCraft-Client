@@ -1,0 +1,155 @@
+using RSyncStageCraft.Core.Actors.Humans;
+using RSyncStageCraft.Core.Storage;
+
+namespace RSyncStageCraft.Tests;
+
+/// <summary>
+/// Live data root (design r6, section 7): the root-mode record in the settings folder, the
+/// saved-looks store's clean-up only on a managed root, and a stale retention record kept at a
+/// hands-off root until the owner's explicit clear.
+/// </summary>
+public sealed class StorageRootModeTests : IDisposable
+{
+    private static readonly HumanCatalogueProcess Game = new(4500, 638_000_000_000_000_021);
+    private static readonly HumanCatalogueProcess Gone = new(4501, 638_000_000_000_000_022);
+
+    private readonly string root = Path.Combine(Path.GetTempPath(), "rsc-root-modes", Guid.NewGuid().ToString("N"));
+    private readonly StorageLayout layout;
+
+    public StorageRootModeTests()
+    {
+        layout = new StorageLayout(Path.Combine(root, "config"));
+        Directory.CreateDirectory(layout.ConfigDirectory);
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            Directory.Delete(root, recursive: true);
+        }
+        catch (IOException)
+        {
+        }
+    }
+
+    [Fact]
+    public void AnUnrecordedRootAndTheDefaultLocationAreManaged()
+    {
+        Assert.Equal(StorageRootMode.Managed, StorageRootModes.ModeOf(layout, null));
+        Assert.Equal(StorageRootMode.Managed, StorageRootModes.ModeOf(layout, Data("a")));
+        Assert.Null(StorageRootModes.Recorded(layout, Data("a")));
+        Assert.False(File.Exists(layout.RootModesPath));
+    }
+
+    [Fact]
+    public void AModeIsDecidedOnceAndKeptUntilSetExplicitly()
+    {
+        var a = Data("a");
+        Assert.Equal(StorageRootMode.HandsOff, StorageRootModes.RecordIfAbsent(layout, a, StorageRootMode.HandsOff, DateTime.UtcNow));
+        // Chosen again later, even with RSC's empty layout only: the recorded mode stays.
+        Assert.Equal(StorageRootMode.HandsOff, StorageRootModes.RecordIfAbsent(layout, a, StorageRootMode.Managed, DateTime.UtcNow));
+        Assert.Equal(StorageRootMode.HandsOff, StorageRootModes.ModeOf(layout, a));
+        Assert.Equal(StorageRootMode.HandsOff, StorageRootModes.ModeOf(layout, a + Path.DirectorySeparatorChar));
+
+        // "Let RSC manage this data root".
+        Assert.True(StorageRootModes.Set(layout, a, StorageRootMode.Managed, DateTime.UtcNow));
+        Assert.Equal(StorageRootMode.Managed, StorageRootModes.ModeOf(layout, a));
+        Assert.Equal(StorageRootMode.Managed, StorageRootModes.Recorded(layout, a));
+        // The record lives in the settings folder only.
+        Assert.False(Directory.Exists(a));
+    }
+
+    [Fact]
+    public void AnUnreadableRecordMakesEveryRootHandsOffAndIsNeverWrittenOver()
+    {
+        File.WriteAllText(layout.RootModesPath, "{ not json");
+        var before = File.ReadAllBytes(layout.RootModesPath);
+
+        Assert.Equal(StorageRootMode.HandsOff, StorageRootModes.ModeOf(layout, Data("a")));
+        Assert.Equal(StorageRootMode.Managed, StorageRootModes.ModeOf(layout, null));
+        Assert.Null(StorageRootModes.RecordIfAbsent(layout, Data("a"), StorageRootMode.Managed, DateTime.UtcNow));
+        Assert.False(StorageRootModes.Set(layout, Data("a"), StorageRootMode.Managed, DateTime.UtcNow));
+        Assert.Equal(before, File.ReadAllBytes(layout.RootModesPath));
+    }
+
+    [Fact]
+    public void HandsOffRecordsAreNeverDroppedWhenTheListIsFull()
+    {
+        var protectedRoot = Data("protected");
+        Assert.Equal(StorageRootMode.HandsOff, StorageRootModes.RecordIfAbsent(layout, protectedRoot, StorageRootMode.HandsOff, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc)));
+        for (var index = 0; index < StorageRootModeList.MaximumEntries + 5; index++)
+            Assert.Equal(StorageRootMode.Managed, StorageRootModes.RecordIfAbsent(layout, Data("m" + index), StorageRootMode.Managed, DateTime.UtcNow.AddSeconds(index)));
+        Assert.Equal(StorageRootMode.HandsOff, StorageRootModes.ModeOf(layout, protectedRoot));
+    }
+
+    [Fact]
+    public void AStoreOnAHandsOffRootKeepsItsLeftoverTemporaryFilesUntilAskedToRemoveThem()
+    {
+        var catalogue = Path.Combine(root, "data", "saved-looks");
+        _ = new HumanCatalogueStore(catalogue);
+        var blobLeftover = Path.Combine(catalogue, "blobs", "abc.0123.tmp");
+        var entryLeftover = Path.Combine(catalogue, "entries", "def.4567.tmp");
+        var owners = Path.Combine(catalogue, "blobs", "owner-file.txt");
+        File.WriteAllBytes(blobLeftover, [1]);
+        File.WriteAllBytes(entryLeftover, [2]);
+        File.WriteAllBytes(owners, [3]);
+
+        var handsOff = new HumanCatalogueStore(catalogue, HumanCatalogueStore.DefaultLimitBytes, removeLeftovers: false);
+        Assert.True(File.Exists(blobLeftover));
+        Assert.True(File.Exists(entryLeftover));
+        Assert.Equal(2, handsOff.LeftoverTemporaryFiles().Count);
+
+        Assert.Equal(2, handsOff.RemoveLeftoverTemporaryFiles());
+        Assert.False(File.Exists(blobLeftover));
+        Assert.False(File.Exists(entryLeftover));
+        Assert.True(File.Exists(owners));
+    }
+
+    [Fact]
+    public void AStoreOnAManagedRootStillRemovesItsLeftoversAtConstruction()
+    {
+        var catalogue = Path.Combine(root, "data", "saved-looks");
+        _ = new HumanCatalogueStore(catalogue);
+        var leftover = Path.Combine(catalogue, "blobs", "abc.0123.tmp");
+        File.WriteAllBytes(leftover, [1]);
+
+        _ = new HumanCatalogueStore(catalogue);
+
+        Assert.False(File.Exists(leftover));
+    }
+
+    [Fact]
+    public void AStaleRetentionRecordIsKeptWhenItMayNotBeClearedAndClearedOnlyByTheExplicitAction()
+    {
+        var catalogue = Path.Combine(root, "data", "saved-looks");
+        Directory.CreateDirectory(catalogue);
+        var file = Path.Combine(catalogue, HumanCatalogueJournal.FileName);
+        Assert.True(HumanCatalogueJournal.TryWrite(catalogue, Gone, [new string('a', 64)]));
+        var fakes = new JournalCleanupFakes(_ => ProcessPresence.Absent);
+
+        Assert.Equal(HumanCatalogueJournalState.Foreign, HumanCatalogueJournal.AtLoad(catalogue, Game, fakes.Cleanup, mayClear: false, out _));
+        Assert.True(File.Exists(file));
+        Assert.Equal(0, fakes.Deletes);
+        Assert.True(HumanCatalogueJournal.IsStale(catalogue, Game, fakes.Cleanup));
+        Assert.True(File.Exists(file));
+
+        Assert.Equal(HumanCatalogueJournalState.Cleared, HumanCatalogueJournal.ClearStale(catalogue, Game, fakes.Cleanup));
+        Assert.False(File.Exists(file));
+    }
+
+    [Fact]
+    public void ARecordWhoseProcessMayStillRunIsNeverStale()
+    {
+        var catalogue = Path.Combine(root, "data", "saved-looks");
+        Directory.CreateDirectory(catalogue);
+        Assert.True(HumanCatalogueJournal.TryWrite(catalogue, Gone, [new string('b', 64)]));
+        var fakes = new JournalCleanupFakes(_ => ProcessPresence.Present);
+
+        Assert.False(HumanCatalogueJournal.IsStale(catalogue, Game, fakes.Cleanup));
+        Assert.Equal(HumanCatalogueJournalState.Foreign, HumanCatalogueJournal.ClearStale(catalogue, Game, fakes.Cleanup));
+        Assert.True(File.Exists(Path.Combine(catalogue, HumanCatalogueJournal.FileName)));
+    }
+
+    private string Data(string name) => Path.Combine(root, "roots", name);
+}

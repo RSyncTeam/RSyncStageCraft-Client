@@ -696,9 +696,11 @@ public static class StorageStartupResolver
             return "NTFS compression is not available in this build";
         var catalogue = layout.Catalogue(commit.Root);
         var cache = layout.Cache(commit.Root);
-        foreach (var (root, what) in new[] { (catalogue, "saved-look"), (layout.SharedRoot(context.SharedHoldFolder), "shared-look") })
+        // Live data root (design r6, section 7): a hands-off root's journal is only probed, never cleared.
+        var mayClear = StorageRootModes.ModeOf(layout, commit.Root) == StorageRootMode.Managed;
+        foreach (var (root, what, clears) in new[] { (catalogue, "saved-look", mayClear), (layout.SharedRoot(context.SharedHoldFolder), "shared-look", true) })
         {
-            var state = HumanCatalogueJournal.AtLoad(root, context.Process, context.JournalCleanup, out _);
+            var state = HumanCatalogueJournal.AtLoad(root, context.Process, context.JournalCleanup, clears, out _);
             // A cleared journal is probed again: none may remain.
             if (state == HumanCatalogueJournalState.Cleared && HumanCatalogueJournal.Probe(root, context.Process, out _, out _, out _) != HumanCatalogueJournalState.None)
                 return what + " files' retention record was cleared but one is still present; it was kept";
@@ -993,7 +995,9 @@ public static class StorageStartupResolver
             return work;
         // Nothing may hold or have kept a stored file: both retention journals, and this process's marker.
         // S2: a journal of another game process is cleared only when its process id is positively absent; otherwise it is kept and refuses.
-        switch (HumanCatalogueJournal.AtLoad(source, context.Process, context.JournalCleanup, out _))
+        // Live data root (design r6, section 7): a hands-off root's journal is only probed, never cleared.
+        switch (HumanCatalogueJournal.AtLoad(source, context.Process, context.JournalCleanup,
+            StorageRootModes.ModeOf(layout, commit.Root) == StorageRootMode.Managed, out _))
         {
             case HumanCatalogueJournalState.None or HumanCatalogueJournalState.Cleared:
                 break;

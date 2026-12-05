@@ -81,7 +81,18 @@ public sealed class HumanCatalogueStore
     /// <summary>Creates the folders if needed and removes this store's leftover temporary files.</summary>
     /// <exception cref="IOException">The folder or a subfolder is a link, or cannot be prepared.</exception>
     public HumanCatalogueStore(string root, long limitBytes = DefaultLimitBytes)
-        : this(root, limitBytes, readOnly: false)
+        : this(root, limitBytes, readOnly: false, removeLeftovers: true)
+    {
+    }
+
+    /// <summary>
+    /// Live data root (design r6, sections 4 and 7): as above, but leftover
+    /// temporary files are removed only when <paramref name="removeLeftovers"/>
+    /// is true (a managed root). A hands-off or prospective store keeps them;
+    /// <see cref="RemoveLeftoverTemporaryFiles"/> removes them on request.
+    /// </summary>
+    public HumanCatalogueStore(string root, long limitBytes, bool removeLeftovers)
+        : this(root, limitBytes, readOnly: false, removeLeftovers: removeLeftovers)
     {
     }
 
@@ -92,9 +103,9 @@ public sealed class HumanCatalogueStore
     /// </summary>
     /// <exception cref="IOException">The folder does not exist, or it or a subfolder is a link.</exception>
     public static HumanCatalogueList ListReadOnly(string root, long limitBytes = DefaultLimitBytes) =>
-        new HumanCatalogueStore(root, limitBytes, readOnly: true).List();
+        new HumanCatalogueStore(root, limitBytes, readOnly: true, removeLeftovers: false).List();
 
-    private HumanCatalogueStore(string root, long limitBytes, bool readOnly)
+    private HumanCatalogueStore(string root, long limitBytes, bool readOnly, bool removeLeftovers)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(root);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limitBytes);
@@ -115,11 +126,67 @@ public sealed class HumanCatalogueStore
             Directory.CreateDirectory(folder);
             RefuseLink(folder);
         }
+        if (removeLeftovers)
+            RemoveLeftoverTemporaryFiles();
+    }
+
+    // Live data root: every temporary name this store handed out, so removing
+    // leftovers never takes a live one (thread-safe; a name per temporary file).
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> issuedTemporary =
+        new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
+    private string NewTemporary(string folder, string stem)
+    {
+        var path = Path.Combine(folder, $"{stem}.{Guid.NewGuid():N}{TemporaryExtension}");
+        issuedTemporary.TryAdd(path, 0);
+        return path;
+    }
+
+    /// <summary>
+    /// This store's leftover temporary files (in its blobs and entries folders,
+    /// with the temporary extension, not handed out by this instance).
+    /// </summary>
+    public IReadOnlyList<string> LeftoverTemporaryFiles()
+    {
+        var found = new List<string>();
         foreach (var folder in new[] { blobs, entries })
         {
+            if (!Directory.Exists(folder))
+                continue;
+            RefuseLink(folder);
             foreach (var leftover in Directory.EnumerateFiles(folder, "*" + TemporaryExtension))
-                TryDelete(leftover);
+            {
+                if (!issuedTemporary.ContainsKey(leftover))
+                    found.Add(leftover);
+            }
         }
+        return found;
+    }
+
+    /// <summary>
+    /// Removes this store's leftover temporary files: at construction on a
+    /// managed root (as today), after a switch makes a managed root current,
+    /// or by "Remove leftover temporary files". Only its own temporary names in
+    /// its own folders, never one handed out by this instance, never through a
+    /// link. Returns how many were removed.
+    /// </summary>
+    public int RemoveLeftoverTemporaryFiles()
+    {
+        var removed = 0;
+        foreach (var leftover in LeftoverTemporaryFiles())
+        {
+            // A link with this name is removed itself, never its target.
+            try
+            {
+                File.Delete(leftover);
+                removed++;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                // Kept: removed by a later request or load.
+            }
+        }
+        return removed;
     }
 
     public string Root { get; }
@@ -190,7 +257,7 @@ public sealed class HumanCatalogueStore
             }
             if (used > LimitBytes - expected.Size)
                 return HumanCatalogueImportStatus.Full;
-            var temporary = Path.Combine(blobs, $"{expected.Hash.Value}.{Guid.NewGuid():N}{TemporaryExtension}");
+            var temporary = NewTemporary(blobs, expected.Hash.Value);
             HumanCatalogueImportStatus status;
             try
             {
@@ -252,7 +319,7 @@ public sealed class HumanCatalogueStore
             if (UsedBytes() > LimitBytes - bytes.Length)
                 return (false, "the catalogue is full");
             var final = Path.Combine(entries, entry.EntryId.ToString("N") + EntryExtension);
-            var temporary = Path.Combine(entries, $"{entry.EntryId:N}.{Guid.NewGuid():N}{TemporaryExtension}");
+            var temporary = NewTemporary(entries, entry.EntryId.ToString("N"));
             try
             {
                 await using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, BufferBytes, FileOptions.Asynchronous))
@@ -443,7 +510,7 @@ public sealed class HumanCatalogueStore
             if (bytes.Length > HumanCatalogueEntryCodec.MaximumEntryBytes)
                 return (false, "the entry is too large");
             var final = Path.Combine(entries, entry.EntryId.ToString("N") + EntryExtension);
-            var temporary = Path.Combine(entries, $"{entry.EntryId:N}.{Guid.NewGuid():N}{TemporaryExtension}");
+            var temporary = NewTemporary(entries, entry.EntryId.ToString("N"));
             try
             {
                 await using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, BufferBytes, FileOptions.Asynchronous))
@@ -571,7 +638,7 @@ public sealed class HumanCatalogueStore
     public static (IReadOnlyList<(string Label, string ShortId)> Looks, int Unreadable) UsingReadOnly(string root, string hash)
     {
         ArgumentNullException.ThrowIfNull(hash);
-        var store = new HumanCatalogueStore(root, DefaultLimitBytes, readOnly: true);
+        var store = new HumanCatalogueStore(root, DefaultLimitBytes, readOnly: true, removeLeftovers: false);
         var (found, unreadable) = store.ReadEntries();
         var looks = found.Where(entry => entry.Blobs.Any(blob => string.Equals(blob.Hash, hash, StringComparison.Ordinal)))
             .OrderBy(entry => entry.CapturedUtc).ThenBy(entry => entry.EntryId)

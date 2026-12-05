@@ -285,11 +285,22 @@ public static class HumanCatalogueJournal
     /// The same-process check (id and start ticks) only decides which journal
     /// is this process's own; it never permits a clear.
     /// </summary>
-    public static HumanCatalogueJournalState AtLoad(string root, HumanCatalogueProcess process, HumanCatalogueJournalCleanup cleanup, out int listed)
+    public static HumanCatalogueJournalState AtLoad(string root, HumanCatalogueProcess process, HumanCatalogueJournalCleanup cleanup, out int listed) =>
+        AtLoad(root, process, cleanup, mayClear: true, out listed);
+
+    /// <summary>
+    /// Live data root (design r6, section 7): as above, but a stale journal is
+    /// cleared only when <paramref name="mayClear"/> is true (a managed root).
+    /// At a hands-off root, and for a switch's prospective session, it is only
+    /// probed: a foreign journal is kept and refuses, as one whose process is
+    /// still present does, until the owner's explicit "Clear the stale
+    /// retention record" (<see cref="ClearStale"/>).
+    /// </summary>
+    public static HumanCatalogueJournalState AtLoad(string root, HumanCatalogueProcess process, HumanCatalogueJournalCleanup cleanup, bool mayClear, out int listed)
     {
         ArgumentNullException.ThrowIfNull(cleanup);
         var state = Probe(root, process, out listed, out var ownerId, out var bytes);
-        if (state != HumanCatalogueJournalState.Foreign || ownerId <= 0 || bytes is null)
+        if (!mayClear || state != HumanCatalogueJournalState.Foreign || ownerId <= 0 || bytes is null)
             return state;
         try
         {
@@ -304,6 +315,34 @@ public static class HumanCatalogueJournal
             return HumanCatalogueJournalState.Foreign;
         }
     }
+
+    /// <summary>
+    /// Live data root: true when a foreign journal is there whose recorded
+    /// process is positively absent, so "Clear the stale retention record" may
+    /// be offered. Reads only.
+    /// </summary>
+    public static bool IsStale(string root, HumanCatalogueProcess process, HumanCatalogueJournalCleanup cleanup)
+    {
+        ArgumentNullException.ThrowIfNull(cleanup);
+        if (Probe(root, process, out _, out var ownerId, out var bytes) != HumanCatalogueJournalState.Foreign || ownerId <= 0 || bytes is null)
+            return false;
+        try
+        {
+            return cleanup.Presence.Query(ownerId) == ProcessPresence.Absent;
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Live data root: the owner's explicit "Clear the stale retention record".
+    /// The same guarded clear a managed load makes: only a foreign journal
+    /// whose process is positively absent, and only the exact bytes probed.
+    /// </summary>
+    public static HumanCatalogueJournalState ClearStale(string root, HumanCatalogueProcess process, HumanCatalogueJournalCleanup cleanup) =>
+        AtLoad(root, process, cleanup, mayClear: true, out _);
 
     private static void TryDelete(string file)
     {

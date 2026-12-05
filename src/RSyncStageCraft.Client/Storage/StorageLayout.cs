@@ -65,6 +65,9 @@ public sealed class StorageLayout
     public const string HistoryCataloguesFile = "storage-history-catalogues.json";
 
     /// <summary>r6: in each data root, the one installation allowed to use it, by install id.</summary>
+    /// <summary>Live data root (design r6, section 7): each chosen root's mode (managed or hands-off), in the settings folder.</summary>
+    public const string RootModesFile = "storage-root-modes.json";
+
     public const string RootOwnerFile = "rsc-owner";
 
     /// <summary>r6: in each data root, the log of claims and hand-overs (display only).</summary>
@@ -129,6 +132,9 @@ public sealed class StorageLayout
 
     /// <summary>r6: the storage history per catalogue.</summary>
     public string HistoryCataloguesPath => Path.Combine(ConfigDirectory, HistoryCataloguesFile);
+
+    /// <summary>Live data root: <see cref="RootModesFile"/>.</summary>
+    public string RootModesPath => Path.Combine(ConfigDirectory, RootModesFile);
 
     /// <summary>The saved looks' folder for a root (null: the default).</summary>
     public string Catalogue(string? root) => root is null ? DefaultCatalogue : Path.Combine(root, CatalogueFolder);
