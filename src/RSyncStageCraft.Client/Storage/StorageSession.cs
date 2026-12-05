@@ -68,6 +68,8 @@ public sealed class StorageSession : IDisposable
 {
     private readonly object sync = new();
     private readonly long storeLimit;
+    // Composed by a switch (prospective at first): its store never runs the load's clean-up of every temporary name.
+    private readonly bool composedProspective;
     private HumanCatalogueStore? store;
     private StorageLockHold? rootHold;
     private StorageSessionRefusals refusals;
@@ -88,6 +90,7 @@ public sealed class StorageSession : IDisposable
         this.refusals = refusals ?? throw new ArgumentNullException(nameof(refusals));
         this.rootHold = rootHold;
         this.storeLimit = storeLimit;
+        composedProspective = cache.Mode == AppearanceCacheMode.Prospective;
     }
 
     /// <summary>The commit this session was composed for: its identity (root, catalogue id and generation).</summary>
@@ -176,8 +179,11 @@ public sealed class StorageSession : IDisposable
         lock (sync)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
-            // Leftover temporary files are removed at construction only in a managed, current session.
-            return store ??= new HumanCatalogueStore(CatalogueRoot, storeLimit, removeLeftovers: Cache.Mode == AppearanceCacheMode.Managed);
+            // Leftover temporary files are removed at construction only in a managed session composed at load (the load's
+            // clean-up, as before r6). A session composed by a switch removes only RSC's own temporary names, when it leaves
+            // prospective mode (Codex's review of 57aab98: never every *.tmp, whichever call makes the store first).
+            return store ??= new HumanCatalogueStore(CatalogueRoot, storeLimit,
+                removeLeftovers: Cache.Mode == AppearanceCacheMode.Managed && !composedProspective);
         }
     }
 

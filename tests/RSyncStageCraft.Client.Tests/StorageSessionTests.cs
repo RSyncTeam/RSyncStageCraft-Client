@@ -70,7 +70,9 @@ public sealed class StorageSessionTests : IDisposable
     public async Task AHandsOffSessionNeverRemovesTheStoresLeftovers()
     {
         var session = Session("hands-off", AppearanceCacheMode.Prospective, StorageRootMode.HandsOff, new Hold());
-        var leftover = Path.Combine(session.CatalogueRoot, "blobs", "left" + HumanCatalogueStore.TemporaryExtension);
+        // A name the store makes, so only the root's mode keeps it.
+        var leftover = Path.Combine(session.CatalogueRoot, "blobs",
+            new string('b', 64) + "." + Guid.NewGuid().ToString("N") + HumanCatalogueStore.TemporaryExtension);
         Directory.CreateDirectory(Path.GetDirectoryName(leftover)!);
         await File.WriteAllBytesAsync(leftover, [1, 2, 3]);
 

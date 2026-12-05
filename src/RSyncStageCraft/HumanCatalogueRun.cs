@@ -444,12 +444,12 @@ internal sealed class HumanCatalogueRun
     /// dispatcher. T-1: <paramref name="saveTicket"/> (from
     /// <see cref="AppearanceDebugState.NextSaveTicket"/>) goes with a capture
     /// step only, and every end of that save, a refusal here included, is
-    /// reported as its outcome.
+    /// reported as its outcome. True when the step was queued.
     /// </summary>
-    internal void RequestStep(string arguments, long saveTicket = 0)
+    internal bool RequestStep(string arguments, long saveTicket = 0)
     {
         if (shutDown)
-            return;
+            return false;
         var text = arguments.Trim();
         string step;
         var ticket = 0L;
@@ -468,7 +468,7 @@ internal sealed class HumanCatalogueRun
         {
             log("RSC HV-5 unknown step.");
             Debug.SaveEnded(saveTicket, false, null, "RSC HV-5 unknown step.");
-            return;
+            return false;
         }
 #if RSC_DEVELOPMENT
         string? gated = null;
@@ -485,7 +485,7 @@ internal sealed class HumanCatalogueRun
                 {
                     pending = step;
                     pendingTicket = ticket;
-                    return;
+                    return true;
                 }
             }
         }
@@ -496,6 +496,7 @@ internal sealed class HumanCatalogueRun
 #endif
         log(waiting);
         Debug.SaveEnded(ticket, false, null, waiting);
+        return false;
     }
 
     /// <summary>

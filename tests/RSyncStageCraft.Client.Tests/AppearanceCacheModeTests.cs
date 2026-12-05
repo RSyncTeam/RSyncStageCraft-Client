@@ -289,8 +289,8 @@ public sealed class AppearanceCacheModeTests : IDisposable
         Assert.False(handsOff.IsCompleted);
         resume.Release();
         Assert.Equal(AppearanceCacheMode.Managed, await handsOff);
-        Assert.True(trim.IsCompleted);
-        Assert.Equal(2, (await trim).Removed);
+        // The trim's deletions were all made before the hands-off returned (it held the gate); its task finishes just after.
+        Assert.Equal(2, (await trim.WaitAsync(TimeSpan.FromSeconds(30))).Removed);
 
         var after = Snapshot(folder);
         await cache.SetLimitForTestsAsync(1);

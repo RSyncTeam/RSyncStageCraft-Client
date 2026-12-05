@@ -148,6 +148,37 @@ public sealed class StorageRootModeTests : IDisposable
     }
 
     [Fact]
+    public void OwnNamesOnlyRemovesTheStoresOwnTemporaryNamesInBothFoldersAndKeepsEveryOther()
+    {
+        // Codex's review of 57aab98: an explicit removal and a switch's clean-up take only the names the store makes
+        // (a blob's hash or an entry id, then a GUID, then .tmp), never another program's or an uncertain .tmp.
+        var catalogue = Path.Combine(root, "data", "saved-looks");
+        _ = new HumanCatalogueStore(catalogue);
+        var guid = Guid.NewGuid().ToString("N");
+        var ownBlob = Path.Combine(catalogue, "blobs", new string('c', 64) + "." + guid + ".tmp");
+        var ownEntry = Path.Combine(catalogue, "entries", Guid.NewGuid().ToString("N") + "." + guid + ".tmp");
+        var kept = new[]
+        {
+            Path.Combine(catalogue, "blobs", "abc.0123.tmp"),
+            Path.Combine(catalogue, "blobs", "notes.tmp"),
+            Path.Combine(catalogue, "blobs", new string('E', 64) + "." + guid + ".tmp"),
+            // An entry id's length in the blobs folder, and a hash's length in the entries folder: not a name either makes.
+            Path.Combine(catalogue, "blobs", Guid.NewGuid().ToString("N") + "." + guid + ".tmp"),
+            Path.Combine(catalogue, "entries", new string('d', 64) + "." + guid + ".tmp"),
+            Path.Combine(catalogue, "entries", "def.4567.tmp"),
+        };
+        foreach (var path in kept.Append(ownBlob).Append(ownEntry))
+            File.WriteAllBytes(path, [1]);
+
+        var store = new HumanCatalogueStore(catalogue, HumanCatalogueStore.DefaultLimitBytes, removeLeftovers: false);
+        Assert.Equal(2, store.LeftoverTemporaryFiles(ownNamesOnly: true).Count);
+        Assert.Equal(2, store.RemoveLeftoverTemporaryFiles(ownNamesOnly: true));
+        Assert.False(File.Exists(ownBlob));
+        Assert.False(File.Exists(ownEntry));
+        Assert.All(kept, path => Assert.True(File.Exists(path), path));
+    }
+
+    [Fact]
     public void AStoreOnAManagedRootStillRemovesItsLeftoversAtConstruction()
     {
         var catalogue = Path.Combine(root, "data", "saved-looks");

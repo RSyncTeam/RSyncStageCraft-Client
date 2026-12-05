@@ -1474,6 +1474,24 @@ public sealed class ReleaseDebugSeparationTests
     }
 
     [Fact]
+    public void TheOldCacheStopsDeletingBeforeTheSwitchCommitsAndIsRestoredIfItDoesNot()
+    {
+        // Codex's review of 57aab98: the old session's cache is made hands-off (its eviction gate taken, so a running trim
+        // has ended) before the records are written, never after, and its mode is restored on the path without a commit.
+        const string session = "RSyncStageCraft.Core.Storage.StorageSession";
+        var machine = Plugin.TypeNames.Single(name => name.StartsWith("RSyncStageCraft.StorageLocationRun", StringComparison.Ordinal) &&
+            name.Contains("<SwitchCoreAsync>", StringComparison.Ordinal));
+        var calls = Plugin.Sequence(new MethodName(machine, "MoveNext")).ToList();
+        var handsOff = calls.FindIndex(call => call.Type == session && call.Name == "MakeHandsOffAsync");
+        var lastHandsOff = calls.FindLastIndex(call => call.Type == session && call.Name == "MakeHandsOffAsync");
+        var commit = calls.FindIndex(call => call.Type == "RSyncStageCraft.Core.Storage.StorageLiveSwitch" && call.Name == "Commit");
+        Assert.True(handsOff >= 0, "the old cache is never made hands-off");
+        Assert.True(commit >= 0, "the switch never commits");
+        Assert.True(lastHandsOff < commit, "the old cache is made hands-off after the commit");
+        Assert.Contains(calls, call => call.Type == session && call.Name == "RestoreModeAsync");
+    }
+
+    [Fact]
     public void AnAppearanceOperationUsesTheAuthoringItsDrawCaptured()
     {
         // Codex's review of 57aab98: Appearances' Run receives the authoring instance its action uses and never reads the

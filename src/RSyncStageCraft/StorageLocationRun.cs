@@ -326,6 +326,20 @@ internal sealed class StorageLocationRun
             HumanCatalogueRetentionMarker.IsSet(process, out var markedCount), markedCount);
         var session = new StorageSession(commit, catalogueRoot, mode, Startup.RootOwned, cache, factory(cache), refusals,
             Interlocked.Exchange(ref loadRootHold, null));
+        if (mode == StorageRootMode.Managed)
+        {
+            // The store is made now, at load, as before r6: its clean-up of leftover temporary files runs here, never later at an
+            // explicit action's first use of the store (which removes only RSC's own names).
+            try
+            {
+                _ = session.Store();
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                // Reported at the store's first use, as before.
+                log($"RSC storage: the saved-looks folder could not be prepared at load ({exception.GetType().Name}).");
+            }
+        }
         Sessions.MakeCurrent(session);
         return session;
     }
@@ -1590,9 +1604,11 @@ internal sealed class StorageLocationRun
     {
         if (session.Root is not { } root)
             return "The settings folder's default is always managed.";
+        // The last point a cancellation refuses: once the mode is recorded, the cache follows it (no token from here on).
+        cancellationToken.ThrowIfCancellationRequested();
         if (!StorageRootModes.Set(Layout, root, StorageRootMode.Managed, Roots.UtcNow()))
             return "The data root's mode could not be recorded; nothing changed.";
-        return Removed("download(s) above the limit", await session.Cache.ManageAsync(cancellationToken).ConfigureAwait(false)) +
+        return Removed("download(s) above the limit", await session.Cache.ManageAsync(CancellationToken.None).ConfigureAwait(false)) +
             " RSC manages this data root from now on.";
     }, cancellationToken);
 

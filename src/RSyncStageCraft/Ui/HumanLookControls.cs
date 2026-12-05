@@ -309,11 +309,9 @@ internal sealed class HumanLookControls
         // Live data root (design r6, section 3; Codex's review of 57aab98): after Scan/Refresh or a data root change the list
         // is read again, once, through the same queued step, as soon as nothing else is pending.
         var listGeneration = connection.Storage.ListGeneration;
-        if (listGeneration != listSeen && !view.ActionPending)
-        {
+        // Marked as done only once the step was queued: a refused request is asked again on a later frame.
+        if (listGeneration != listSeen && !view.ActionPending && run.RequestStep("list"))
             listSeen = listGeneration;
-            run.RequestStep("list");
-        }
         ImGui.SameLine();
         ImGui.SetNextItemWidth(240);
         ImGui.InputTextWithHint("##saved-search", "Search saved looks by name", ref savedSearch, 64);
