@@ -40,6 +40,14 @@ jobs:
       with:
         persist-credentials: false
 
+    # The failed-test summary's redaction is checked on this runner, with its
+    # own paths and names, before anything is built. A failure here fails the
+    # job, and no summary is written for it.
+    - name: Check the failed-test summary's redaction
+      id: redaction
+      shell: pwsh
+      run: ./.github/scripts/FailedTestSummary.Checks.ps1
+
     - name: Install .NET
       uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
       with:
@@ -71,6 +79,30 @@ jobs:
           Write-Host "::notice title=Tests ${{ matrix.configuration }}::total=$($c.total) passed=$($c.passed) failed=$($c.failed)"
         }
         exit $code
+
+    # Diagnostics on failure only: the failed tests' names and messages,
+    # redacted, in their own short-lived artifact. The raw TRX files are
+    # never uploaded (they name the runner's machine, user and paths).
+    - name: Summarise failed tests
+      id: summary
+      if: failure() && steps.redaction.outcome == 'success'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        . ./.github/scripts/FailedTestSummary.ps1
+        $terms = Get-SummaryTerms
+        $count = Write-FailedTestSummary -ResultsDirectory TestResults -OutputFile 'TestDiagnostics/failed-tests-${{ matrix.configuration }}.txt' -Configuration '${{ matrix.configuration }}' -Commit '${{ github.sha }}' -Paths $terms.Paths -Names $terms.Names
+        Write-Host "Failed tests summarised: $count"
+
+    - name: Store the failed-test diagnostics
+      if: failure() && steps.summary.outcome == 'success'
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: test-diagnostics-${{ matrix.configuration }}
+        path: TestDiagnostics/failed-tests-*.txt
+        if-no-files-found: error
+        retention-days: 3
+        overwrite: true
 
     - name: Record plugin hashes
       if: matrix.configuration == 'Release'
