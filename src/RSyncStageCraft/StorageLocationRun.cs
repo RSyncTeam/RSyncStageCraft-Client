@@ -560,7 +560,7 @@ internal sealed class StorageLocationRun
         }
         if (Commit is not { } commit)
         {
-            workMessage = "Stored-file work does not run: the storage location record could not be read.";
+            workMessage = NoLocationRecord;
             return;
         }
         var worker = new StorageBackgroundWorker(new StorageWorkerContext(Layout, commit, locks, slots, own, compression, lease, process,
@@ -616,9 +616,12 @@ internal sealed class StorageLocationRun
         var foldersApplied = false;
         var stateDone = false;
         var attempts = 0;
-        var shownWaiting = false;
+        string? cause = null;
+        string? shown = null;
+        string? loggedFailure = null;
         await StorageSettingRetry.RunAsync(() =>
         {
+            cause = LockWait;
             if (!foldersApplied)
                 foldersApplied = ApplyFolderCompression(on, logRepeatedNotes: attempts++ == 0);
             if (!foldersApplied)
@@ -627,7 +630,12 @@ internal sealed class StorageLocationRun
             {
                 if (Commit is not { } commit)
                 {
-                    Report(null, done);
+                    // The reason no stored-file work runs stays shown; only a waiting line of this change is replaced by it.
+                    if (shown is not null)
+                    {
+                        lock (gate)
+                            workMessage = NoLocationRecord;
+                    }
                     return stateDone = true;
                 }
                 string? recorded;
@@ -637,9 +645,13 @@ internal sealed class StorageLocationRun
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                 {
-                    // Retried like a held lock; the type only (a message may name a path).
-                    if (!shownWaiting)
-                        log($"RSC storage: the compression setting is retried ({exception.GetType().Name}).");
+                    // Retried like a held lock, under its own status line; the type only (a message may name a path), logged when it changes.
+                    cause = RecordsUnreachable;
+                    if (loggedFailure != exception.GetType().Name)
+                    {
+                        loggedFailure = exception.GetType().Name;
+                        log($"RSC storage: the compression setting is retried ({loggedFailure}).");
+                    }
                     return false;
                 }
                 stateDone = recorded != StorageCompressionStates.Busy;
@@ -649,14 +661,20 @@ internal sealed class StorageLocationRun
             return stateDone;
         }, superseded, () => StorageActivityGate.Shared.ForegroundActive, () =>
         {
-            // Shown once per change, so a later message (another action's result) is not overwritten while this one waits.
-            if (shownWaiting)
+            // Shown once per cause, so a later message (another action's result) is not overwritten while this one waits.
+            if (cause is null || cause == shown)
                 return;
-            shownWaiting = true;
+            shown = cause;
             lock (gate)
-                workMessage = "Compression setting: waiting for another game process.";
+                workMessage = cause;
         }, Task.Delay, MonotonicNow, cancellationToken).ConfigureAwait(false);
     }
+
+    private const string LockWait = "Compression setting: waiting for another game process.";
+
+    private const string RecordsUnreachable = "Compression setting: the storage records could not be reached; it is retried when RSC is idle.";
+
+    private const string NoLocationRecord = "Stored-file work does not run: the storage location record could not be read.";
 
     /// <summary>r6 r3: a clock that a change of the system time never moves (for the retry windows).</summary>
     private static DateTime MonotonicNow() => DateTime.UnixEpoch.AddMilliseconds(Environment.TickCount64);
