@@ -686,6 +686,9 @@ public sealed class StorageBackgroundWorker
                 var clear = state.Stop is { Kind: not StorageStopKind.Interrupt } && finished.Skipped == 0;
                 return state with { CheckRequested = false, LastCheck = result, Stop = clear ? null : state.Stop };
             });
+            // Every file was read and matched: none needs its busy wait any more, so recovery can continue at once.
+            if (finished.Skipped == 0)
+                busyUntil.Clear();
         }
         progress = text;
         return TimeSpan.Zero;
