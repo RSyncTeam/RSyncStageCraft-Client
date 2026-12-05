@@ -468,11 +468,20 @@ public sealed class StorageBackgroundWorker
                 return Busy(hash, counting);
             if (counting is null)
             {
-                // A recovery whose file cannot be opened at all (gone from under the handle, replaced by a link or a folder) cannot be
-                // verified: a hash STOP names it, kept as found, rather than a silent retry every busy wait.
+                // Row 16: a file that went just before the open is removed with its history, never stopped.
+                if (!File.Exists(path))
+                {
+                    Record(state => state.WithEntry(hash, null, store));
+                    return TimeSpan.Zero;
+                }
+                // A recovery whose file cannot be opened at all (replaced by a link or a folder, or unreadable) cannot be verified:
+                // a hash STOP names it, kept as found, rather than a silent retry every busy wait. The busy wait is set too, so the
+                // file is never tried again at once even if the STOP could not be recorded.
+                busyUntil[hash] = context.UtcNow() + BusyRetry;
                 RaiseStop(StorageStopKind.Hash, hash, store,
                     $"STOP: stored file {Short(hash)} could not be opened to verify it after an unfinished change ({state0}). It was kept as found; " +
-                    "nothing more was changed. Run \"Check stored files\" once it can be read.",
+                    "nothing more was changed. If it can be read again, \"Check stored files\" clears this STOP; if it was replaced by a link or a " +
+                    "folder, remove the saved looks that use it.",
                     entry => entry with { Open = false, NeedsHash = true });
                 return TimeSpan.Zero;
             }
@@ -708,7 +717,8 @@ public sealed class StorageBackgroundWorker
             if (hash is not null && entryChange is not null && next.Entry(hash, store) is { } entry)
                 next = next.WithEntry(hash, entryChange(entry));
             return also is null ? next : also(next);
-        }, "the STOP below was not recorded, so it is not in force; the file's entry was left as it was, so its next attempt checks it first");
+        }, (hash is null ? "a STOP was raised" : $"a STOP for stored file {Short(hash)} was raised") +
+            " but could not be recorded, so it is not in force; the file's entry was left as it was, so its next attempt checks it first");
         round = null;
         // A STOP that could not be recorded is not shown as one in force.
         if (kept)
@@ -791,7 +801,7 @@ public sealed class StorageBackgroundWorker
                 if (Retryable(failure))
                     return failure;
                 // Dropped, as in Record: it would never be written.
-                Dropped(failure, "it was dropped; nothing that changes a file depends on it, and any file entry is checked again first");
+                Dropped(failure, "a queued outcome was dropped; any file entry it concerned was left as it was, so that file is checked again before it is changed");
             }
             unwritten.RemoveAt(0);
         }
