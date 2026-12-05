@@ -326,7 +326,7 @@ public sealed class StorageBackgroundWorker
             progress = "Stored-file work is waiting: a file it needs is in use by a drawn appearance.";
             return PausedPoll;
         }
-        if (context.Gate.Foreground != 0)
+        if (context.Gate.ForegroundActive)
         {
             progress = "Stored-file work is paused while appearances are in use.";
             return PausedPoll;
@@ -757,7 +757,7 @@ public sealed class StorageBackgroundWorker
     private string Status(StorageFileOperation wanted, Round current, StorageLocationState location)
     {
         var verb = wanted == StorageFileOperation.Compress ? "Compressing" : "Decompressing";
-        var paused = context.Gate.Foreground != 0 ? " (paused while appearances are in use)" : string.Empty;
+        var paused = context.Gate.ForegroundActive ? " (paused while appearances are in use)" : string.Empty;
         var busy = current.Busy == 0 ? string.Empty : $"; {current.Busy} file(s) in use, retried later";
         _ = location;
         return $"{verb} existing files: {current.Next} of {current.Files.Count}{paused}{busy}.";

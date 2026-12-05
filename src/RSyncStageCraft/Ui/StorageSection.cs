@@ -158,6 +158,17 @@ internal sealed class StorageSection
             if (ImGui.Button("Withdraw##storage-redirect"))
                 locationMessage = storage.WithdrawRoot() ? "The data root change was withdrawn." : "The data root change could not be withdrawn.";
         }
+        if (storage.FirstLoadChoice is { } firstRoot)
+        {
+            ImGui.TextUnformatted("At the next reload: set up " + firstRoot + " as this installation's data root (every check runs again then).");
+            if (ImGui.Button("Reload now##storage-first-reload"))
+                locationMessage = connection.OpenReload()
+                    ? "Dalamud's plugin list is open at this plugin: turn it off and on there to reload (or restart the game)."
+                    : "The plugin list could not be opened; reload the plugin from Dalamud's plugin list, or restart the game.";
+            ImGui.SameLine();
+            if (ImGui.Button("Withdraw##storage-first-root"))
+                locationMessage = storage.WithdrawFirstLoadChoice() ?? "Withdrawn: the next reload uses the default data root again.";
+        }
         var (hasPending, pendingRoot) = storage.Pending;
         if (hasPending)
         {
@@ -166,6 +177,22 @@ internal sealed class StorageSection
                 locationMessage = storage.Withdraw() ? "The pending copy was cancelled." : "The pending copy could not be cancelled.";
         }
 
+        if (!storage.Ready && storage.CanRecoverRoot)
+        {
+            // Design section 2.4: the load could not use its data root, so "Choose a data root" is offered here. Only recorded now;
+            // the next reload runs every check of 2.1 and 2.2 at the chosen root (a root that is not this installation's is offered
+            // for the take-over then). Nothing is created, copied or deleted now.
+            ImGui.TextDisabled("Choose a data root:");
+            ImGui.InputText("Folder##storage-recover-root", ref folderDraft, StorageDestination.MaximumRootLength);
+            if (ImGui.Button("Use this data root##storage-recover-use"))
+                locationMessage = storage.ChooseRoot(folderDraft) ?? "Recorded: this data root is used from the next reload. Nothing was created or copied.";
+            if (startup.RootIssue?.Offer != StorageRootOffer.TryAgain && storage.FirstLoadChoice is null && startup.ActiveRoot is null &&
+                storage.KnownLocations().Any(location => location.Root is null))
+            {
+                if (ImGui.Button("Use the " + OlderDefault + "##storage-recover-older"))
+                    locationMessage = storage.ChooseRoot(null) ?? "Recorded: the settings folder is used from the next reload.";
+            }
+        }
         if (storage.Ready)
         {
             var known = storage.KnownLocations().Where(location => !StorageLayout.SameRoot(location.Root, startup.ActiveRoot)).ToList();

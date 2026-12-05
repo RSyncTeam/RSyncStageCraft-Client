@@ -1497,7 +1497,7 @@ public sealed class ReleaseDebugSeparationTests
         Assert.All(fromStorage, name => Assert.True(name is "Choose" or "Withdraw" or "ChooseRoot" or "WithdrawRoot" or "TakeOver" or
             "TryFirstLoadAgain" or "RemoveSetupFolder" or "KnownLocations" or "SetupFolders" or "Redirect" or "ConfirmExistingFiles" or
             "NeedsUpgradeConfirmation" or "RequestCheck" or "ResetInterrupt" or "StopDecompression" or "WorkState" or "WorkText" or
-            "OldDownloads" or "RequestClearDownloads" or "ClearDownloadsPending" or "WithdrawClearDownloads" ||
+            "OldDownloads" or "RequestClearDownloads" or "ClearDownloadsPending" or "WithdrawClearDownloads" or "WithdrawFirstLoadChoice" ||
             name.StartsWith("get_", StringComparison.Ordinal), name));
         // D-E: "Remove these saved looks" goes through the connection's one method, which uses the store's own removal,
         // and only Settings, Storage calls it.
@@ -1522,13 +1522,13 @@ public sealed class ReleaseDebugSeparationTests
         Assert.Equal(new[] { new MethodName("RSyncStageCraft.StorageLocationRun", "ApplyFolderCompression") }, Plugin.ReferenceCallers(target =>
             target.Type == "RSyncStageCraft.Core.Storage.StorageCompressionFolders" && target.Name == "Apply").Distinct().ToArray());
         // r6 (a changed expectation): the folder attribute is also applied at once when the setting changes, from
-        // StorageLocationRun's ApplyCompressionNow (its retry loop), which PluginConnection's setter calls.
+        // StorageLocationRun's ApplySettingAsync (run one change at a time by ApplyCompressionNow), which PluginConnection's setter calls.
         var appliers = Plugin.ReferenceCallers(target =>
             target.Type == "RSyncStageCraft.StorageLocationRun" && target.Name == "ApplyFolderCompression").Distinct().ToArray();
         Assert.Contains(new MethodName("RSyncStageCraft.PluginConnection", ".ctor"), appliers);
         Assert.All(appliers, caller => Assert.True(caller == new MethodName("RSyncStageCraft.PluginConnection", ".ctor") ||
             caller.Type.StartsWith("RSyncStageCraft.StorageLocationRun", StringComparison.Ordinal) &&
-            (caller.Type.Contains("ApplyCompressionNow", StringComparison.Ordinal) || caller.Name.Contains("ApplyCompressionNow", StringComparison.Ordinal)),
+            (caller.Type.Contains("ApplySettingAsync", StringComparison.Ordinal) || caller.Name.Contains("ApplySettingAsync", StringComparison.Ordinal)),
             caller.ToString()));
         Assert.Equal(new[] { new MethodName("RSyncStageCraft.PluginConnection", "SetCompressNewFiles") }, Plugin.ReferenceCallers(target =>
             target.Type == "RSyncStageCraft.StorageLocationRun" && target.Name == "ApplyCompressionNow").Distinct().ToArray());

@@ -38,6 +38,9 @@ internal sealed class StorageLocationRun
     private StorageSlotHold? slot;
     private StorageBackgroundWorker? background;
     private Task? backgroundTask;
+    // r6: "Compress RSC files" changes, applied one at a time and always to the latest choice.
+    private StorageLatestChoice<bool>? setting;
+    private int released;
     private string? workMessage;
     private StorageCommitRecord? commitRead;
     private readonly StorageSnapshot<IReadOnlyList<StorageLocationEntry>> knownLocations = new(TimeSpan.FromSeconds(2));
@@ -46,6 +49,7 @@ internal sealed class StorageLocationRun
     private readonly StorageSnapshot<bool> upgradeNotice = new(TimeSpan.FromSeconds(2));
     private readonly StorageSnapshot<IReadOnlyList<(StorageLocationEntry Location, long? Bytes)>> oldDownloads = new(TimeSpan.FromMinutes(1));
     private readonly StorageSnapshot<StorageClearDownloadsRequest?> clearPending = new(TimeSpan.FromSeconds(2));
+    private readonly StorageSnapshot<string?> firstLoadChoice = new(TimeSpan.FromSeconds(2));
     private StorageCompressionRecord? passRecord;
     private string? passMessage;
     private IReadOnlyList<string> folderNotes = [];
@@ -330,21 +334,75 @@ internal sealed class StorageLocationRun
     /// </summary>
     internal string? ChooseRoot(string? root)
     {
-        if (!Ready)
-            return "A data root can be chosen only while saved looks are available.";
+        if (!Ready && !CanRecoverRoot)
+            return "A data root can be chosen only while saved looks are available, or when this load could not use its data root.";
         if (Startup.InstallId is null)
             return "This installation's id is not in place yet; reload the plugin first.";
         string? result;
         try
         {
-            result = StorageRedirect.Choose(Layout, Startup.InstallId, root, Startup.ActiveRoot, Forbidden, ModFolder, StorageDestination.LocalFixedDrive);
+            // Design section 2.4: before the first load has finished there is no location to redirect from; the next first load uses the choice.
+            var status = StorageFiles.Read(Layout.CommitPath, out StorageCommitRecord? commit);
+            if (status == StorageReadStatus.Absent)
+                result = root is null
+                    ? "A new installation keeps its data in a data root; choose a folder."
+                    : StorageFirstLoad.ChooseRoot(Layout, Startup.InstallId, root, Forbidden, ModFolder, StorageDestination.LocalFixedDrive);
+            else
+                // The recorded location, also when this load could not use it (the redirect commits at the next load, before that root is opened).
+                result = StorageRedirect.Choose(Layout, Startup.InstallId, root, status == StorageReadStatus.Read ? commit!.Root : Startup.ActiveRoot,
+                    Forbidden, ModFolder, StorageDestination.LocalFixedDrive);
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
             result = $"The choice could not be checked ({exception.GetType().Name}).";
         }
         ReadRedirect();
+        firstLoadChoice.Reset();
         return result;
+    }
+
+    /// <summary>
+    /// r6 (design section 2.4): this load is unavailable because its data root
+    /// could not be used, and Settings offers "Choose a data root" (or the
+    /// take-over). The choice is recorded only, and every check runs again at
+    /// the next load; nothing is created now.
+    /// </summary>
+    internal bool CanRecoverRoot =>
+        Startup is { Kind: StorageStartupKind.Unavailable, RootIssue.Offer: StorageRootOffer.ChooseRoot or StorageRootOffer.TakeOver or StorageRootOffer.TryAgain,
+            InstallId: not null };
+
+    /// <summary>r6 (2.4): a new installation's chosen first data root that differs from the default, if any. Read at most every 2 s.</summary>
+    internal string? FirstLoadChoice => firstLoadChoice.Get(ReadFirstLoadChoice);
+
+    /// <summary>r6 (2.4): withdraws a new installation's chosen first data root; the next first load uses the default again.</summary>
+    internal string? WithdrawFirstLoadChoice()
+    {
+        firstLoadChoice.Reset();
+        if (Startup.InstallId is not { } id)
+            return "This installation's id is not in place yet; reload the plugin first.";
+        try
+        {
+            return StorageFirstLoad.ChooseRoot(Layout, id, Roots.DefaultRoot, Forbidden, ModFolder, _ => true);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            return $"It could not be recorded ({exception.GetType().Name}).";
+        }
+    }
+
+    private string? ReadFirstLoadChoice()
+    {
+        try
+        {
+            return StorageFiles.Read(Layout.CommitPath, out StorageCommitRecord? _) == StorageReadStatus.Absent &&
+                StorageFirstLoad.Chosen(Layout) is { } chosen && !StorageLayout.SameRoot(chosen, Roots.DefaultRoot)
+                ? chosen
+                : null;
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            return null;
+        }
     }
 
     /// <summary>r6: withdraws a pending "Use this data root"; true when none remains.</summary>
@@ -531,35 +589,40 @@ internal sealed class StorageLocationRun
     /// <summary>
     /// r6 (design section 4.2): "Compress RSC files" applied at once, in the
     /// running process: the folder sequence runs off the framework thread.
-    /// If another game process holds the record lock, it is retried once a
-    /// second for up to 30 s, then left to the next idle moment.
+    /// Changes are applied one at a time by one task, always to the latest
+    /// choice: a change made while another is being applied is applied next,
+    /// and an older choice never finishes after a newer one. If another game
+    /// process holds the record lock, it is retried once a second for up to
+    /// 30 s (or until a newer choice is made), then left to the next idle moment.
+    /// The task is waited for at unload, and this load's holds are kept until it has ended.
     /// </summary>
     internal void ApplyCompressionNow(bool on)
     {
         if (!Ready)
             return;
-        _ = Task.Run(async () =>
+        var choice = LazyInitializer.EnsureInitialized(ref setting, () => new StorageLatestChoice<bool>(ApplySettingAsync, stopping.Token,
+            exception => log($"RSC storage: the compression setting could not be applied ({exception.GetType().Name}).")));
+        choice.Set(on);
+    }
+
+    private async Task ApplySettingAsync(bool on, Func<bool> superseded, CancellationToken cancellationToken)
+    {
+        var until = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+        while (!cancellationToken.IsCancellationRequested)
         {
-            var until = DateTime.UtcNow + TimeSpan.FromSeconds(30);
-            while (!stopping.IsCancellationRequested)
-            {
-                ApplyFolderCompression(on);
-                if (!FolderNotes.Contains(StorageCompressionFolders.LockBusyNote) || DateTime.UtcNow >= until)
-                    break;
-                lock (gate)
-                    workMessage = "Compression setting: waiting for another game process.";
-                try
-                {
-                    await Task.Delay(TimeSpan.FromSeconds(1), stopping.Token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    return;
-                }
-            }
-            if (Commit is { } commit)
-                Report(StorageWork.SettingChanged(Layout, locks, commit, on), on ? "New files are compressed from now on." : "New files are no longer compressed. Nothing was decompressed.");
-        });
+            ApplyFolderCompression(on);
+            if (!FolderNotes.Contains(StorageCompressionFolders.LockBusyNote) || DateTime.UtcNow >= until)
+                break;
+            lock (gate)
+                workMessage = "Compression setting: waiting for another game process.";
+            await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken).ConfigureAwait(false);
+            // A newer choice is applied next; this one stops waiting.
+            if (superseded())
+                return;
+        }
+        if (!superseded() && !cancellationToken.IsCancellationRequested && Commit is { } commit)
+            Report(StorageWork.SettingChanged(Layout, locks, commit, on),
+                on ? "New files are compressed from now on." : "New files are no longer compressed. Nothing was decompressed.");
     }
 
     /// <summary>D-A: whether the one-time upgrade notice is due. Read at most every 2 s.</summary>
@@ -754,6 +817,16 @@ internal sealed class StorageLocationRun
         }
         try
         {
+            // r6: a compression-setting change stops between folder attempts; its folder call is never interrupted.
+            if (setting?.Running is { } settingTask && !settingTask.Wait(UnloadWait))
+                log("RSC storage: the compression setting change did not stop within the 5 s bound; this load's storage holds are kept until it has.");
+        }
+        catch (AggregateException)
+        {
+            // Logged by the task itself where it could be.
+        }
+        try
+        {
             // r6: the background worker stops between files; an in-flight native call is never interrupted.
             if (backgroundTask is not null && !backgroundTask.Wait(UnloadWait))
                 log("RSC storage: stored-file work did not stop within the 5 s bound (a file's native call may still be running); " +
@@ -772,6 +845,17 @@ internal sealed class StorageLocationRun
     /// </summary>
     internal void ReleaseInUse()
     {
+        // r6: the slot, the root hold and the in-use hold protect the files the background worker and a setting change
+        // may still touch. If either outlived the unload wait, they are released only when it has wholly exited.
+        if (StorageDeferredRelease.After([backgroundTask, setting?.Running], ReleaseHolds))
+            log("RSC storage: this load's storage holds are kept until its stored-file work has stopped.");
+    }
+
+    /// <summary>The slot, then the root hold, then the in-use hold; once.</summary>
+    private void ReleaseHolds()
+    {
+        if (Interlocked.Exchange(ref released, 1) != 0)
+            return;
         Interlocked.Exchange(ref slot, null)?.Dispose();
         Interlocked.Exchange(ref rootHold, null)?.Dispose();
         Interlocked.Exchange(ref inUse, null)?.Dispose();

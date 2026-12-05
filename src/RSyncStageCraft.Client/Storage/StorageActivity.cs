@@ -13,7 +13,11 @@ namespace RSyncStageCraft.Core.Storage;
 /// worker holds a file, a foreground step is queued behind that one file and
 /// continues as soon as it is closed.</item>
 /// <item>The worker takes one file at a time (<see cref="TryTakeFile"/>), and
-/// only when no foreground work is in the gate, so foreground work has priority.</item>
+/// only when no foreground work is in the gate and none is waiting, so
+/// foreground work has priority: a step that waits holds a reservation from
+/// the moment it starts waiting, and the worker cannot take another file
+/// until that step has entered (or was cancelled). A step therefore waits
+/// behind at most one file.</item>
 /// </list>
 /// One gate serves the whole game process (<see cref="Shared"/>), so a worker
 /// that outlived an unload still yields to the next load's foreground work.
@@ -22,6 +26,7 @@ public sealed class StorageActivityGate
 {
     private readonly object sync = new();
     private int foreground;
+    private int waiting;
     private TaskCompletionSource? fileClosed;
 
     /// <summary>The game process's gate.</summary>
@@ -37,6 +42,26 @@ public sealed class StorageActivityGate
         }
     }
 
+    /// <summary>Foreground steps waiting for the worker's one file to close (each holds a reservation).</summary>
+    public int Waiting
+    {
+        get
+        {
+            lock (sync)
+                return waiting;
+        }
+    }
+
+    /// <summary>True when foreground work is in the gate or waiting for it: the worker yields.</summary>
+    public bool ForegroundActive
+    {
+        get
+        {
+            lock (sync)
+                return foreground != 0 || waiting != 0;
+        }
+    }
+
     /// <summary>True while the worker holds a file.</summary>
     public bool WorkerHoldsFile
     {
@@ -47,7 +72,11 @@ public sealed class StorageActivityGate
         }
     }
 
-    /// <summary>A foreground step, if the worker holds no file now; otherwise null (queue the step and try again).</summary>
+    /// <summary>
+    /// A foreground step, if the worker holds no file now; otherwise null
+    /// (queue the step and try again). It reserves nothing: a step that must
+    /// not wait behind more than one file uses <see cref="EnterAsync"/>.
+    /// </summary>
     public IDisposable? TryEnter()
     {
         lock (sync)
@@ -66,19 +95,34 @@ public sealed class StorageActivityGate
     /// </summary>
     public async Task<IDisposable> EnterAsync(CancellationToken cancellationToken = default)
     {
-        while (true)
+        Task closed;
+        lock (sync)
         {
-            Task closed;
-            lock (sync)
+            if (fileClosed is null)
             {
-                if (fileClosed is null)
-                {
-                    foreground++;
-                    return new Entry(this);
-                }
-                closed = fileClosed.Task;
+                foreground++;
+                return new Entry(this);
             }
+            // The reservation: from now on the worker takes no new file until this step has entered or was cancelled.
+            waiting++;
+            closed = fileClosed.Task;
+        }
+        try
+        {
             await closed.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            lock (sync)
+                waiting--;
+            throw;
+        }
+        lock (sync)
+        {
+            // The file is closed and no new one was taken while this step waited; the reservation becomes the entry.
+            waiting--;
+            foreground++;
+            return new Entry(this);
         }
     }
 
@@ -87,7 +131,7 @@ public sealed class StorageActivityGate
     {
         lock (sync)
         {
-            if (foreground != 0 || fileClosed is not null)
+            if (foreground != 0 || waiting != 0 || fileClosed is not null)
                 return null;
             fileClosed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             return new FileTurn(this);

@@ -704,9 +704,11 @@ public static class StorageFirstLoad
     }
 
     /// <summary>
-    /// The first load at <see cref="StorageRootContext.DefaultRoot"/>. Null
-    /// with <paramref name="commit"/> and <paramref name="use"/> set when the
-    /// record was written and the root is held shared; otherwise why not, with
+    /// The first load at <see cref="StorageRootContext.DefaultRoot"/>, or at
+    /// the root the owner chose for it (design section 2.4: "Choose a data
+    /// root" when the default cannot be used). Null with
+    /// <paramref name="commit"/> and <paramref name="use"/> set when the record
+    /// was written and the root is held shared; otherwise why not, with
     /// <paramref name="issue"/> naming what Settings offers.
     /// </summary>
     public static string? Run(StorageStartupContext context, StorageRootContext roots, string installId, List<string> notes,
@@ -714,11 +716,92 @@ public static class StorageFirstLoad
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(roots);
+        var target = Chosen(context.Layout) ?? roots.DefaultRoot;
+        var chosen = !StorageLayout.SameRoot(target, roots.DefaultRoot);
+        var refusal = RunAt(context, roots, target, installId, notes, out commit, out use, out issue);
+        if (!chosen)
+            return refusal;
+        // The same checks and wording, about the chosen root.
+        static string? Relabel(string? text) => text?.Replace("the default data root", "the chosen data root", StringComparison.Ordinal)
+            .Replace("The default data root", "The chosen data root", StringComparison.Ordinal);
+        if (issue is not null)
+            issue = issue with { Reason = Relabel(issue.Reason)! };
+        for (var index = 0; index < notes.Count; index++)
+            notes[index] = Relabel(notes[index])!;
+        return Relabel(refusal);
+    }
+
+    /// <summary>The root recorded for this installation's first load (the default, or the one the owner chose); null when none is recorded or it cannot be read.</summary>
+    public static string? Chosen(StorageLayout layout)
+    {
+        ArgumentNullException.ThrowIfNull(layout);
+        return Read(layout, out var record) == StorageReadStatus.Read ? record!.Root : null;
+    }
+
+    /// <summary>
+    /// Design section 2.4: "Choose a data root" before the first load has
+    /// finished (no location record yet): the next load sets up
+    /// <paramref name="root"/> instead of the default, with every check of
+    /// 2.1 and 2.2 run there (a root that holds something not this
+    /// installation's is then offered for the take-over). Nothing is created
+    /// now. Null when recorded, otherwise why not.
+    /// </summary>
+    public static string? ChooseRoot(StorageLayout layout, string installId, string root, IReadOnlyList<string> forbidden, Func<string?> modFolder,
+        Func<string, bool> isLocalFixed)
+    {
+        ArgumentNullException.ThrowIfNull(layout);
+        if (StorageFiles.Read(layout.CommitPath, out StorageCommitRecord? _) != StorageReadStatus.Absent)
+            return "This installation's data root is already set up; use the locations below instead.";
+        if (StorageDestination.Normalize(root, out var normalizeRefusal) is not { } full)
+            return normalizeRefusal;
+        if (!isLocalFixed(full))
+            return "That folder is not on a local fixed drive.";
+        if (StorageFiles.LinkInPath(full))
+            return "Part of that path is a link, a junction or a file.";
+        if (StorageDestination.WithModFolder(forbidden, modFolder, out var modRefusal) is not { } guarded)
+            return modRefusal;
+        foreach (var other in guarded.Append(layout.ConfigDirectory))
+        {
+            try
+            {
+                if (StorageDestination.Overlaps(full, StorageLayout.Normalize(other)))
+                    return "That folder overlaps the plugin's settings, the game, Dalamud or Penumbra's mod folder.";
+            }
+            catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+            }
+        }
+        switch (Read(layout, out var record))
+        {
+            case StorageReadStatus.Unreadable:
+                return "The new installation's setup record could not be read; nothing was recorded.";
+            case StorageReadStatus.Absent:
+                record = new StorageFirstLoadRecord(StorageFirstLoadRecord.CurrentFormat, installId, full, 0, StorageFirstLoadRecord.AttemptsPerTry, []);
+                break;
+            default:
+                // Earlier attempts stay listed (their folders are never removed automatically); the count starts again for the new root.
+                record = record! with { InstallId = installId, Root = full, FailedRenames = 0, Allowance = StorageFirstLoadRecord.AttemptsPerTry };
+                break;
+        }
+        try
+        {
+            StorageFiles.Write(layout.FirstLoadPath, record);
+            return null;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return $"The choice could not be saved ({exception.GetType().Name}).";
+        }
+    }
+
+    private static string? RunAt(StorageStartupContext context, StorageRootContext roots, string target, string installId, List<string> notes,
+        out StorageCommitRecord? commit, out StorageRootUse? use, out StorageRootIssue? issue)
+    {
         commit = null;
         use = null;
         issue = null;
         var layout = context.Layout;
-        if (StorageDestination.Normalize(roots.DefaultRoot, out var normalizeRefusal) is not { } root)
+        if (StorageDestination.Normalize(target, out var normalizeRefusal) is not { } root)
             return "the default data root is not a valid folder path (" + normalizeRefusal?.TrimEnd('.') + ")";
         var refusal = DefaultRootRefusal(context, roots, root);
         if (refusal is not null)
@@ -952,8 +1035,12 @@ public static class StorageFirstLoad
                 "held its folder); use Try again in Settings, Storage";
         }
         var last = record.Attempts.LastOrDefault();
+        var parentFolder = Path.GetDirectoryName(root);
         StorageFirstLoadAttempt attempt;
-        if (last is { State: StorageFirstLoadState.Building } && Contents(last.Staging, installId, requireAll: true) is null)
+        // A staging folder is resumed only for the root it was made for (another root's, after a new choice, stays listed).
+        if (last is { State: StorageFirstLoadState.Building } && parentFolder is not null &&
+            string.Equals(StorageLayout.Normalize(last.Staging), Path.Combine(parentFolder, StagingName(root, installId, last.AttemptId)), StringComparison.OrdinalIgnoreCase) &&
+            Contents(last.Staging, installId, requireAll: true) is null)
         {
             // Resumed: the last staging folder holds exactly its full contents, so its rename is retried.
             attempt = last;
