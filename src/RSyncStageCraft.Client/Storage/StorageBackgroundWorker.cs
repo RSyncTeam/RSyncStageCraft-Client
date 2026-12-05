@@ -82,7 +82,15 @@ public sealed class StorageBackgroundWorker
     public StorageBackgroundWorker(StorageWorkerContext context) => this.context = context ?? throw new ArgumentNullException(nameof(context));
 
     /// <summary>The status line, for Settings, Storage. Names no path.</summary>
-    public string? Progress => dropped is { } kept && progress != kept ? progress + " " + kept : progress;
+    public string? Progress
+    {
+        get
+        {
+            var now = progress;
+            var kept = dropped;
+            return kept is null || now == kept ? now : now is null ? kept : now + " " + kept;
+        }
+    }
 
     /// <summary>Test seam: called with a point name and the file's hash at each step of a file; a throw stops the worker there, as a crash would.</summary>
     internal Action<string, string>? Checkpoint { get; set; }
@@ -180,7 +188,7 @@ public sealed class StorageBackgroundWorker
         if (open.Count != 0)
         {
             // Nothing is written while it waits, so a file that stays in use costs one read of the record per poll.
-            progress = "Stored-file work is waiting: a file it must finish checking is in use.";
+            progress = "Stored-file work is waiting: a file it must finish checking is in use by a drawn appearance or another program.";
             return BlockedPoll;
         }
         if (wanted == StorageFileOperation.None)
@@ -458,10 +466,17 @@ public sealed class StorageBackgroundWorker
             EndOrderly(hash, store, needsHash: begun.NeedsHash || wasOpen);
             if (state0 == CompressionOpen.Busy)
                 return Busy(hash, counting);
-            // A recovery whose file could not be opened is tried again after the busy wait, never at once (no loop of record writes).
             if (counting is null)
-                busyUntil[hash] = context.UtcNow() + BusyRetry;
-            counting?.Skip();
+            {
+                // A recovery whose file cannot be opened at all (gone from under the handle, replaced by a link or a folder) cannot be
+                // verified: a hash STOP names it, kept as found, rather than a silent retry every busy wait.
+                RaiseStop(StorageStopKind.Hash, hash, store,
+                    $"STOP: stored file {Short(hash)} could not be opened to verify it after an unfinished change ({state0}). It was kept as found; " +
+                    "nothing more was changed. Run \"Check stored files\" once it can be read.",
+                    entry => entry with { Open = false, NeedsHash = true });
+                return TimeSpan.Zero;
+            }
+            counting.Skip();
             return TimeSpan.Zero;
         }
         long? fileOnDisk;
@@ -686,16 +701,18 @@ public sealed class StorageBackgroundWorker
         Func<StorageLocationState, StorageLocationState>? also = null)
     {
         var stop = Stop(kind, hash, text);
-        Record(state =>
+        var kept = Record(state =>
         {
             // An interrupt STOP is never replaced by another STOP: it is cleared only by D-E or the owner's reset.
             var next = state.Stop is { Kind: StorageStopKind.Interrupt } ? state : state with { Stop = stop };
             if (hash is not null && entryChange is not null && next.Entry(hash, store) is { } entry)
                 next = next.WithEntry(hash, entryChange(entry));
             return also is null ? next : also(next);
-        });
+        }, "the STOP below was not recorded, so it is not in force; the file's entry was left as it was, so its next attempt checks it first");
         round = null;
-        progress = text;
+        // A STOP that could not be recorded is not shown as one in force.
+        if (kept)
+            progress = text;
     }
 
     private StorageStopMarker Stop(StorageStopKind kind, string? hash, string text)
@@ -744,20 +761,24 @@ public sealed class StorageBackgroundWorker
     /// is not kept: it is shown, and the file's entry is left as it is, so
     /// the next start treats it as 4.3 says.
     /// </summary>
-    private void Record(Func<StorageLocationState, StorageLocationState?> change)
+    private bool Record(Func<StorageLocationState, StorageLocationState?> change,
+        string dropped = "the file's entry was left as it was, so its next attempt checks it first")
     {
         if (unwritten.Count != 0)
         {
             unwritten.Add(change);
-            return;
+            return true;
         }
         var failure = Change(change);
         if (failure is null)
-            return;
+            return true;
         if (Retryable(failure))
+        {
             unwritten.Add(change);
-        else
-            Dropped(failure);
+            return true;
+        }
+        Dropped(failure, dropped);
+        return false;
     }
 
     /// <summary>Writes the outcomes kept by <see cref="Record"/>, oldest first. Null when none remains.</summary>
@@ -770,7 +791,7 @@ public sealed class StorageBackgroundWorker
                 if (Retryable(failure))
                     return failure;
                 // Dropped, as in Record: it would never be written.
-                Dropped(failure);
+                Dropped(failure, "it was dropped; nothing that changes a file depends on it, and any file entry is checked again first");
             }
             unwritten.RemoveAt(0);
         }
@@ -786,9 +807,9 @@ public sealed class StorageBackgroundWorker
     private static bool Retryable(string failure) => failure != StorageCompressionStates.TooMany;
 
     /// <summary>A dropped outcome stays shown with the status line for the rest of this load.</summary>
-    private void Dropped(string failure)
+    private void Dropped(string failure, string what)
     {
-        dropped = "An outcome could not be recorded: " + failure + "; the file's entry was left as it was, so its next attempt checks it first.";
+        dropped = "An outcome could not be recorded (" + failure + "): " + what + ".";
         progress = dropped;
     }
 

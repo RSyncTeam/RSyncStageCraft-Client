@@ -412,10 +412,24 @@ public sealed class StorageR6Tests : IDisposable
         // The file may have changed: it still needs its hash, so it is never treated as complete without one (row 11).
         Assert.True(entry.NeedsHash);
 
+        if (refused == CompressionOpen.Failed)
+        {
+            // A file that cannot be opened at all cannot be verified: a hash STOP names it, and only a check that reads every file clears it.
+            Assert.Equal(StorageStopKind.Hash, State().Stop!.Kind);
+            Assert.Equal(target, State().Stop!.Hash);
+        }
+        else
+        {
+            Assert.Null(State().Stop);
+        }
+
         // Once it can be opened (a later idle moment, a new worker), it is hashed first, then completed.
         compression.OpenOverride = _ => null;
         compression.Log.Clear();
+        if (refused == CompressionOpen.Failed)
+            Assert.Null(StorageWork.RequestCheck(layout, Locks(), Commit()));
         Drain(Worker());
+        Assert.Null(State().Stop);
         Assert.Null(State().Entry(target));
         var read = compression.Log.FindIndex(line => line == "read " + files[0]);
         Assert.True(read >= 0);
