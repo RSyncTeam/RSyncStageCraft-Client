@@ -100,17 +100,17 @@ public sealed class StorageRootModeTests : IDisposable
     }
 
     [Fact]
-    public void AWriteWaitsForTheRecordLockAndWritesOnceItIsFree()
+    public async Task AWriteWaitsForTheRecordLockAndWritesOnceItIsFree()
     {
         var a = Data("waits");
         var held = new FileStorageLocks(layout).TryRecord();
         Assert.NotNull(held);
         var writer = Task.Run(() => StorageRootModes.RecordIfAbsent(layout, a, StorageRootMode.HandsOff, DateTime.UtcNow));
-        Thread.Sleep(200);
+        await Task.Delay(200);
         Assert.False(writer.IsCompleted);
         Assert.Null(StorageRootModes.Recorded(layout, a));
         held!.Dispose();
-        Assert.Equal(StorageRootMode.HandsOff, writer.Result);
+        Assert.Equal(StorageRootMode.HandsOff, await writer);
         Assert.Equal(StorageRootMode.HandsOff, StorageRootModes.Recorded(layout, a));
     }
 

@@ -211,7 +211,14 @@ public sealed class StorageSessionTests : IDisposable
         var readOnAnotherThread = false;
         Assert.Equal(1, source.Sweep(session =>
         {
-            readOnAnotherThread = Task.Run(() => source.Current).Wait(TimeSpan.FromSeconds(10));
+            // A thread-pool read signalled through an event (not a blocking wait on a task: xUnit1031).
+            using var read = new ManualResetEventSlim();
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                _ = source.Current;
+                read.Set();
+            });
+            readOnAnotherThread = read.Wait(TimeSpan.FromSeconds(10));
             return false;
         }));
         Assert.True(readOnAnotherThread);
@@ -276,7 +283,7 @@ public sealed class StorageSessionTests : IDisposable
     }
 
     [Fact]
-    public void AHoldSetIsCountedUnderTheSessionItsFilesWereTakenFrom()
+    public async Task AHoldSetIsCountedUnderTheSessionItsFilesWereTakenFrom()
     {
         var fixture = HumanCatalogueFixture.Create();
         folders.Add(fixture.Folder);
@@ -293,8 +300,8 @@ public sealed class StorageSessionTests : IDisposable
         // Tagged, but holding nothing yet (an admitted human waiting for a slot belongs to no session).
         Assert.False(coordinator.Holding(oldSession));
 
-        var (ready, refusal) = HumanCatalogueSpawnPreparation.PrepareAsync(HumanCatalogueFixture.Label, false, new HumanCatalogueStore(fixture.Root),
-            fixture.Current(), default).GetAwaiter().GetResult();
+        var (ready, refusal) = await HumanCatalogueSpawnPreparation.PrepareAsync(HumanCatalogueFixture.Label, false, new HumanCatalogueStore(fixture.Root),
+            fixture.Current(), default);
         Assert.True(ready is not null, refusal);
         Assert.True(set.Take(ready!.Holds));
         Assert.True(coordinator.Holding(oldSession));
