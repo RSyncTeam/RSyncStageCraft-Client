@@ -1492,6 +1492,29 @@ public sealed class ReleaseDebugSeparationTests
     }
 
     [Fact]
+    public void AWorkerIsAdmittedOnlyForTheSessionPublishedUnderTheGate()
+    {
+        // Codex's review of 30583d4: StartWorker decides admission from the session published under the gate, never from a
+        // read of the session source made before it, and the switch publishes its session before its worker handoff.
+        const string run = "RSyncStageCraft.StorageLocationRun";
+        const string starts = "RSyncStageCraft.Core.Storage.StorageWorkerStarts";
+        var start = Plugin.Sequence(new MethodName(run, "StartWorker")).ToList();
+        Assert.Contains(start, call => call.Type == starts && call.Name == "MayStart");
+        Assert.DoesNotContain(start, call => call.Type == "RSyncStageCraft.Core.Storage.StorageSessionSource" && call.Name == "get_Current");
+
+        Assert.Contains(Plugin.Sequence(new MethodName(run, "ComposeAtLoad")), call => call.Type == starts && call.Name == "Publish");
+
+        var machine = Plugin.TypeNames.Single(name => name.StartsWith(run, StringComparison.Ordinal) &&
+            name.Contains("<SwitchCoreAsync>", StringComparison.Ordinal));
+        var calls = Plugin.Sequence(new MethodName(machine, "MoveNext")).ToList();
+        var publish = calls.FindIndex(call => call.Type == starts && call.Name == "Publish");
+        var handOff = calls.FindIndex(call => call.Type == run && call.Name == "HandOffWorkerAsync");
+        Assert.True(publish >= 0, "the switch never publishes its session");
+        Assert.True(handOff >= 0, "the switch never hands the worker off");
+        Assert.True(publish < handOff, "the switch publishes its session after its worker handoff");
+    }
+
+    [Fact]
     public void AnAppearanceOperationUsesTheAuthoringItsDrawCaptured()
     {
         // Codex's review of 57aab98: Appearances' Run receives the authoring instance its action uses and never reads the

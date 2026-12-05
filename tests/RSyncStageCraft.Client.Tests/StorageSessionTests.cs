@@ -84,6 +84,73 @@ public sealed class StorageSessionTests : IDisposable
     }
 
     [Fact]
+    public async Task AHandsOffLoadThenManagedNeverCleansUpAtTheStoresFirstUse()
+    {
+        // Codex's review of 30583d4: loaded hands-off (its store not made), then "Let RSC manage this data root", then the
+        // store's first use. That use removes nothing: no foreign name, and not even RSC's own (only the load, a switch's
+        // set-up or the explicit action removes those).
+        var session = Session("hands-off-then-managed", AppearanceCacheMode.HandsOff, StorageRootMode.HandsOff, new Hold());
+        var guid = Guid.NewGuid().ToString("N");
+        var files = new[]
+        {
+            Path.Combine(session.CatalogueRoot, "blobs", new string('a', 64) + "." + guid + HumanCatalogueStore.TemporaryExtension),
+            Path.Combine(session.CatalogueRoot, "blobs", "foreign" + HumanCatalogueStore.TemporaryExtension),
+            Path.Combine(session.CatalogueRoot, "entries", guid + "." + guid + HumanCatalogueStore.TemporaryExtension),
+            Path.Combine(session.CatalogueRoot, "entries", "notes.0123" + HumanCatalogueStore.TemporaryExtension),
+        };
+        foreach (var file in files)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+            await File.WriteAllBytesAsync(file, [1]);
+        }
+
+        await session.Cache.ManageAsync();
+        Assert.Equal(AppearanceCacheMode.Managed, session.Cache.Mode);
+        _ = session.Store();
+
+        Assert.All(files, file => Assert.True(File.Exists(file), file));
+        session.Dispose();
+    }
+
+    [Fact]
+    public async Task AManagedLoadRemovesOnlyRscsOwnTemporaryNamesAndAHandsOffLoadNone()
+    {
+        // Codex's review of 30583d4 (the owner's clean-up choice): own names only, at start-up too.
+        foreach (var (name, cacheMode, mode, removed) in new[]
+        {
+            ("managed-load", AppearanceCacheMode.Managed, StorageRootMode.Managed, 2),
+            ("hands-off-load", AppearanceCacheMode.HandsOff, StorageRootMode.HandsOff, 0),
+        })
+        {
+            var session = Session(name, cacheMode, mode, new Hold());
+            var guid = Guid.NewGuid().ToString("N");
+            var own = new[]
+            {
+                Path.Combine(session.CatalogueRoot, "blobs", new string('c', 64) + "." + guid + HumanCatalogueStore.TemporaryExtension),
+                Path.Combine(session.CatalogueRoot, "entries", guid + "." + guid + HumanCatalogueStore.TemporaryExtension),
+            };
+            var foreign = new[]
+            {
+                Path.Combine(session.CatalogueRoot, "blobs", "abc.0123" + HumanCatalogueStore.TemporaryExtension),
+                Path.Combine(session.CatalogueRoot, "blobs", new string('E', 64) + "." + guid + HumanCatalogueStore.TemporaryExtension),
+                Path.Combine(session.CatalogueRoot, "entries", new string('d', 64) + "." + guid + HumanCatalogueStore.TemporaryExtension),
+                Path.Combine(session.CatalogueRoot, "entries", "partial" + HumanCatalogueStore.TemporaryExtension),
+            };
+            foreach (var file in own.Concat(foreign))
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+                await File.WriteAllBytesAsync(file, [1]);
+            }
+
+            Assert.Equal(removed, session.PrepareStoreAtLoad());
+
+            Assert.All(own, file => Assert.Equal(removed == 0, File.Exists(file)));
+            Assert.All(foreign, file => Assert.True(File.Exists(file), file));
+            session.Dispose();
+        }
+    }
+
+    [Fact]
     public async Task TheOldSessionDrainsUntilNothingUsesOrHoldsItAndItsStoreIsMadeHandsOff()
     {
         var source = new StorageSessionSource();

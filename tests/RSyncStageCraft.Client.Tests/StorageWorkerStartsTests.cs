@@ -120,6 +120,94 @@ public sealed class StorageWorkerStartsTests
         }
     }
 
+    [Fact]
+    public async Task AStartDelayedPastALaterPublicationIsRefusedAndTheCurrentWorkerIsNotDisplaced()
+    {
+        // Codex's review of 30583d4, forced: B's deferred start reads B as current, then pauses before the run's gate. C is
+        // published (its switch commits) and its handoff starts C's worker. B's start then reaches the gate: it is refused, so
+        // no obsolete worker takes the lease, and C's worker stays the running one. (Gate, Publish and StartWorker below
+        // follow StorageLocationRun: publication and admission under one lock.)
+        var starts = new StorageWorkerStarts();
+        var gate = new object();
+        object a = "A", b = "B", c = "C";
+        object? running = null;
+        var admitted = new List<object>();
+        void Publish(object session)
+        {
+            lock (gate)
+                starts.Publish(session);
+        }
+        void StartWorker(object session)
+        {
+            lock (gate)
+            {
+                if (!starts.MayStart(session) || ReferenceEquals(running, session))
+                    return;
+                running = session;
+                admitted.Add(session);
+            }
+        }
+
+        Publish(a);
+        StartWorker(a);
+        Publish(b);
+        var observed = new SemaphoreSlim(0);
+        var resume = new SemaphoreSlim(0);
+        var delayed = Task.Run(async () =>
+        {
+            var current = b;
+            observed.Release();
+            await resume.WaitAsync();
+            StartWorker(current);
+        });
+        Assert.True(await observed.WaitAsync(TimeSpan.FromSeconds(30)));
+
+        Publish(c);
+        StartWorker(c);
+        resume.Release();
+        await delayed.WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.Equal(new[] { a, c }, admitted);
+        Assert.Same(c, running);
+    }
+
+    [Fact]
+    public void AWorkerAdmittedBeforeAPublicationIsTheOneTheHandoffSees()
+    {
+        // The other order: the delayed start reaches the gate first, so it is admitted, and the switch's handoff, which reads
+        // the running worker under the same gate after publishing, finds it and cancels it.
+        var starts = new StorageWorkerStarts();
+        object b = "B", c = "C";
+        starts.Publish(b);
+        Assert.True(starts.MayStart(b));
+        starts.Publish(c);
+        Assert.False(starts.MayStart(b));
+        Assert.True(starts.MayStart(c));
+    }
+
+    [Fact]
+    public void ADeferredStartOfThePublishedSessionStillRunsAndNoneIsAdmittedAfterTheUnload()
+    {
+        // Admission never drops the current session's pending start: it runs when its task ends and is admitted.
+        var starts = new StorageWorkerStarts();
+        object b = "B";
+        starts.Publish(b);
+        var old = new TaskCompletionSource();
+        var admitted = 0;
+        starts.StartWhenEnded(old.Task, () =>
+        {
+            if (starts.MayStart(b))
+                admitted++;
+        }, entry: null);
+        old.SetResult();
+        Assert.Equal(1, admitted);
+
+        starts.Close();
+        Assert.False(starts.MayStart(b));
+        starts.Publish(b);
+        Assert.False(starts.MayStart(b));
+    }
+
     private sealed class Entry : IDisposable
     {
         public bool Disposed { get; private set; }

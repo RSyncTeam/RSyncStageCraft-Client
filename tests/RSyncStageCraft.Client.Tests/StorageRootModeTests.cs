@@ -129,21 +129,27 @@ public sealed class StorageRootModeTests : IDisposable
     {
         var catalogue = Path.Combine(root, "data", "saved-looks");
         _ = new HumanCatalogueStore(catalogue);
-        var blobLeftover = Path.Combine(catalogue, "blobs", "abc.0123.tmp");
-        var entryLeftover = Path.Combine(catalogue, "entries", "def.4567.tmp");
+        // RSC's own names (Codex's review of 30583d4: only those are ever removed), and a foreign one that is always kept.
+        var guid = Guid.NewGuid().ToString("N");
+        var blobLeftover = Path.Combine(catalogue, "blobs", new string('a', 64) + "." + guid + ".tmp");
+        var entryLeftover = Path.Combine(catalogue, "entries", guid + "." + guid + ".tmp");
+        var foreign = Path.Combine(catalogue, "blobs", "abc.0123.tmp");
         var owners = Path.Combine(catalogue, "blobs", "owner-file.txt");
         File.WriteAllBytes(blobLeftover, [1]);
         File.WriteAllBytes(entryLeftover, [2]);
+        File.WriteAllBytes(foreign, [4]);
         File.WriteAllBytes(owners, [3]);
 
         var handsOff = new HumanCatalogueStore(catalogue, HumanCatalogueStore.DefaultLimitBytes, removeLeftovers: false);
         Assert.True(File.Exists(blobLeftover));
         Assert.True(File.Exists(entryLeftover));
-        Assert.Equal(2, handsOff.LeftoverTemporaryFiles().Count);
+        Assert.Equal(3, handsOff.LeftoverTemporaryFiles().Count);
+        Assert.Equal(2, handsOff.LeftoverTemporaryFiles(ownNamesOnly: true).Count);
 
         Assert.Equal(2, handsOff.RemoveLeftoverTemporaryFiles());
         Assert.False(File.Exists(blobLeftover));
         Assert.False(File.Exists(entryLeftover));
+        Assert.True(File.Exists(foreign));
         Assert.True(File.Exists(owners));
     }
 
@@ -172,23 +178,32 @@ public sealed class StorageRootModeTests : IDisposable
 
         var store = new HumanCatalogueStore(catalogue, HumanCatalogueStore.DefaultLimitBytes, removeLeftovers: false);
         Assert.Equal(2, store.LeftoverTemporaryFiles(ownNamesOnly: true).Count);
-        Assert.Equal(2, store.RemoveLeftoverTemporaryFiles(ownNamesOnly: true));
+        Assert.Equal(2, store.RemoveLeftoverTemporaryFiles());
         Assert.False(File.Exists(ownBlob));
         Assert.False(File.Exists(ownEntry));
         Assert.All(kept, path => Assert.True(File.Exists(path), path));
     }
 
     [Fact]
-    public void AStoreOnAManagedRootStillRemovesItsLeftoversAtConstruction()
+    public void AStoreOnAManagedRootStillRemovesItsOwnLeftoversAtConstructionAndKeepsForeignOnes()
     {
+        // Codex's review of 30583d4 (the owner's clean-up choice): start-up removes RSC's own names only.
         var catalogue = Path.Combine(root, "data", "saved-looks");
         _ = new HumanCatalogueStore(catalogue);
-        var leftover = Path.Combine(catalogue, "blobs", "abc.0123.tmp");
+        var leftover = Path.Combine(catalogue, "blobs", new string('b', 64) + "." + Guid.NewGuid().ToString("N") + ".tmp");
+        var foreign = new[]
+        {
+            Path.Combine(catalogue, "blobs", "abc.0123.tmp"),
+            Path.Combine(catalogue, "entries", "partial.tmp"),
+        };
         File.WriteAllBytes(leftover, [1]);
+        foreach (var path in foreign)
+            File.WriteAllBytes(path, [2]);
 
         _ = new HumanCatalogueStore(catalogue);
 
         Assert.False(File.Exists(leftover));
+        Assert.All(foreign, path => Assert.True(File.Exists(path), path));
     }
 
     [Fact]

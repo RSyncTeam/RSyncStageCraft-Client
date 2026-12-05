@@ -328,11 +328,11 @@ internal sealed class StorageLocationRun
             Interlocked.Exchange(ref loadRootHold, null));
         if (mode == StorageRootMode.Managed)
         {
-            // The store is made now, at load, as before r6: its clean-up of leftover temporary files runs here, never later at an
-            // explicit action's first use of the store (which removes only RSC's own names).
+            // The store is made now, at load, as before r6: its clean-up of leftover temporary files (only RSC's own names) runs
+            // here, never later at an operation's first use of the store.
             try
             {
-                _ = session.Store();
+                _ = session.PrepareStoreAtLoad();
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
@@ -341,6 +341,8 @@ internal sealed class StorageLocationRun
             }
         }
         Sessions.MakeCurrent(session);
+        lock (gate)
+            starts.Publish(session);
         return session;
     }
 
@@ -661,11 +663,13 @@ internal sealed class StorageLocationRun
     {
         if (settingOn is not { } on)
             return;
-        // Read before the gate: the session source's lock is never taken inside the gate (the sweep takes them the other way).
-        var isCurrent = ReferenceEquals(Sessions.Current, session);
+        // Codex's review of 30583d4: admission is decided under the gate, against the session published under the gate (at
+        // load, and by a switch's commit before its handoff reads the running worker under the gate). A start delayed past a
+        // later publication is refused here; one admitted before it is the worker that handoff cancels. The session source's
+        // own Current is not read: its lock is never taken inside the gate.
         lock (gate)
         {
-            if (shutDown || slot is not { } own || ReferenceEquals(backgroundSession, session) || !isCurrent)
+            if (shutDown || slot is not { } own || ReferenceEquals(backgroundSession, session) || !starts.MayStart(session))
                 return;
             if (!session.Owned)
             {
@@ -1222,7 +1226,7 @@ internal sealed class StorageLocationRun
         }
     }
 
-    /// <summary>A deferred start: the worker of the session current when it runs (StartWorker checks the rest).</summary>
+    /// <summary>A deferred start: the worker of the session current when it runs (StartWorker admits only the published one).</summary>
     private void StartCurrentWorker()
     {
         if (!shutDown && Sessions.Current is { } current)
@@ -1374,6 +1378,10 @@ internal sealed class StorageLocationRun
             // whatever fails: the record has changed, so a failure below is logged and the worker handoff still runs.
             var current = prospective;
             prospective = null;
+            // Published first, under the gate: from here no worker of an earlier session is admitted (a delayed start for one
+            // is refused), and a worker admitted before is in backgroundTask when the handoff below reads it, so it is cancelled.
+            lock (gate)
+                starts.Publish(current);
             try
             {
                 Sessions.MakeCurrent(current);
@@ -1588,7 +1596,7 @@ internal sealed class StorageLocationRun
     internal Task<string> RemoveLeftoverTemporaryFilesAsync(CancellationToken cancellationToken) => InSessionAsync(async session =>
     {
         var cache = await session.Cache.RemoveLeftoverTemporaryFilesAsync(cancellationToken).ConfigureAwait(false);
-        var store = session.Store().RemoveLeftoverTemporaryFiles(ownNamesOnly: true);
+        var store = session.Store().RemoveLeftoverTemporaryFiles();
         return $"Removed {cache.Removed + store} leftover temporary file(s); nothing else was touched.";
     }, cancellationToken);
 

@@ -56,9 +56,12 @@ public sealed record StorageSessionRefusals(string? Journal, bool StaleRetention
 /// and every HV-6 preparation that works in this session, and is kept by a
 /// preparation's result until its hold set has taken the files. Hold sets
 /// are counted by the retention coordinator under this session's tag.</item>
-/// <item>The store is made at its first use. It removes its leftover
-/// temporary files at construction only while the session's cache is
-/// managed: never in a prospective, hands-off or draining session.</item>
+/// <item>The store is made at its first use, and then never removes
+/// anything. A managed session composed at load makes it at once
+/// (<see cref="PrepareStoreAtLoad"/>) and removes RSC's own leftover
+/// temporary names; a switch's managed session does so when it leaves
+/// prospective mode. Never in a prospective, hands-off or draining
+/// session, and never a foreign name.</item>
 /// <item>Disposal disposes the transfer client and releases the root hold
 /// (unless it was taken out for retention, <see cref="TakeRootHold"/>).</item>
 /// </list>
@@ -68,8 +71,6 @@ public sealed class StorageSession : IDisposable
 {
     private readonly object sync = new();
     private readonly long storeLimit;
-    // Composed by a switch (prospective at first): its store never runs the load's clean-up of every temporary name.
-    private readonly bool composedProspective;
     private HumanCatalogueStore? store;
     private StorageLockHold? rootHold;
     private StorageSessionRefusals refusals;
@@ -90,7 +91,6 @@ public sealed class StorageSession : IDisposable
         this.refusals = refusals ?? throw new ArgumentNullException(nameof(refusals));
         this.rootHold = rootHold;
         this.storeLimit = storeLimit;
-        composedProspective = cache.Mode == AppearanceCacheMode.Prospective;
     }
 
     /// <summary>The commit this session was composed for: its identity (root, catalogue id and generation).</summary>
@@ -173,18 +173,33 @@ public sealed class StorageSession : IDisposable
             uses--;
     }
 
-    /// <summary>The saved-looks store, made at its first use.</summary>
+    /// <summary>
+    /// The saved-looks store, made at its first use. Made here it never
+    /// removes anything (Codex's review of 30583d4: a session loaded hands-off
+    /// and then managed must not clean up at an operation's first use). Only
+    /// <see cref="PrepareStoreAtLoad"/>, <see cref="LeaveProspectiveAsync"/> and
+    /// the explicit action remove leftovers, and only RSC's own names.
+    /// </summary>
     public HumanCatalogueStore Store()
     {
         lock (sync)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
-            // Leftover temporary files are removed at construction only in a managed session composed at load (the load's
-            // clean-up, as before r6). A session composed by a switch removes only RSC's own temporary names, when it leaves
-            // prospective mode (Codex's review of 57aab98: never every *.tmp, whichever call makes the store first).
-            return store ??= new HumanCatalogueStore(CatalogueRoot, storeLimit,
-                removeLeftovers: Cache.Mode == AppearanceCacheMode.Managed && !composedProspective);
+            return store ??= new HumanCatalogueStore(CatalogueRoot, storeLimit, removeLeftovers: false);
         }
+    }
+
+    /// <summary>
+    /// At load (as before r6), a managed session's store is made at once and
+    /// removes its leftover temporary files: only RSC's own temporary names
+    /// (<see cref="HumanCatalogueStore.IsOwnTemporaryName"/>). Any other
+    /// session's store is made without removing anything. Returns how many were
+    /// removed.
+    /// </summary>
+    public int PrepareStoreAtLoad()
+    {
+        var made = Store();
+        return Cache.Mode == AppearanceCacheMode.Managed ? made.RemoveLeftoverTemporaryFiles() : 0;
     }
 
     /// <summary>
@@ -198,7 +213,7 @@ public sealed class StorageSession : IDisposable
         var managed = Mode == StorageRootMode.Managed;
         var trim = await Cache.LeaveProspectiveAsync(managed, cancellationToken).ConfigureAwait(false);
         if (managed)
-            Store().RemoveLeftoverTemporaryFiles(ownNamesOnly: true);
+            Store().RemoveLeftoverTemporaryFiles();
         return trim;
     }
 

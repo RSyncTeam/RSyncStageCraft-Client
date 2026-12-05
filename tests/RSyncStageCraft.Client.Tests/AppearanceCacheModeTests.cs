@@ -263,6 +263,31 @@ public sealed class AppearanceCacheModeTests : IDisposable
     }
 
     [Fact]
+    public async Task AManagedCachesStartUpRemovesOnlyItsOwnTemporaryNames()
+    {
+        // Codex's review of 30583d4 (the owner's clean-up choice): own names only everywhere, start-up included.
+        var folder = Folder();
+        await SeedAsync(folder, 1);
+        var own = await LeftoverAsync(folder, 900);
+        var temporary = Path.GetDirectoryName(own)!;
+        var guid = Guid.NewGuid().ToString("N");
+        var kept = new[]
+        {
+            "partial.tmp",
+            $"{guid}.raw",
+            $"{ContentHash.Of(new byte[] { 8 }).Value}.{guid}.part",
+        }.Select(name => Path.Combine(temporary, name)).ToArray();
+        foreach (var path in kept)
+            await File.WriteAllBytesAsync(path, new byte[100]);
+
+        var cache = AppearanceBlobCache.CreateForTests(folder, 1_000_000, AppearanceCacheMode.Managed);
+
+        Assert.False(File.Exists(own));
+        Assert.All(kept, path => Assert.True(File.Exists(path), path));
+        Assert.Equal(kept.Length, cache.Usage.LeftoverTemporaryFiles);
+    }
+
+    [Fact]
     public async Task ATrimRunningWhenTheCacheIsMadeHandsOffHasEndedWhenThatReturnsAndNoneFollows()
     {
         // Codex's review of 57aab98: the switch makes the old cache hands-off before its commit; a trim already deleting

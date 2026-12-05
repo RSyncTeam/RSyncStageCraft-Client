@@ -78,7 +78,7 @@ public sealed class HumanCatalogueStore
     // Candidate S: uses are taken only under the writer, so a delete holding it sees every use that started before it.
     private int uses;
 
-    /// <summary>Creates the folders if needed and removes this store's leftover temporary files.</summary>
+    /// <summary>Creates the folders if needed and removes this store's leftover temporary files (RSC's own names only).</summary>
     /// <exception cref="IOException">The folder or a subfolder is a link, or cannot be prepared.</exception>
     public HumanCatalogueStore(string root, long limitBytes = DefaultLimitBytes)
         : this(root, limitBytes, readOnly: false, removeLeftovers: true)
@@ -87,8 +87,9 @@ public sealed class HumanCatalogueStore
 
     /// <summary>
     /// Live data root (design r6, sections 4 and 7): as above, but leftover
-    /// temporary files are removed only when <paramref name="removeLeftovers"/>
-    /// is true (a managed root). A hands-off or prospective store keeps them;
+    /// temporary files (RSC's own names only) are removed only when
+    /// <paramref name="removeLeftovers"/> is true (a managed root at load). A
+    /// hands-off or prospective store keeps them;
     /// <see cref="RemoveLeftoverTemporaryFiles"/> removes them on request.
     /// </summary>
     public HumanCatalogueStore(string root, long limitBytes, bool removeLeftovers)
@@ -186,15 +187,17 @@ public sealed class HumanCatalogueStore
 
     /// <summary>
     /// Removes this store's leftover temporary files: at construction on a
-    /// managed root (as today), after a switch makes a managed root current,
-    /// or by "Remove leftover temporary files". Only its own temporary names in
-    /// its own folders, never one handed out by this instance, never through a
-    /// link. Returns how many were removed.
+    /// managed root at load, after a switch makes a managed root current, or by
+    /// "Remove leftover temporary files". Only RSC's own temporary names in its
+    /// own folders (<see cref="IsOwnTemporaryName"/>; Codex's review of
+    /// 30583d4: everywhere, startup included), never a foreign or uncertain
+    /// name, never one handed out by this instance, never through a link.
+    /// Returns how many were removed.
     /// </summary>
-    public int RemoveLeftoverTemporaryFiles(bool ownNamesOnly = false)
+    public int RemoveLeftoverTemporaryFiles()
     {
         var removed = 0;
-        foreach (var leftover in LeftoverTemporaryFiles(ownNamesOnly))
+        foreach (var leftover in LeftoverTemporaryFiles(ownNamesOnly: true))
         {
             // A link with this name is removed itself, never its target.
             try

@@ -490,21 +490,21 @@ public sealed class AppearanceBlobCache
     public string PathOf(ContentHash hash) => Path.Combine(BlobsDirectory, hash.Value[..2], hash.Value);
 
     /// <summary>
-    /// Removes every temporary file this instance did not hand out (a managed
-    /// cache's start-up, as before r6; nothing is in flight). With
-    /// <paramref name="ownNamesOnly"/> (a managed root's first set-up after a
-    /// switch) only files with RSC's own temporary names
-    /// (<see cref="IsOwnTemporaryName"/>). Never in another mode, and never
-    /// through a folder link.
+    /// Removes the temporary files with RSC's own names
+    /// (<see cref="IsOwnTemporaryName"/>) that this instance did not hand out:
+    /// a managed cache's start-up, a managed root's first set-up after a
+    /// switch, and the explicit action. Codex's review of 30583d4: own names
+    /// everywhere, start-up included; a foreign or uncertain name is kept.
+    /// Never in another mode, and never through a folder link.
     /// </summary>
-    public int RemoveTemporaryFiles(bool ownNamesOnly = false)
+    public int RemoveTemporaryFiles()
     {
         if (Mode != AppearanceCacheMode.Managed || !IsInsideWithoutLinks(TemporaryDirectory))
             return 0;
         var removed = 0;
         foreach (var file in Directory.EnumerateFiles(TemporaryDirectory))
         {
-            if (ownNamesOnly && !IsOwnTemporaryName(Path.GetFileName(file)))
+            if (!IsOwnTemporaryName(Path.GetFileName(file)))
                 continue;
             if (!issuedTemporary.ContainsKey(file) && TryDelete(file))
                 removed++;
@@ -933,7 +933,7 @@ public sealed class AppearanceBlobCache
                 if (!managed)
                     return TrimLocked(0, 0);
             }
-            RemoveTemporaryFiles(ownNamesOnly: true);
+            RemoveTemporaryFiles();
             RecountLeftovers();
             return Evict(0, reserve: false, all: false).Trim;
         }

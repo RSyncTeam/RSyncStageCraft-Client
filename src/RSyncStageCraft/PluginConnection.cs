@@ -646,9 +646,15 @@ internal sealed class PluginConnection
         }
         catch (Exception exception)
         {
-            log($"RSC storage session check error ({exception.GetType().Name}).");
+            // Release logging: this runs every update, so a repeated error is logged once per exception type, never per frame.
+            var type = exception.GetType().Name;
+            if (!string.Equals(Interlocked.Exchange(ref sweepErrorLogged, type), type, StringComparison.Ordinal))
+                log($"RSC storage session check error ({type}); it is not logged again while it repeats.");
         }
     }
+
+    // The exception type of the last session check error logged (null: none).
+    private string? sweepErrorLogged;
 
     /// <summary>The last GPose/cutscene observation (game thread), shown in the Actors window.</summary>
     internal ActorSuppression CurrentSuppression { get; private set; } = ActorSuppression.None;

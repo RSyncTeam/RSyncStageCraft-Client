@@ -16,8 +16,16 @@ namespace RSyncStageCraft.Core.Storage;
 /// <item>A switch that took a pending start and did not commit arms it again
 /// on the worker task still running (A to B, B's start pending, C refused:
 /// B's worker still starts).</item>
+/// <item>Admission (Codex's review of 30583d4): only the published session's
+/// worker may start (<see cref="MayStart"/>). The caller publishes a session
+/// (<see cref="Publish"/>) and admits a worker under one lock of its own, the
+/// same lock under which a switch's handoff reads the running worker. So a
+/// start delayed past a later publication is refused, and a worker admitted
+/// before it is the one that handoff cancels. A refused start is an obsolete
+/// session's: the published session's start is armed by its own handoff.</item>
 /// </list>
-/// The start actions run outside this class's lock. Thread safe.
+/// The start actions run outside this class's lock, and no caller's lock is
+/// taken inside it. Thread safe.
 /// </summary>
 public sealed class StorageWorkerStarts
 {
@@ -25,6 +33,7 @@ public sealed class StorageWorkerStarts
     private Pending? pending;
     private bool switching;
     private bool closed;
+    private object? published;
 
     /// <summary>True while a switch runs.</summary>
     public bool Switching
@@ -44,6 +53,33 @@ public sealed class StorageWorkerStarts
             lock (sync)
                 return pending is not null;
         }
+    }
+
+    /// <summary>
+    /// <paramref name="session"/> is the one whose worker may start from now
+    /// on (at load, and at a switch's commit before its worker handoff). Call
+    /// it under the lock that admits workers.
+    /// </summary>
+    public void Publish(object session)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        lock (sync)
+        {
+            if (!closed)
+                published = session;
+        }
+    }
+
+    /// <summary>
+    /// True when <paramref name="session"/>'s worker may start: it is the
+    /// published session and <see cref="Close"/> has not run. Call it under
+    /// the lock that admits workers, and start the worker under that lock.
+    /// </summary>
+    public bool MayStart(object session)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        lock (sync)
+            return !closed && ReferenceEquals(published, session);
     }
 
     /// <summary>
@@ -133,12 +169,13 @@ public sealed class StorageWorkerStarts
         }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
-    /// <summary>Unload: the pending start is superseded, and no switch begins from now on.</summary>
+    /// <summary>Unload: the pending start is superseded, and no switch begins and no worker is admitted from now on.</summary>
     public void Close()
     {
         lock (sync)
         {
             closed = true;
+            published = null;
             if (pending is { } taken)
                 taken.Superseded = true;
             pending = null;
