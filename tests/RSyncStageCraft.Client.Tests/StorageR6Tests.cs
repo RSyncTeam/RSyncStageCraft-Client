@@ -305,10 +305,13 @@ public sealed class StorageR6Tests : IDisposable
         Assert.Null(State().Entry(target));
     }
 
-    /// <summary>The file's only log line is the single read-only probe: no write open, no compression change, no read.</summary>
+    /// <summary>
+    /// The file's only log lines are the single read-only probe, opened and then closed when disposed:
+    /// no write open, no content read, no compression change.
+    /// </summary>
     private void AssertOnlyTheProbe(string path)
     {
-        Assert.Equal(["open-read " + path], compression.Log.Where(line => line.EndsWith(" " + path, StringComparison.Ordinal)).ToList());
+        Assert.Equal(["open-read " + path, "close " + path], compression.Log.Where(line => line.EndsWith(" " + path, StringComparison.Ordinal)).ToList());
         Assert.DoesNotContain(path, compression.Compressed);
     }
 
