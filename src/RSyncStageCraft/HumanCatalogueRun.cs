@@ -7,6 +7,7 @@ using RSyncStageCraft.Adapters;
 using RSyncStageCraft.Core.Actors;
 using RSyncStageCraft.Core.Actors.Humans;
 using RSyncStageCraft.Core.Appearance;
+using RSyncStageCraft.Core.Diagnostics;
 using RSyncStageCraft.Core.Storage;
 using RSyncStageCraft.Ui;
 
@@ -105,6 +106,7 @@ internal sealed class HumanCatalogueRun
     private bool pendingQuiet;
     private Task? quietList;
     private int listsDone;
+    private readonly RepeatedLogLimit quietListLog = new();
     private Task? running;
     private volatile bool shutDown;
 
@@ -366,8 +368,9 @@ internal sealed class HumanCatalogueRun
         var refusable = chosen != "list" && !renaming;
         var task = chosen == "list" ? Task.Run(() => InSessionAsync(false, Refused, () =>
             {
-                List();
-                Interlocked.Increment(ref listsDone);
+                // Counted only when the shown list was replaced: a failed list is asked again by the automatic refresh.
+                if (List(quiet))
+                    Interlocked.Increment(ref listsDone);
                 return Task.CompletedTask;
             }, token), token)
             : renaming || HumanCatalogueManageCommand.TryParseDelete(chosen, out _, out _)
@@ -530,7 +533,8 @@ internal sealed class HumanCatalogueRun
 #endif
         lock (gate)
         {
-            if (pending is null)
+            // A queued automatic list gives way to the owner's step (it is asked again, since it did not run).
+            if (pending is null || pendingQuiet)
             {
 #if RSC_DEVELOPMENT
                 // A capture, rename or delete takes the local saved-look gate when it is queued, before anything runs.
@@ -540,6 +544,7 @@ internal sealed class HumanCatalogueRun
                 {
                     pending = step;
                     pendingTicket = ticket;
+                    pendingQuiet = false;
                     return true;
                 }
             }
@@ -592,8 +597,14 @@ internal sealed class HumanCatalogueRun
             log(line);
     }
 
-    /// <summary>Lists the store and publishes it; T-1 r1: true once the shown list was replaced by this listing.</summary>
-    private bool List()
+    /// <summary>
+    /// Lists the store and publishes it; T-1 r1: true once the shown list was
+    /// replaced by this listing. <paramref name="quiet"/> (the automatic list
+    /// after Scan/Refresh or a data root change; Release logging): the
+    /// catalogue's lines are not logged, and a failure is logged once while it
+    /// repeats, within <see cref="RepeatedLogLimit"/>'s cap.
+    /// </summary>
+    private bool List(bool quiet = false)
     {
         var listed = false;
         try
@@ -602,6 +613,9 @@ internal sealed class HumanCatalogueRun
             Debug.Catalogue(list.Entries.Select(entry => new AppearanceDebugEntry(entry.Label, entry.Files, entry.ProfileBones is not null, entry.ShortId)),
                 new AppearanceCatalogueUsage(list.UsedBytes, list.LimitBytes));
             listed = true;
+            quietListLog.Clear();
+            if (quiet)
+                return true;
             Say($"RSC HV-5 catalogue: {list.Entries.Count} entr{(list.Entries.Count == 1 ? "y" : "ies")}, {list.UnreadableEntries} unreadable, " +
                 $"{list.OrphanFiles} unreferenced file(s), {list.UsedBytes} of {list.LimitBytes} byte(s) used.");
             foreach (var entry in list.Entries)
@@ -618,7 +632,11 @@ internal sealed class HumanCatalogueRun
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
             // The type only: an exception message may name a path.
-            Say($"RSC HV-5 list failed ({exception.GetType().Name}).");
+            var line = $"RSC HV-5 list failed ({exception.GetType().Name}).";
+            if (!quiet)
+                Say(line);
+            else if (quietListLog.Line(line) is { } limited)
+                Say(limited);
         }
         return listed;
     }

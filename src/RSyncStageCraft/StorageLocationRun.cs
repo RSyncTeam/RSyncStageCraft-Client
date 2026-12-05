@@ -1428,15 +1428,17 @@ internal sealed class StorageLocationRun
             foreach (var note in notes)
                 log("RSC storage: " + note);
             string? warning = null;
+            // The old root's snapshots and folder notes are dropped first, so the new root's notes are kept and shown.
+            ResetSnapshots();
             try
             {
                 // The old session's cache stopped deleting before the commit (4b). The new one leaves prospective mode (a managed
                 // root's clean-up runs now, before the latch is cleared, so no operation is in flight while temporary files are removed).
                 await current.LeaveProspectiveAsync(CancellationToken.None).ConfigureAwait(false);
                 // Folder compression is applied to the new location, from the committed record.
+                // Its notes are logged once, as at a load.
                 if (settingOn is { } on)
-                    // Release logging: its notes are logged only where they differ from the ones logged before.
-                    ApplyFolderCompression(on(), logRepeatedNotes: false);
+                    ApplyFolderCompression(on());
             }
             catch (Exception exception) when (exception is not OutOfMemoryException)
             {
@@ -1445,7 +1447,6 @@ internal sealed class StorageLocationRun
                     "saved looks or downloads do not work";
                 log("RSC storage: " + warning + ".");
             }
-            ResetSnapshots();
             Interlocked.Increment(ref listGeneration);
             // The worker handoff: the old worker's own token is cancelled and its task awaited (5 s); the gate entry is kept until
             // it has ended, so it cannot open a file; then the new session's worker starts.
