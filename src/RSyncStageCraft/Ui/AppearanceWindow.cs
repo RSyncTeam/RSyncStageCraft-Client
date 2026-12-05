@@ -385,7 +385,7 @@ internal sealed class AppearanceWindow
             if (ImGui.Button("Rename"))
             {
                 var name = draft.Trim();
-                Edit("Renaming...", token => authoring.Client.UpdateBundleAsync(bundle.BundleId, new AppearanceBundleEdit(Name: name), token), "Renamed.");
+                Edit(authoring, "Renaming...", token => authoring.Client.UpdateBundleAsync(bundle.BundleId, new AppearanceBundleEdit(Name: name), token), "Renamed.");
             }
         }
         DrawMove(authoring, bundle);
@@ -397,7 +397,7 @@ internal sealed class AppearanceWindow
         if (ImGui.Button(bundle.Published ? "Unpublish" : "Publish to the group"))
         {
             var published = !bundle.Published;
-            Edit(published ? "Publishing..." : "Unpublishing...",
+            Edit(authoring, published ? "Publishing..." : "Unpublishing...",
                 token => authoring.Client.UpdateBundleAsync(bundle.BundleId, new AppearanceBundleEdit(Published: published), token),
                 published ? "Published to the group." : "Unpublished. " + AppearanceCaptureText.UnpublishNotice);
         }
@@ -407,7 +407,7 @@ internal sealed class AppearanceWindow
             if (ImGui.Button("Really delete"))
             {
                 confirmDelete = null;
-                Edit("Deleting...", token => authoring.Client.DeleteBundleAsync(bundle.BundleId, token), "Deleted.");
+                Edit(authoring, "Deleting...", token => authoring.Client.DeleteBundleAsync(bundle.BundleId, token), "Deleted.");
             }
             ImGui.SameLine();
             if (ImGui.Button("Keep"))
@@ -440,7 +440,7 @@ internal sealed class AppearanceWindow
             if (ImGui.Button("Move") && refusal is null && !unchanged)
             {
                 var folder = draft;
-                Edit(folder.Length == 0 ? "Removing from its folder..." : "Moving...",
+                Edit(authoring, folder.Length == 0 ? "Removing from its folder..." : "Moving...",
                     token => authoring.Client.UpdateBundleAsync(bundle.BundleId, new AppearanceBundleEdit(Folder: folder), token),
                     folder.Length == 0 ? "Removed from its folder." : $"Moved to the folder \"{folder}\".");
             }
@@ -469,7 +469,7 @@ internal sealed class AppearanceWindow
         if (!bundle.Published)
         {
             if (ImGui.Button("Publish"))
-                Run("Publishing...", token => HumanLookCatalogue.PublishAsync(authoring.Client, bundle.BundleId, token),
+                Run(authoring, "Publishing...", token => HumanLookCatalogue.PublishAsync(authoring.Client, bundle.BundleId, token),
                     result => HumanLookDone(result, "Published to the group. It can now be placed from Actors."));
         }
         else
@@ -477,7 +477,7 @@ internal sealed class AppearanceWindow
             using (ImRaii.Disabled(usedHere))
             {
                 if (ImGui.Button("Unpublish") && !usedHere)
-                    Run("Unpublishing...", token => HumanLookCatalogue.UnpublishAsync(authoring.Client, bundle.BundleId, token),
+                    Run(authoring, "Unpublishing...", token => HumanLookCatalogue.UnpublishAsync(authoring.Client, bundle.BundleId, token),
                         result => HumanLookDone(result, "Unpublished. The look stays in your catalogue, private."));
             }
         }
@@ -489,7 +489,7 @@ internal sealed class AppearanceWindow
             if (ImGui.Button("Really delete"))
             {
                 confirmDelete = null;
-                Run("Deleting...", token => HumanLookCatalogue.DeleteAsync(authoring.Client, bundle.BundleId, token),
+                Run(authoring, "Deleting...", token => HumanLookCatalogue.DeleteAsync(authoring.Client, bundle.BundleId, token),
                     result => HumanLookDone(result, "Deleted."));
             }
             ImGui.SameLine();
@@ -539,8 +539,8 @@ internal sealed class AppearanceWindow
     private string OwnerLabel(AppearanceBundleSummary bundle) =>
         connection.Service.OwnerDisplayName(new RscUserId(bundle.Owner)) ?? bundle.Owner;
 
-    private void Edit(string label, Func<CancellationToken, Task<AppearanceTransferResult>> action, string success) =>
-        Run(label, action, result =>
+    private void Edit(AppearanceAuthoring authoring, string label, Func<CancellationToken, Task<AppearanceTransferResult>> action, string success) =>
+        Run(authoring, label, action, result =>
         {
             message.Set(result.Succeeded ? success : result.Message, superseded: !result.Succeeded);
             refreshAfter = true;
@@ -560,7 +560,7 @@ internal sealed class AppearanceWindow
         // I1 r1: the rows are applied for the account this load ran as, and only if no newer load was applied first.
         var lookTicket = connection.HumanLooks.BeginLoad();
         var loadedAs = connection.Service.SelfUserId;
-        Run("Loading appearances...", async token =>
+        Run(authoring, "Loading appearances...", async token =>
         {
             var usageRead = await authoring.Client.GetUsageAsync(token).ConfigureAwait(false);
             var list = await authoring.Client.ListBundlesAsync(token).ConfigureAwait(false);
@@ -612,7 +612,9 @@ internal sealed class AppearanceWindow
     /// Runs one operation at a time off the framework thread; Cancel stops it.
     /// The completion is queued and applied on the draw thread.
     /// </summary>
-    private void Run<T>(string label, Func<CancellationToken, Task<T>> action, Action<T> completed, bool keepMessage = false)
+    /// <param name="authoring">The authoring instance <paramref name="action"/> uses, as the draw captured it (Codex's review of
+    /// 57aab98: never read again here, so the session checked is the session used).</param>
+    private void Run<T>(AppearanceAuthoring authoring, string label, Func<CancellationToken, Task<T>> action, Action<T> completed, bool keepMessage = false)
     {
         if (busyLabel is not null)
             return;
@@ -621,8 +623,9 @@ internal sealed class AppearanceWindow
         operation = cancel;
         if (!keepMessage)
             message.Set(null);
-        // Live data root (design r6, section 4): the session this draw read; the operation runs only in that same session.
-        var captured = connection.Appearance;
+        // Live data root (design r6, section 4): the session this draw read, passed in with the action that uses it; the operation
+        // runs only in that same session.
+        var captured = authoring;
         _ = Task.Run(async () =>
         {
             Action apply;

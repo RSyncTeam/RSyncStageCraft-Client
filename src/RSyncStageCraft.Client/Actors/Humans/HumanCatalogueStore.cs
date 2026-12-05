@@ -144,18 +144,22 @@ public sealed class HumanCatalogueStore
 
     /// <summary>
     /// This store's leftover temporary files (in its blobs and entries folders,
-    /// with the temporary extension, not handed out by this instance).
+    /// with the temporary extension, not handed out by this instance). With
+    /// <paramref name="ownNamesOnly"/>, only the names this store makes
+    /// (<see cref="IsOwnTemporaryName"/>).
     /// </summary>
-    public IReadOnlyList<string> LeftoverTemporaryFiles()
+    public IReadOnlyList<string> LeftoverTemporaryFiles(bool ownNamesOnly = false)
     {
         var found = new List<string>();
-        foreach (var folder in new[] { blobs, entries })
+        foreach (var (folder, stemLength) in new[] { (blobs, ContentHash.HexLength), (entries, 32) })
         {
             if (!Directory.Exists(folder))
                 continue;
             RefuseLink(folder);
             foreach (var leftover in Directory.EnumerateFiles(folder, "*" + TemporaryExtension))
             {
+                if (ownNamesOnly && !IsOwnTemporaryName(Path.GetFileName(leftover), stemLength))
+                    continue;
                 if (!issuedTemporary.ContainsKey(leftover))
                     found.Add(leftover);
             }
@@ -164,16 +168,33 @@ public sealed class HumanCatalogueStore
     }
 
     /// <summary>
+    /// Codex's review of 57aab98: a name <see cref="NewTemporary"/> makes,
+    /// exactly: the stem (a blob's hash, 64 lowercase hex, in the blobs folder;
+    /// an entry id, 32 lowercase hex, in the entries folder), a GUID (32
+    /// lowercase hex) and <see cref="TemporaryExtension"/>.
+    /// </summary>
+    internal static bool IsOwnTemporaryName(string fileName, int stemLength)
+    {
+        if (!fileName.EndsWith(TemporaryExtension, StringComparison.Ordinal))
+            return false;
+        var parts = fileName[..^TemporaryExtension.Length].Split('.');
+        return parts.Length == 2 && IsLowerHex(parts[0], stemLength) && IsLowerHex(parts[1], 32);
+    }
+
+    private static bool IsLowerHex(string text, int length) =>
+        text.Length == length && text.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'));
+
+    /// <summary>
     /// Removes this store's leftover temporary files: at construction on a
     /// managed root (as today), after a switch makes a managed root current,
     /// or by "Remove leftover temporary files". Only its own temporary names in
     /// its own folders, never one handed out by this instance, never through a
     /// link. Returns how many were removed.
     /// </summary>
-    public int RemoveLeftoverTemporaryFiles()
+    public int RemoveLeftoverTemporaryFiles(bool ownNamesOnly = false)
     {
         var removed = 0;
-        foreach (var leftover in LeftoverTemporaryFiles())
+        foreach (var leftover in LeftoverTemporaryFiles(ownNamesOnly))
         {
             // A link with this name is removed itself, never its target.
             try

@@ -54,9 +54,9 @@ internal sealed class StorageLocationRun
     private StorageSession? backgroundSession;
     private readonly List<Task> workerTasks = [];
     private Func<bool>? settingOn;
-    // A new worker's start left pending until the old worker's task ends; a new switch cancels it.
-    private CancellationTokenSource? pendingStart;
-    private int switching;
+    // Live data root: which switch runs, and the worker's deferred start across switches (Codex's review of 57aab98).
+    private readonly StorageWorkerStarts starts = new();
+    private int listGeneration;
     private Task? switchTask;
     private string? switchText;
     private Func<AppearanceBlobCache, AppearanceTransferClient>? transferFactory;
@@ -988,10 +988,8 @@ internal sealed class StorageLocationRun
         // One 5 s bound for every task this load started (r6 r2): the move, the legacy pass, the background worker and a
         // setting change are waited for together. An in-flight native call is never interrupted; a task still running after
         // the bound keeps its lease, and (ReleaseInUse) this load's storage holds, until it has wholly exited.
-        CancellationTokenSource? starting;
-        lock (gate)
-            starting = pendingStart;
-        starting?.Cancel();
+        // No switch begins from now on, and a pending worker start is superseded.
+        starts.Close();
         Task? switchRunning;
         lock (gate)
             switchRunning = switchTask;
@@ -1059,7 +1057,16 @@ internal sealed class StorageLocationRun
     internal const string StorageBusy = "storage busy; try again";
 
     /// <summary>True while a switch runs.</summary>
-    internal bool Switching => Volatile.Read(ref switching) != 0;
+    internal bool Switching => starts.Switching;
+
+    /// <summary>
+    /// Raised by a finished Scan/Refresh and by a data root change: Appearances
+    /// reads the saved-look list again when it next draws (through its own step).
+    /// </summary>
+    internal int ListGeneration => Volatile.Read(ref listGeneration);
+
+    /// <summary>Cancelled at unload: Settings links its own scans and actions to it.</summary>
+    internal CancellationToken Stopping => stopping.Token;
 
     /// <summary>The last switch's step or outcome, for Settings.</summary>
     internal string? SwitchText
@@ -1152,34 +1159,24 @@ internal sealed class StorageLocationRun
     /// </summary>
     internal Task<string?> SwitchAsync(string root, StorageRootMode mode, bool separateCopy, string? modFolder, CancellationToken cancellationToken)
     {
-        if (shutDown)
-            return Task.FromResult<string?>("The plugin is unloading.");
-        if (Interlocked.CompareExchange(ref switching, 1, 0) != 0)
-            return Task.FromResult<string?>("A data root change is already running.");
-        // A new switch cancels any pending start of an earlier switch's worker (A to B to C: B's worker never starts after C).
-        // If this switch then ends without a commit, the current session's worker is started again once the running one has
-        // ended (RearmWorker), so a refused C never leaves B without its worker.
-        CancellationTokenSource? starting;
         Task<string?> task;
         lock (gate)
         {
             // Under the gate, with the unload's flag: either the unload sees this task and waits for it, or this switch sees
             // the unload and never starts.
             if (shutDown)
-            {
-                Volatile.Write(ref switching, 0);
                 return Task.FromResult<string?>("The plugin is unloading.");
-            }
-            starting = pendingStart;
-            pendingStart = null;
-            task = Task.Run(() => RunSwitchAsync(root, mode, separateCopy, modFolder, starting is not null, cancellationToken));
+            // A new switch takes any pending start of an earlier switch's worker in the same step (A to B to C: B's worker does
+            // not start after C commits). If this switch then ends without a commit, that start is armed again.
+            if (!starts.TryBeginSwitch(out var tookPending))
+                return Task.FromResult<string?>("A data root change is already running.");
+            task = Task.Run(() => RunSwitchAsync(root, mode, separateCopy, modFolder, tookPending, cancellationToken));
             switchTask = task;
         }
-        starting?.Cancel();
         return task;
     }
 
-    private async Task<string?> RunSwitchAsync(string root, StorageRootMode mode, bool separateCopy, string? modFolder, bool cancelledAStart,
+    private async Task<string?> RunSwitchAsync(string root, StorageRootMode mode, bool separateCopy, string? modFolder, bool tookPending,
         CancellationToken cancellationToken)
     {
         var committed = false;
@@ -1203,38 +1200,19 @@ internal sealed class StorageLocationRun
         }
         finally
         {
-            Volatile.Write(ref switching, 0);
-            if (cancelledAStart && !committed)
-                RearmWorker();
+            // A start that became ready during the switch runs now; one this switch took is armed again if it did not commit.
+            Task? running;
+            lock (gate)
+                running = backgroundTask;
+            starts.EndSwitch(committed, tookPending, running, StartCurrentWorker);
         }
     }
 
-    /// <summary>
-    /// A switch that cancelled an earlier switch's pending worker start ended
-    /// without a commit: the current session's worker starts once the
-    /// running worker task has ended, unless another switch cancels it again.
-    /// </summary>
-    private void RearmWorker()
+    /// <summary>A deferred start: the worker of the session current when it runs (StartWorker checks the rest).</summary>
+    private void StartCurrentWorker()
     {
-        if (shutDown || Sessions.Current is not { } current)
-            return;
-        Task? running;
-        var pending = new CancellationTokenSource();
-        lock (gate)
-        {
-            running = backgroundTask;
-            pendingStart = pending;
-        }
-        _ = (running ?? Task.CompletedTask).ContinueWith(_ =>
-        {
-            lock (gate)
-            {
-                if (ReferenceEquals(pendingStart, pending))
-                    pendingStart = null;
-            }
-            if (!pending.IsCancellationRequested && !Switching && ReferenceEquals(Sessions.Current, current))
-                StartWorker(current);
-        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        if (!shutDown && Sessions.Current is { } current)
+            StartWorker(current);
     }
 
     private async Task<string?> SwitchCoreAsync(string root, StorageRootMode mode, bool separateCopy, string? modFolder, Action onCommit,
@@ -1262,6 +1240,7 @@ internal sealed class StorageLocationRun
         StorageOperations.Latch? latch = null;
         IDisposable? gateEntry = null;
         StorageLockHold? maintenance = null;
+        AppearanceCacheMode? oldMode = null;
         var committed = false;
         try
         {
@@ -1326,6 +1305,22 @@ internal sealed class StorageLocationRun
             }
             if (!await latch.WaitDrainedAsync(Left(), token).ConfigureAwait(false))
                 return StorageBusy;
+            // 4b. The old session's cache stops deleting on its own before the commit (Codex's review of 57aab98): a trim or
+            // eviction already running holds the cache's eviction gate, so it has ended when this returns, and none starts
+            // afterwards. Restored below if the switch does not commit.
+            if (old is not null)
+            {
+                using var bounded = CancellationTokenSource.CreateLinkedTokenSource(token);
+                bounded.CancelAfter(Left());
+                try
+                {
+                    oldMode = await old.MakeHandsOffAsync(bounded.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                {
+                    return StorageBusy;
+                }
+            }
             // 5. The maintenance byte (polled every 250 ms within the bound), the slots again, then the commit under the record lock.
             while ((maintenance = slots.TryMaintenance()) is null)
             {
@@ -1402,10 +1397,8 @@ internal sealed class StorageLocationRun
             string? warning = null;
             try
             {
-                // The old session's cache stops deleting on its own; the new one leaves prospective mode (a managed root's
-                // clean-up runs now, before the latch is cleared, so no operation is in flight while temporary files are removed).
-                if (old is not null)
-                    await old.MakeHandsOffAsync(CancellationToken.None).ConfigureAwait(false);
+                // The old session's cache stopped deleting before the commit (4b). The new one leaves prospective mode (a managed
+                // root's clean-up runs now, before the latch is cleared, so no operation is in flight while temporary files are removed).
                 await current.LeaveProspectiveAsync(CancellationToken.None).ConfigureAwait(false);
                 // Folder compression is applied to the new location, from the committed record.
                 if (settingOn is { } on)
@@ -1419,6 +1412,7 @@ internal sealed class StorageLocationRun
                 log("RSC storage: " + warning + ".");
             }
             ResetSnapshots();
+            Interlocked.Increment(ref listGeneration);
             // The worker handoff: the old worker's own token is cancelled and its task awaited (5 s); the gate entry is kept until
             // it has ended, so it cannot open a file; then the new session's worker starts.
             var entry = gateEntry;
@@ -1431,6 +1425,9 @@ internal sealed class StorageLocationRun
         }
         finally
         {
+            // Not committed: the old session stays current, and its cache returns to the mode it had before the latch is cleared.
+            if (!committed && old is not null && oldMode is { } previous)
+                await old.RestoreModeAsync(previous).ConfigureAwait(false);
             // Every path: the latch is cleared (the waiting operations continue, in the new session after a commit).
             latch?.Dispose();
             maintenance?.Dispose();
@@ -1461,23 +1458,14 @@ internal sealed class StorageLocationRun
             return;
         }
         // Not ended within 5 s: the latch is cleared by the caller; the entry stays until the old task ends, then the new worker
-        // starts only if its session is still current and no switch runs. A new switch cancels this pending start.
+        // starts if its session is still current (at once, or when a switch running then ends). A new switch supersedes it.
         lock (gate)
             workMessage = "Stored-file work will start at the new data root shortly.";
-        var pending = new CancellationTokenSource();
-        lock (gate)
-            pendingStart = pending;
-        _ = oldTask.ContinueWith(_ =>
+        starts.StartWhenEnded(oldTask, () =>
         {
-            entry.Dispose();
-            lock (gate)
-            {
-                if (ReferenceEquals(pendingStart, pending))
-                    pendingStart = null;
-            }
-            if (!pending.IsCancellationRequested && !Switching && ReferenceEquals(Sessions.Current, current))
+            if (!shutDown && ReferenceEquals(Sessions.Current, current))
                 StartWorker(current);
-        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }, entry);
     }
 
     private void ResetSnapshots()
@@ -1569,6 +1557,8 @@ internal sealed class StorageLocationRun
                     .Scan(root, AppearanceBlobCache.DefaultLimitBytes, claimed, StorageRootScanner.DefaultBound, cancellationToken);
             return string.Empty;
         }, cancellationToken).ConfigureAwait(false);
+        if (refusal.Length == 0)
+            Interlocked.Increment(ref listGeneration);
         return (rebuild, scan, refusal.Length == 0 ? null : refusal);
     }
 
@@ -1584,7 +1574,7 @@ internal sealed class StorageLocationRun
     internal Task<string> RemoveLeftoverTemporaryFilesAsync(CancellationToken cancellationToken) => InSessionAsync(async session =>
     {
         var cache = await session.Cache.RemoveLeftoverTemporaryFilesAsync(cancellationToken).ConfigureAwait(false);
-        var store = session.Store().RemoveLeftoverTemporaryFiles();
+        var store = session.Store().RemoveLeftoverTemporaryFiles(ownNamesOnly: true);
         return $"Removed {cache.Removed + store} leftover temporary file(s); nothing else was touched.";
     }, cancellationToken);
 

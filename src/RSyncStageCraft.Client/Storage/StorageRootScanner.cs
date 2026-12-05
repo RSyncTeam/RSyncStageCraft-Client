@@ -394,7 +394,9 @@ public sealed class StorageRootScanner
                 OwnerContent = true;
                 Count(entry, foreign: true);
             }
-            if (!Directory.Exists(format))
+            // A linked v1 folder was counted above as a link; it is never walked through (Codex's review of 57aab98).
+            var formatFolder = new DirectoryInfo(format);
+            if (!formatFolder.Exists || StorageFiles.IsLink(formatFolder))
                 return;
             var blobs = Path.Combine(format, AppearanceBlobCache.BlobsFolder);
             var temporary = Path.Combine(format, AppearanceBlobCache.TemporaryFolder);

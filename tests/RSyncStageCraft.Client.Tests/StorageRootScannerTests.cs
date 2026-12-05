@@ -110,6 +110,40 @@ public sealed class StorageRootScannerTests : IDisposable
     }
 
     [Fact]
+    public async Task ALinkedFormatFolderIsCountedAndNeverWalkedThrough()
+    {
+        // Codex's review of 57aab98: download-cache/v1 as a link is counted as one link; nothing behind it is read.
+        var outside = Data("outside");
+        var setup = AppearanceBlobCache.CreateForTests(outside, 1_000_000);
+        var blob = RandomNumberGenerator.GetBytes(4_000);
+        await setup.StoreEnvelopeAsync(new MemoryStream(RawEnvelope(blob)), Ref(blob));
+        var data = Data("linked");
+        var cacheRoot = Path.Combine(data, StorageLayout.CacheFolder);
+        Directory.CreateDirectory(cacheRoot);
+        try
+        {
+            Directory.CreateSymbolicLink(Path.Combine(cacheRoot, AppearanceBlobCache.FormatFolder), Path.Combine(outside, AppearanceBlobCache.FormatFolder));
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            // This machine does not allow a folder link to be made without elevation; nothing to check here.
+            return;
+        }
+        var read = new List<string>();
+        var scanner = Scanner();
+        scanner.BeforeFile = read.Add;
+
+        var result = scanner.Scan(data, 1_000_000, claimed: false, StorageRootScanner.DefaultBound, CancellationToken.None);
+
+        Assert.True(result.Complete);
+        Assert.Equal(1, result.LinkEntries);
+        Assert.Equal(0, result.CacheEntries);
+        Assert.True(result.HoldsOwnerContent);
+        Assert.DoesNotContain(read, path => path.StartsWith(Path.Combine(cacheRoot, AppearanceBlobCache.FormatFolder) + Path.DirectorySeparatorChar,
+            StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
     public void ARecordedModeIsKeptWhateverTheFolderHolds()
     {
         var data = Data("recorded");

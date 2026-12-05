@@ -74,6 +74,47 @@ public sealed class StorageRootModeTests : IDisposable
     }
 
     [Fact]
+    public async Task CompetingWritesNeverLoseAHandsOffEntry()
+    {
+        // Codex's review of 57aab98: each write is one read-modify-write under the record lock, so concurrent switches and
+        // "Let RSC manage this data root" calls never lose another root's entry.
+        var roots = Enumerable.Range(0, 16).Select(index => Data("compete" + index)).ToArray();
+        var managed = Data("managed-later");
+        Assert.Equal(StorageRootMode.HandsOff, StorageRootModes.RecordIfAbsent(layout, managed, StorageRootMode.HandsOff, DateTime.UtcNow));
+        using var start = new ManualResetEventSlim();
+        var writers = roots.Select(path => Task.Run(() =>
+        {
+            start.Wait();
+            return StorageRootModes.RecordIfAbsent(layout, path, StorageRootMode.HandsOff, DateTime.UtcNow);
+        })).Append(Task.Run(() =>
+        {
+            start.Wait();
+            return StorageRootModes.Set(layout, managed, StorageRootMode.Managed, DateTime.UtcNow) ? StorageRootMode.Managed : (StorageRootMode?)null;
+        })).ToArray();
+        start.Set();
+        var results = await Task.WhenAll(writers);
+
+        Assert.All(results, result => Assert.NotNull(result));
+        Assert.All(roots, path => Assert.Equal(StorageRootMode.HandsOff, StorageRootModes.Recorded(layout, path)));
+        Assert.Equal(StorageRootMode.Managed, StorageRootModes.Recorded(layout, managed));
+    }
+
+    [Fact]
+    public void AWriteWaitsForTheRecordLockAndWritesOnceItIsFree()
+    {
+        var a = Data("waits");
+        var held = new FileStorageLocks(layout).TryRecord();
+        Assert.NotNull(held);
+        var writer = Task.Run(() => StorageRootModes.RecordIfAbsent(layout, a, StorageRootMode.HandsOff, DateTime.UtcNow));
+        Thread.Sleep(200);
+        Assert.False(writer.IsCompleted);
+        Assert.Null(StorageRootModes.Recorded(layout, a));
+        held!.Dispose();
+        Assert.Equal(StorageRootMode.HandsOff, writer.Result);
+        Assert.Equal(StorageRootMode.HandsOff, StorageRootModes.Recorded(layout, a));
+    }
+
+    [Fact]
     public void HandsOffRecordsAreNeverDroppedWhenTheListIsFull()
     {
         var protectedRoot = Data("protected");

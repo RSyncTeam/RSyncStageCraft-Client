@@ -491,21 +491,45 @@ public sealed class AppearanceBlobCache
 
     /// <summary>
     /// Removes every temporary file this instance did not hand out (a managed
-    /// cache's start-up, or its first set-up after a switch; nothing is in
-    /// flight). Never in another mode, and never through a folder link.
+    /// cache's start-up, as before r6; nothing is in flight). With
+    /// <paramref name="ownNamesOnly"/> (a managed root's first set-up after a
+    /// switch) only files with RSC's own temporary names
+    /// (<see cref="IsOwnTemporaryName"/>). Never in another mode, and never
+    /// through a folder link.
     /// </summary>
-    public int RemoveTemporaryFiles()
+    public int RemoveTemporaryFiles(bool ownNamesOnly = false)
     {
         if (Mode != AppearanceCacheMode.Managed || !IsInsideWithoutLinks(TemporaryDirectory))
             return 0;
         var removed = 0;
         foreach (var file in Directory.EnumerateFiles(TemporaryDirectory))
         {
+            if (ownNamesOnly && !IsOwnTemporaryName(Path.GetFileName(file)))
+                continue;
             if (!issuedTemporary.ContainsKey(file) && TryDelete(file))
                 removed++;
         }
         return removed;
     }
+
+    /// <summary>The kinds <see cref="NewTemporaryPath"/> is called with anywhere in RSC.</summary>
+    internal static readonly IReadOnlySet<string> TemporaryKinds = new HashSet<string>(StringComparer.Ordinal) { "rscb", "br", "raw", "hv6" };
+
+    /// <summary>
+    /// Codex's review of 57aab98: a name <see cref="NewTemporaryPath"/> makes,
+    /// exactly: the blob's hash (64 lowercase hex), a GUID (32 lowercase hex)
+    /// and one of RSC's kinds. Anything else in the temporary folder (another
+    /// program's file, or a name RSC cannot be sure of) is never removed by an
+    /// explicit action or a switch's clean-up; it is only counted.
+    /// </summary>
+    internal static bool IsOwnTemporaryName(string fileName)
+    {
+        var parts = fileName.Split('.');
+        return parts.Length == 3 && ContentHash.TryParse(parts[0], out _) && IsLowerHex(parts[1], 32) && TemporaryKinds.Contains(parts[2]);
+    }
+
+    private static bool IsLowerHex(string text, int length) =>
+        text.Length == length && text.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'));
 
     /// <summary>A new unique temporary file path in the cache's temporary folder.</summary>
     public string NewTemporaryPath(ContentHash hash, string kind)
@@ -909,7 +933,7 @@ public sealed class AppearanceBlobCache
                 if (!managed)
                     return TrimLocked(0, 0);
             }
-            RemoveTemporaryFiles();
+            RemoveTemporaryFiles(ownNamesOnly: true);
             RecountLeftovers();
             return Evict(0, reserve: false, all: false).Trim;
         }
@@ -920,17 +944,49 @@ public sealed class AppearanceBlobCache
     }
 
     /// <summary>
-    /// At a switch's commit (design r6, sections 4 and 7): the old session's
-    /// cache stops deleting on its own until it is disposed. Taken under the
-    /// eviction gate, so a trim queued earlier does nothing afterwards.
+    /// Before a switch's commit (design r6, sections 4 and 7): the old
+    /// session's cache stops deleting on its own. Taken under the eviction
+    /// gate, so a trim or eviction already running (it holds the gate) has
+    /// ended when this returns, and one queued earlier does nothing afterwards.
+    /// Returns the mode it had, for <see cref="RestoreModeAsync"/> if the
+    /// switch does not commit.
     /// </summary>
-    public async Task MakeHandsOffAsync(CancellationToken cancellationToken = default)
+    public async Task<AppearanceCacheMode> MakeHandsOffAsync(CancellationToken cancellationToken = default)
     {
         await evictionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             lock (sync)
-                mode = AppearanceCacheMode.HandsOff;
+            {
+                var previous = mode;
+                if (mode != AppearanceCacheMode.Prospective)
+                    mode = AppearanceCacheMode.HandsOff;
+                return previous;
+            }
+        }
+        finally
+        {
+            evictionGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// A switch that made this cache hands-off before its commit did not
+    /// commit: the cache returns to <paramref name="previous"/> (managed or
+    /// hands-off). Under the eviction gate.
+    /// </summary>
+    public async Task RestoreModeAsync(AppearanceCacheMode previous)
+    {
+        if (previous == AppearanceCacheMode.Prospective)
+            return;
+        await evictionGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            lock (sync)
+            {
+                if (mode == AppearanceCacheMode.HandsOff)
+                    mode = previous;
+            }
         }
         finally
         {
@@ -1069,7 +1125,8 @@ public sealed class AppearanceBlobCache
             long removedBytes = 0;
             foreach (var (path, bytes) in candidates)
             {
-                if (issuedTemporary.ContainsKey(path) || !IsBelow(path, TemporaryDirectory) ||
+                // Only RSC's own temporary names (Codex's review of 57aab98): a foreign or uncertain name stays, counted.
+                if (issuedTemporary.ContainsKey(path) || !IsOwnTemporaryName(Path.GetFileName(path)) || !IsBelow(path, TemporaryDirectory) ||
                     !string.Equals(Path.GetDirectoryName(path), Path.TrimEndingDirectorySeparator(TemporaryDirectory), PathComparison))
                     continue;
                 var gone = !File.Exists(path) && new FileInfo(path).LinkTarget is null;
@@ -1854,6 +1911,7 @@ public sealed class AppearanceBlobCache
             // Deleted outside `sync` but under the entry's hash lock; its bytes
             // still count until the file is gone.
             // Never deleted through a folder link (only files inside the cache).
+            EvictHook?.Invoke(candidate.Path);
             var deleted = IsInsideWithoutLinks(Path.GetDirectoryName(candidate.Path)!) && TryDelete(candidate.Path);
             lock (sync)
             {
@@ -2004,6 +2062,9 @@ public sealed class AppearanceBlobCache
 
     /// <summary>Test seam: awaited at named points so a test can force an interleaving. Null in production.</summary>
     internal Func<string, ContentHash, Task>? TestHook { get; set; }
+
+    /// <summary>Test seam: called by an eviction or trim (under the eviction gate) just before it deletes an entry.</summary>
+    internal Action<string>? EvictHook { get; set; }
 
     private Task Hook(string point, ContentHash hash) => TestHook?.Invoke(point, hash) ?? Task.CompletedTask;
 }

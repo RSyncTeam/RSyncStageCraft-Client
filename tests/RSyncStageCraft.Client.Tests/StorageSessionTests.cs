@@ -37,9 +37,13 @@ public sealed class StorageSessionTests : IDisposable
     {
         var hold = new Hold();
         var session = Session("prospective", AppearanceCacheMode.Prospective, StorageRootMode.Managed, hold);
-        var leftover = Path.Combine(session.CatalogueRoot, "blobs", "left" + HumanCatalogueStore.TemporaryExtension);
+        // A name the store makes (a blob's hash and a GUID): a switch's clean-up removes only those (Codex's review of 57aab98).
+        var leftover = Path.Combine(session.CatalogueRoot, "blobs",
+            new string('a', 64) + "." + Guid.NewGuid().ToString("N") + HumanCatalogueStore.TemporaryExtension);
+        var foreign = Path.Combine(session.CatalogueRoot, "blobs", "left" + HumanCatalogueStore.TemporaryExtension);
         Directory.CreateDirectory(Path.GetDirectoryName(leftover)!);
         await File.WriteAllBytesAsync(leftover, [1, 2, 3]);
+        await File.WriteAllBytesAsync(foreign, [4]);
 
         Assert.True(session.Prospective);
         Assert.Null(session.TryUse());
@@ -49,6 +53,7 @@ public sealed class StorageSessionTests : IDisposable
         Assert.False(session.Prospective);
         Assert.Equal(AppearanceCacheMode.Managed, session.Cache.Mode);
         Assert.False(File.Exists(leftover));
+        Assert.True(File.Exists(foreign));
         using (var use = session.TryUse())
         {
             Assert.NotNull(use);

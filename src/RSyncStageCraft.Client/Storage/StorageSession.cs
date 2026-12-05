@@ -192,12 +192,20 @@ public sealed class StorageSession : IDisposable
         var managed = Mode == StorageRootMode.Managed;
         var trim = await Cache.LeaveProspectiveAsync(managed, cancellationToken).ConfigureAwait(false);
         if (managed)
-            Store().RemoveLeftoverTemporaryFiles();
+            Store().RemoveLeftoverTemporaryFiles(ownNamesOnly: true);
         return trim;
     }
 
-    /// <summary>Step 6: the old session's cache stops deleting on its own (its store, if not made yet, will not clean up either).</summary>
-    public Task MakeHandsOffAsync(CancellationToken cancellationToken = default) => Cache.MakeHandsOffAsync(cancellationToken);
+    /// <summary>
+    /// Before the commit (step 5): the old session's cache stops deleting on
+    /// its own, and a trim already running has ended when this returns (its
+    /// store, if not made yet, will not clean up either). Returns the cache's
+    /// mode before, for <see cref="RestoreModeAsync"/>.
+    /// </summary>
+    public Task<AppearanceCacheMode> MakeHandsOffAsync(CancellationToken cancellationToken = default) => Cache.MakeHandsOffAsync(cancellationToken);
+
+    /// <summary>The switch did not commit: the cache's mode before <see cref="MakeHandsOffAsync"/> is restored.</summary>
+    public Task RestoreModeAsync(AppearanceCacheMode previous) => Cache.RestoreModeAsync(previous);
 
     /// <summary>
     /// Unload: the root hold, taken out of the session for the retention of

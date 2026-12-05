@@ -230,6 +230,81 @@ public sealed class AppearanceCacheModeTests : IDisposable
     }
 
     [Fact]
+    public async Task RemoveLeftoverTemporaryFilesKeepsForeignAndUncertainNames()
+    {
+        // Codex's review of 57aab98: "only RSC's own temporary files". Anything else in the temporary folder stays, counted.
+        var folder = Folder();
+        await SeedAsync(folder, 1);
+        var own = await LeftoverAsync(folder, 900);
+        var temporary = Path.GetDirectoryName(own)!;
+        var hash = ContentHash.Of(new byte[] { 7 }).Value;
+        var guid = Guid.NewGuid().ToString("N");
+        var kept = new[]
+        {
+            "owner-notes.txt",
+            $"{guid}.raw",
+            $"{hash.ToUpperInvariant()}.{guid}.raw",
+            $"{hash}.{guid}.zip",
+            $"{hash}.{guid}.raw.bak",
+            $"{hash}.{guid[..31]}.raw",
+        }.Select(name => Path.Combine(temporary, name)).ToArray();
+        foreach (var path in kept)
+            await File.WriteAllBytesAsync(path, new byte[100]);
+        var cache = AppearanceBlobCache.CreateForTests(folder, 1_000_000, AppearanceCacheMode.HandsOff);
+        Assert.Equal(1 + kept.Length, cache.Usage.LeftoverTemporaryFiles);
+
+        var trim = await cache.RemoveLeftoverTemporaryFilesAsync();
+
+        Assert.Equal(1, trim.Removed);
+        Assert.Equal(900, trim.RemovedBytes);
+        Assert.False(File.Exists(own));
+        Assert.All(kept, path => Assert.True(File.Exists(path), path));
+        Assert.Equal(kept.Length, cache.Usage.LeftoverTemporaryFiles);
+    }
+
+    [Fact]
+    public async Task ATrimRunningWhenTheCacheIsMadeHandsOffHasEndedWhenThatReturnsAndNoneFollows()
+    {
+        // Codex's review of 57aab98: the switch makes the old cache hands-off before its commit; a trim already deleting
+        // holds the eviction gate, so it ends first, and nothing is deleted after the hands-off returns.
+        var folder = Folder();
+        await SeedAsync(folder, 3);
+        var cache = AppearanceBlobCache.CreateForTests(folder, 1_000_000);
+        using var inDelete = new SemaphoreSlim(0);
+        using var resume = new SemaphoreSlim(0);
+        var paused = 0;
+        cache.EvictHook = _ =>
+        {
+            if (Interlocked.Exchange(ref paused, 1) == 0)
+            {
+                inDelete.Release();
+                resume.Wait(TimeSpan.FromSeconds(30));
+            }
+        };
+        var trim = Task.Run(() => cache.SetLimitForTestsAsync(10_000));
+        Assert.True(await inDelete.WaitAsync(TimeSpan.FromSeconds(30)));
+
+        var handsOff = cache.MakeHandsOffAsync();
+        await Task.Delay(50);
+        Assert.False(handsOff.IsCompleted);
+        resume.Release();
+        Assert.Equal(AppearanceCacheMode.Managed, await handsOff);
+        Assert.True(trim.IsCompleted);
+        Assert.Equal(2, (await trim).Removed);
+
+        var after = Snapshot(folder);
+        await cache.SetLimitForTestsAsync(1);
+        await cache.RefreshAsync();
+        await cache.TrimTask;
+        Assert.Equal(after, Snapshot(folder));
+
+        // A switch that does not commit restores the mode, and trimming resumes.
+        await cache.RestoreModeAsync(AppearanceCacheMode.Managed);
+        Assert.Equal(AppearanceCacheMode.Managed, cache.Mode);
+        Assert.Equal(1, (await cache.SetLimitForTestsAsync(1)).Removed);
+    }
+
+    [Fact]
     public async Task LettingRscManageRestoresTrimmingAndRemovalOfDamagedEntries()
     {
         var folder = Folder();
@@ -410,7 +485,8 @@ public sealed class AppearanceCacheModeTests : IDisposable
     {
         var temporary = Path.Combine(folder, AppearanceBlobCache.FormatFolder, AppearanceBlobCache.TemporaryFolder);
         Directory.CreateDirectory(temporary);
-        var path = Path.Combine(temporary, $"{Guid.NewGuid():N}.raw");
+        // A name the cache makes (a hash, a GUID and a kind): only such names are removed by an explicit action.
+        var path = Path.Combine(temporary, $"{ContentHash.Of(RandomNumberGenerator.GetBytes(8)).Value}.{Guid.NewGuid():N}.raw");
         await File.WriteAllBytesAsync(path, new byte[bytes]);
         return path;
     }

@@ -29,7 +29,9 @@ public sealed record StorageRootModeList(string Format, IReadOnlyList<StorageRoo
 /// Live data root (design r6, section 7): the mode of each data root, decided
 /// once when it is first chosen and kept across loads until the owner chooses
 /// "Let RSC manage this data root". It lives in the settings folder, never in
-/// the root. Writes are made under S2's record lock by the caller.
+/// the root. Each write is one read-modify-write under S2's record lock,
+/// taken here (Codex's review of 57aab98: two concurrent writes could lose a
+/// hands-off entry), and under a lock within this process as well.
 /// <list type="bullet">
 /// <item>The settings folder's own default location (root null) is RSC's and always managed.</item>
 /// <item>A root with no record is managed: every root this installation used
@@ -70,12 +72,15 @@ public static class StorageRootModes
     public static StorageRootMode? RecordIfAbsent(StorageLayout layout, string root, StorageRootMode mode, DateTime utcNow)
     {
         ArgumentNullException.ThrowIfNull(layout);
-        var status = Read(layout, out var list);
-        if (status == StorageReadStatus.Unreadable)
-            return null;
-        if (status == StorageReadStatus.Read && Find(list!, root) is { } existing)
-            return existing.Mode;
-        return Write(layout, list, root, mode, utcNow) ? mode : null;
+        return Locked<StorageRootMode?>(layout, null, () =>
+        {
+            var status = Read(layout, out var list);
+            if (status == StorageReadStatus.Unreadable)
+                return null;
+            if (status == StorageReadStatus.Read && Find(list!, root) is { } existing)
+                return existing.Mode;
+            return Write(layout, list, root, mode, utcNow) ? mode : null;
+        });
     }
 
     /// <summary>
@@ -86,8 +91,40 @@ public static class StorageRootModes
     public static bool Set(StorageLayout layout, string root, StorageRootMode mode, DateTime utcNow)
     {
         ArgumentNullException.ThrowIfNull(layout);
-        var status = Read(layout, out var list);
-        return status != StorageReadStatus.Unreadable && Write(layout, list, root, mode, utcNow);
+        return Locked(layout, false, () =>
+        {
+            var status = Read(layout, out var list);
+            return status != StorageReadStatus.Unreadable && Write(layout, list, root, mode, utcNow);
+        });
+    }
+
+    /// <summary>How long a write waits for the record lock (polled every 50 ms) before it fails; nothing is written then.</summary>
+    public static readonly TimeSpan RecordLockBound = TimeSpan.FromSeconds(5);
+
+    private static readonly object InProcess = new();
+
+    /// <summary>
+    /// One read-modify-write of the record: under a lock within this process
+    /// and S2's record lock (the settings folder's <c>storage-compression.lock</c>),
+    /// so no write is lost to another load or game process. The caller must
+    /// not hold the record lock. <paramref name="busy"/> when it stays held.
+    /// </summary>
+    private static T Locked<T>(StorageLayout layout, T busy, Func<T> body)
+    {
+        var locks = new FileStorageLocks(layout);
+        var deadline = DateTime.UtcNow + RecordLockBound;
+        lock (InProcess)
+        {
+            while (true)
+            {
+                using var hold = locks.TryRecord();
+                if (hold is not null)
+                    return body();
+                if (DateTime.UtcNow >= deadline)
+                    return busy;
+                Thread.Sleep(50);
+            }
+        }
     }
 
     private static bool Write(StorageLayout layout, StorageRootModeList? list, string root, StorageRootMode mode, DateTime utcNow)

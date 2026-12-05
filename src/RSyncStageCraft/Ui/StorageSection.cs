@@ -91,6 +91,7 @@ internal sealed class StorageSection
     private bool noOlderBuild;
     // r6 live data root: the scan or change running off the framework thread, its result line, the scanned root, a hand copy.
     private Task? busy;
+    private CancellationTokenSource? busyCancel;
     private string? finished;
     private ScannedRoot? scanned;
     private string? handCopyRoot;
@@ -175,6 +176,8 @@ internal sealed class StorageSection
             ImGui.TextColored(Waiting, moving);
         if (storage.Switching && storage.SwitchText is { } switchingText)
             ImGui.TextColored(Waiting, switchingText);
+        if (Busy && busyCancel is { IsCancellationRequested: false } running && ImGui.Button("Cancel##storage-busy"))
+            running.Cancel();
         DrawRootIssue(storage, startup.RootIssue);
         DrawSetupFolders(storage);
         DrawLeftoverRedirect(storage);
@@ -282,12 +285,14 @@ internal sealed class StorageSection
             locationMessage = Sentence(refusal);
             return;
         }
-        Background(again ? "The scan was older than 2 minutes; scanning " + root + " again (read only)..." : "Scanning " + root + " (read only)...", () =>
-        {
-            var scan = storage.ScanRoot(root, CancellationToken.None);
-            Volatile.Write(ref scanned, new ScannedRoot(root, separateCopy, scan));
-            return Task.FromResult(string.Empty);
-        });
+        Background(storage, again ? "The scan was older than 2 minutes; scanning " + root + " again (read only)..." : "Scanning " + root + " (read only)...",
+            token =>
+            {
+                var scan = storage.ScanRoot(root, token);
+                // A cancelled scan is shown as incomplete (it says so); the owner may scan again.
+                Volatile.Write(ref scanned, new ScannedRoot(root, separateCopy, scan));
+                return Task.FromResult(string.Empty);
+            });
     }
 
     /// <summary>The scan's result and the confirmation. A scan older than 2 minutes runs again first.</summary>
@@ -323,8 +328,8 @@ internal sealed class StorageSection
             return;
         }
         var modFolder = storage.ModFolder();
-        Background("Changing the data root to " + found.Root + "...", async () =>
-            await storage.SwitchAsync(found.Root, found.Scan.WillBeMode, found.SeparateCopy, modFolder, CancellationToken.None).ConfigureAwait(false)
+        Background(storage, "Changing the data root to " + found.Root + "...", async token =>
+            await storage.SwitchAsync(found.Root, found.Scan.WillBeMode, found.SeparateCopy, modFolder, token).ConfigureAwait(false)
                 is { } refusal
                 ? "The data root was not changed. " + Sentence(refusal)
                 : "Saved looks and downloads now use " + found.Root + ". Nothing was moved, copied or deleted.");
@@ -360,28 +365,29 @@ internal sealed class StorageSection
         var handsOff = session.Cache.Mode == AppearanceCacheMode.HandsOff;
         ImGui.TextDisabled(handsOff ? "Mode: hands-off. " + HandsOffNote : "Mode: managed. " + ManagedNote);
         if (ImGui.Button("Scan/Refresh##storage-refresh"))
-            Background("Scanning the data root (read only)...", async () => DescribeRefresh(await storage.ScanAndRefreshAsync(CancellationToken.None).ConfigureAwait(false)));
-        Confirmed("clear-unused", "Clear unused downloads", "Removes downloaded files that no shown actor uses. Saved looks are not touched.",
-            () => storage.ClearUnusedDownloadsAsync(CancellationToken.None));
+            Background(storage, "Scanning the data root (read only)...",
+                async token => DescribeRefresh(await storage.ScanAndRefreshAsync(token).ConfigureAwait(false)));
+        Confirmed(storage, "clear-unused", "Clear unused downloads", "Removes downloaded files that no shown actor uses. Saved looks are not touched.",
+            storage.ClearUnusedDownloadsAsync);
         ImGui.SameLine();
-        Confirmed("remove-damaged", "Remove damaged downloads", "Removes the downloads that failed their check here. Saved looks are not touched.",
-            () => storage.RemoveDamagedDownloadsAsync(CancellationToken.None));
-        Confirmed("remove-temporary", "Remove leftover temporary files",
-            "Removes only RSC's own temporary files in the download and saved-look folders.",
-            () => storage.RemoveLeftoverTemporaryFilesAsync(CancellationToken.None));
+        Confirmed(storage, "remove-damaged", "Remove damaged downloads", "Removes the downloads that failed their check here. Saved looks are not touched.",
+            storage.RemoveDamagedDownloadsAsync);
+        Confirmed(storage, "remove-temporary", "Remove leftover temporary files",
+            "Removes only files with RSC's own temporary names in the download and saved-look folders; any other file there is kept.",
+            storage.RemoveLeftoverTemporaryFilesAsync);
         if (handsOff && session.Root is not null)
-            Confirmed("manage", "Let RSC manage this data root",
+            Confirmed(storage, "manage", "Let RSC manage this data root",
                 $"RSC then keeps the downloads within their limit on its own. Now up to {AppearanceCaptureText.Size(storage.BytesAboveLimit)} of downloads " +
                 "above the limit are removed, and damaged downloads are removed. Saved looks are not touched.",
-                () => storage.ManageRootAsync(CancellationToken.None));
+                storage.ManageRootAsync);
         if (session.Refusals.StaleRetention)
-            Confirmed("stale-retention", "Clear the stale retention record",
+            Confirmed(storage, "stale-retention", "Clear the stale retention record",
                 "The game process it names has ended. Only that record is removed; spawn and capture are then checked again.",
-                () => storage.ClearStaleRetentionAsync(CancellationToken.None));
+                storage.ClearStaleRetentionAsync);
     }
 
     /// <summary>One explicit action: its button, then its confirmation (what it does), then the action in the background.</summary>
-    private void Confirmed(string key, string label, string explanation, Func<Task<string>> action)
+    private void Confirmed(StorageLocationRun storage, string key, string label, string explanation, Func<CancellationToken, Task<string>> action)
     {
         using var row = ImRaii.PushId("action-" + key);
         if (confirming != key)
@@ -394,7 +400,7 @@ internal sealed class StorageSection
         if (ImGui.Button("Confirm: " + label))
         {
             confirming = null;
-            Background(label + "...", action);
+            Background(storage, label + "...", action);
         }
         ImGui.SameLine();
         if (ImGui.Button("Cancel"))
@@ -403,8 +409,13 @@ internal sealed class StorageSection
 
     private bool Busy => busy is { IsCompleted: false };
 
-    /// <summary>Runs one scan, change or action off the framework thread; its result line is shown when it has ended.</summary>
-    private void Background(string label, Func<Task<string>> work)
+    /// <summary>
+    /// Runs one scan, change or action off the framework thread; its result
+    /// line is shown when it has ended. Cancel (shown while it runs) and the
+    /// unload cancel it: a scan stops and says it is incomplete, an action or
+    /// a change still waiting is refused, and a change past its commit finishes.
+    /// </summary>
+    private void Background(StorageLocationRun storage, string label, Func<CancellationToken, Task<string>> work)
     {
         if (Busy)
         {
@@ -412,12 +423,18 @@ internal sealed class StorageSection
             return;
         }
         locationMessage = label;
+        busyCancel?.Dispose();
+        var cancel = busyCancel = CancellationTokenSource.CreateLinkedTokenSource(storage.Stopping);
         busy = Task.Run(async () =>
         {
             string said;
             try
             {
-                said = await work().ConfigureAwait(false);
+                said = await work(cancel.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                said = "Cancelled; nothing more was changed.";
             }
             catch (Exception exception) when (exception is not OutOfMemoryException)
             {
@@ -434,6 +451,8 @@ internal sealed class StorageSection
         if (busy is not { IsCompleted: true })
             return;
         busy = null;
+        busyCancel?.Dispose();
+        busyCancel = null;
         var said = Interlocked.Exchange(ref finished, null);
         locationMessage = string.IsNullOrEmpty(said) ? null : said;
     }
@@ -449,7 +468,7 @@ internal sealed class StorageSection
                 : "The downloads could not be recounted completely; new downloads are refused until a complete recount (press Scan/Refresh again).");
         if (result.Scan is { } scan)
             parts.Add(scan.Describe());
-        parts.Add("Nothing was deleted. Press Load saved looks in Appearances to read the saved-look list again.");
+        parts.Add("Nothing was deleted. The saved-look list is read again when Appearances is next shown.");
         return string.Join(" ", parts);
     }
 

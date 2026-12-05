@@ -46,6 +46,8 @@ internal sealed class HumanLookControls
     // T-1: the chosen saved look by its short id (its identity, kept across a rename), and the list's name search.
     private string selectedId = string.Empty;
     private string savedSearch = string.Empty;
+    // The storage run's list generation last acted on (0: nothing asked yet).
+    private int listSeen;
     // T-1: the save this UI's popup started (0: none), that save's refusal shown in the popup, the last save's
     // result line (kept visible after the popup closes), and a request to close the popup on this frame.
     private long saveTicket;
@@ -303,6 +305,14 @@ internal sealed class HumanLookControls
         using (ImRaii.Disabled(view.ActionPending))
         {
             if (ImGui.Button("Load saved looks")) run.RequestStep("list");
+        }
+        // Live data root (design r6, section 3; Codex's review of 57aab98): after Scan/Refresh or a data root change the list
+        // is read again, once, through the same queued step, as soon as nothing else is pending.
+        var listGeneration = connection.Storage.ListGeneration;
+        if (listGeneration != listSeen && !view.ActionPending)
+        {
+            listSeen = listGeneration;
+            run.RequestStep("list");
         }
         ImGui.SameLine();
         ImGui.SetNextItemWidth(240);

@@ -1474,6 +1474,20 @@ public sealed class ReleaseDebugSeparationTests
     }
 
     [Fact]
+    public void AnAppearanceOperationUsesTheAuthoringItsDrawCaptured()
+    {
+        // Codex's review of 57aab98: Appearances' Run receives the authoring instance its action uses and never reads the
+        // connection's current one again, so a data root switch between the draw and the run cannot validate one session
+        // and send through another. (The compiler nests Run's async work in types and methods whose names contain "Run".)
+        const string window = "RSyncStageCraft.Ui.AppearanceWindow";
+        var fromRun = Plugin.CalledBy(caller => caller.Type.StartsWith(window, StringComparison.Ordinal) &&
+            (caller.Name == "Run" || caller.Name.Contains("<Run>", StringComparison.Ordinal) || caller.Type.Contains("<Run>", StringComparison.Ordinal)))
+            .ToArray();
+        Assert.Contains(fromRun, target => target.Type == "RSyncStageCraft.PluginConnection" && target.Name == "EnterAppearanceAsync");
+        Assert.DoesNotContain(fromRun, target => target.Type == "RSyncStageCraft.PluginConnection" && target.Name == "get_Appearance");
+    }
+
+    [Fact]
     public void AStorageMoveStartsOnlyAtLoadAndSettingsOnlyRecordsAPendingChoice()
     {
         // S1: the location is resolved, and a move's worker begun, only while the connection is composed at load.

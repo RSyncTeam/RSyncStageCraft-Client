@@ -1,0 +1,157 @@
+namespace RSyncStageCraft.Core.Storage;
+
+/// <summary>
+/// Live data root (design r6, section 4, step 6; Codex's review of 57aab98):
+/// the background worker's deferred start across switches, and which switch
+/// runs. A switch's handoff that finds the old worker still running leaves a
+/// start pending until that worker's task has ended. A pending start is never
+/// dropped: it runs once its task has ended and no switch runs, or it is
+/// superseded (a later switch takes it, or the unload cancels it).
+/// <list type="bullet">
+/// <item>A switch begins and takes the pending start in one step (one lock),
+/// so a start can never be taken by nobody.</item>
+/// <item>A start whose task ends while a switch runs is marked ready and run
+/// when that switch ends, whatever its outcome (the caller's start checks
+/// that its session is still current).</item>
+/// <item>A switch that took a pending start and did not commit arms it again
+/// on the worker task still running (A to B, B's start pending, C refused:
+/// B's worker still starts).</item>
+/// </list>
+/// The start actions run outside this class's lock. Thread safe.
+/// </summary>
+public sealed class StorageWorkerStarts
+{
+    private readonly object sync = new();
+    private Pending? pending;
+    private bool switching;
+    private bool closed;
+
+    /// <summary>True while a switch runs.</summary>
+    public bool Switching
+    {
+        get
+        {
+            lock (sync)
+                return switching;
+        }
+    }
+
+    /// <summary>True while a start waits (for its task to end, or for the running switch to end).</summary>
+    public bool HasPending
+    {
+        get
+        {
+            lock (sync)
+                return pending is not null;
+        }
+    }
+
+    /// <summary>
+    /// A switch begins: false when another runs or after <see cref="Close"/>.
+    /// The pending start, if any, is taken and superseded in the same step;
+    /// <paramref name="tookPending"/> says so, for <see cref="EndSwitch"/>.
+    /// </summary>
+    public bool TryBeginSwitch(out bool tookPending)
+    {
+        lock (sync)
+        {
+            tookPending = false;
+            if (switching || closed)
+                return false;
+            switching = true;
+            if (pending is { } taken)
+            {
+                pending = null;
+                taken.Superseded = true;
+                tookPending = true;
+            }
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// The switch ended. A start that became ready meanwhile runs now. If the
+    /// switch took a pending start and did not commit, <paramref name="start"/>
+    /// (the current session's) is armed again on <paramref name="running"/>.
+    /// </summary>
+    public void EndSwitch(bool committed, bool tookPending, Task? running, Action start)
+    {
+        ArgumentNullException.ThrowIfNull(start);
+        Action? ready = null;
+        lock (sync)
+        {
+            switching = false;
+            if (pending is { Ready: true } done)
+            {
+                pending = null;
+                ready = done.Start;
+            }
+        }
+        ready?.Invoke();
+        if (tookPending && !committed && ready is null)
+            StartWhenEnded(running ?? Task.CompletedTask, start, entry: null);
+    }
+
+    /// <summary>
+    /// Leaves <paramref name="start"/> pending until <paramref name="running"/>
+    /// has ended (any earlier pending start is superseded). Then
+    /// <paramref name="entry"/> is released, and the start runs at once, or,
+    /// while a switch runs, when it ends.
+    /// </summary>
+    public void StartWhenEnded(Task running, Action start, IDisposable? entry)
+    {
+        ArgumentNullException.ThrowIfNull(running);
+        ArgumentNullException.ThrowIfNull(start);
+        var mine = new Pending(start);
+        lock (sync)
+        {
+            if (closed)
+                mine.Superseded = true;
+            else
+            {
+                if (pending is { } earlier)
+                    earlier.Superseded = true;
+                pending = mine;
+            }
+        }
+        _ = running.ContinueWith(_ =>
+        {
+            entry?.Dispose();
+            lock (sync)
+            {
+                if (mine.Superseded || !ReferenceEquals(pending, mine))
+                    return;
+                if (switching)
+                {
+                    // Run when the switch ends (EndSwitch), unless that switch took it.
+                    mine.Ready = true;
+                    return;
+                }
+                pending = null;
+            }
+            mine.Start();
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+    }
+
+    /// <summary>Unload: the pending start is superseded, and no switch begins from now on.</summary>
+    public void Close()
+    {
+        lock (sync)
+        {
+            closed = true;
+            if (pending is { } taken)
+                taken.Superseded = true;
+            pending = null;
+        }
+    }
+
+    private sealed class Pending(Action start)
+    {
+        public Action Start { get; } = start;
+
+        // Both under `sync`.
+        public bool Superseded { get; set; }
+
+        public bool Ready { get; set; }
+    }
+}
