@@ -177,6 +177,26 @@ public sealed class StorageR6RouteTests : IDisposable
         Release(startup);
     }
 
+    [Fact]
+    public void AnEarlierSetupFolderCanStillBeRemovedAfterAnotherRootIsChosen()
+    {
+        var (layout, roots) = Installation("settings");
+        var id = InstallId(layout, roots);
+        var attemptId = StorageFiles.NewId();
+        var staging = Path.Combine(Path.GetDirectoryName(roots.DefaultRoot)!, StorageFirstLoad.StagingName(roots.DefaultRoot, id, attemptId));
+        StorageFiles.Write(layout.FirstLoadPath, new StorageFirstLoadRecord(StorageFirstLoadRecord.CurrentFormat, id, roots.DefaultRoot, 0,
+            StorageFirstLoadRecord.AttemptsPerTry, [new StorageFirstLoadAttempt(attemptId, staging, StorageFirstLoadState.Building)]));
+        Directory.CreateDirectory(staging);
+        Assert.True(StorageRootAccess.TryReplaceOwner(staging, id));
+
+        Assert.Null(StorageFirstLoad.ChooseRoot(layout, id, Path.Combine(root, "elsewhere"), [], Mods, _ => true));
+
+        Assert.Contains(StorageFirstLoad.Unfinished(layout), attempt => attempt.Staging == staging);
+        Assert.Null(StorageFirstLoad.RemovalRefusal(layout, id, staging));
+        Assert.Null(StorageFirstLoad.Remove(layout, id, staging));
+        Assert.False(Directory.Exists(staging));
+    }
+
     // ---------- 2.1: a copied settings folder ----------
 
     [Fact]

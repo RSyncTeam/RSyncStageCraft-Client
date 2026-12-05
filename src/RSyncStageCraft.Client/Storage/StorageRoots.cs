@@ -954,7 +954,9 @@ public static class StorageFirstLoad
             string.Equals(StorageLayout.Normalize(listed.Staging), StorageLayout.Normalize(staging), StringComparison.OrdinalIgnoreCase));
         if (attempt is null)
             return "RSC has no record of this folder as one of this installation's unfinished setup attempts";
-        if (!string.Equals(Path.GetFileName(StorageLayout.Normalize(attempt.Staging)), StagingName(record.Root, installId, attempt.AttemptId), StringComparison.Ordinal))
+        // The name the attempt was made with, for whichever root it was made for (a later "Choose a data root" keeps earlier attempts listed).
+        var name = Path.GetFileName(StorageLayout.Normalize(attempt.Staging));
+        if (!name.StartsWith('.') || !name.EndsWith($"-new-{installId}-{attempt.AttemptId}", StringComparison.Ordinal) || name.Length <= $".-new-{installId}-{attempt.AttemptId}".Length)
             return "the folder's name does not carry this installation's id and its attempt's id";
         return Contents(attempt.Staging, installId, requireAll: false);
     }

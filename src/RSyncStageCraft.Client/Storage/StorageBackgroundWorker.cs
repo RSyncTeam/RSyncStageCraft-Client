@@ -68,8 +68,6 @@ public sealed class StorageBackgroundWorker
     private static readonly TimeSpan PausedPoll = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan BlockedPoll = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan IdlePoll = TimeSpan.FromSeconds(30);
-    private const int WriteAttempts = 5;
-    private static readonly TimeSpan WriteRetry = TimeSpan.FromMilliseconds(100);
 
     private readonly StorageWorkerContext context;
     private readonly string workerId = StorageFiles.NewId();
@@ -147,7 +145,7 @@ public sealed class StorageBackgroundWorker
         if (Flush() is { } unrecorded)
         {
             progress = "Stored-file work is paused: " + unrecorded + ".";
-            return BlockedPoll;
+            return unrecorded == StorageCompressionStates.Busy ? PausedPoll : BlockedPoll;
         }
         if (StorageCompressionStates.Current(layout) is not { } record)
         {
@@ -170,15 +168,19 @@ public sealed class StorageBackgroundWorker
             return CheckStep(location);
         if (location.Stop is not null)
             return Stopped(location);
-        // Recovery first: an entry open or needing a hash, whatever the setting (4.3). A held file's entry waits; the others go on.
+        // Recovery first: an entry open or needing a hash, whatever the setting (4.3). A held file's entry, or one whose file
+        // could not be opened a moment ago, waits its turn; the others go on.
         var open = location.Entries.Where(entry => entry.Open || entry.NeedsHash).ToList();
-        var recovering = open.FirstOrDefault(entry => !context.IsHeld(entry.Hash));
+        var now = context.UtcNow();
+        var recovering = open.FirstOrDefault(entry => !context.IsHeld(entry.Hash) &&
+            !(busyUntil.TryGetValue(entry.Hash, out var until) && until > now));
         if (recovering is not null)
             return WithFile(recovering.Hash, () => Attempt(location, recovering.Hash, recovering.Store, PathOf(recovering.Hash, recovering.Store), wanted, null));
         if (open.Count != 0)
         {
-            progress = "Stored-file work is waiting: a file it must finish checking is in use by a drawn appearance.";
-            return PausedPoll;
+            // Nothing is written while it waits, so a file that stays in use costs one read of the record per poll.
+            progress = "Stored-file work is waiting: a file it must finish checking is in use.";
+            return BlockedPoll;
         }
         if (wanted == StorageFileOperation.None)
         {
@@ -419,9 +421,11 @@ public sealed class StorageBackgroundWorker
         });
         if (refusal is not null)
         {
-            // Row 17: a start that cannot work writes nothing.
+            // Row 17: a start that cannot work writes nothing. A refusal that will not clear by itself is not retried on this file soon.
+            if (refusal != StorageCompressionStates.Busy)
+                busyUntil[hash] = context.UtcNow() + BusyRetry;
             progress = "Stored-file work is paused: " + refusal + ".";
-            return BlockedPoll;
+            return refusal == StorageCompressionStates.Busy ? PausedPoll : BlockedPoll;
         }
         if (gone)
         {
@@ -449,6 +453,9 @@ public sealed class StorageBackgroundWorker
             EndOrderly(hash, store, needsHash: begun.NeedsHash);
             if (state0 == CompressionOpen.Busy)
                 return Busy(hash, counting);
+            // A recovery whose file could not be opened is tried again after the busy wait, never at once (no loop of record writes).
+            if (counting is null)
+                busyUntil[hash] = context.UtcNow() + BusyRetry;
             counting?.Skip();
             return TimeSpan.Zero;
         }
@@ -707,39 +714,45 @@ public sealed class StorageBackgroundWorker
 
     /// <summary>
     /// One change to this location's state, under the record lock for that
-    /// write only, tried a few times while the lock is busy. Null when written
-    /// (or nothing to write). Used for a start, which writes nothing when it
-    /// cannot be recorded (row 17).
+    /// write only. It never waits: it may run while the worker holds its gate
+    /// turn, and a foreground step must wait behind at most one file. Null
+    /// when written (or nothing to write). Used for a start, which writes
+    /// nothing when it cannot be recorded (row 17).
     /// </summary>
     private string? Change(Func<StorageLocationState, StorageLocationState?> change)
     {
         var commit = context.Commit;
-        string? failure = null;
-        for (var attempt = 0; attempt < WriteAttempts; attempt++)
+        return StorageCompressionStates.Change(context.Layout, context.Locks, record =>
         {
-            if (attempt > 0)
-                Thread.Sleep(WriteRetry);
-            failure = StorageCompressionStates.Change(context.Layout, context.Locks, record =>
-            {
-                var location = record.LocationOrNew(commit.CatalogueId, commit.Root);
-                var next = change(location);
-                return next is null ? null : record.With(next);
-            }, out _);
-            if (failure != StorageCompressionStates.Busy)
-                break;
-        }
-        return failure;
+            var location = record.LocationOrNew(commit.CatalogueId, commit.Root);
+            var next = change(location);
+            return next is null ? null : record.With(next);
+        }, out _);
     }
 
     /// <summary>
     /// An outcome that must not be lost (an end, a completion, a STOP, a
-    /// result): written as <see cref="Change"/>, and when it still cannot be
-    /// written, kept in order and written before this worker does anything else.
+    /// result): written as <see cref="Change"/>. When the record lock is busy
+    /// or the write failed, it is kept in order and written (outside any gate
+    /// turn) before this worker does anything else. A refusal that will not
+    /// clear by itself (the record's bounds, or a record that cannot be read)
+    /// is not kept: it is shown, and the file's entry is left as it is, so
+    /// the next start treats it as 4.3 says.
     /// </summary>
     private void Record(Func<StorageLocationState, StorageLocationState?> change)
     {
-        if (unwritten.Count != 0 || Change(change) is not null)
+        if (unwritten.Count != 0)
+        {
             unwritten.Add(change);
+            return;
+        }
+        var failure = Change(change);
+        if (failure is null)
+            return;
+        if (Retryable(failure))
+            unwritten.Add(change);
+        else
+            progress = "Stored-file work could not record an outcome: " + failure + ".";
     }
 
     /// <summary>Writes the outcomes kept by <see cref="Record"/>, oldest first. Null when none remains.</summary>
@@ -748,11 +761,19 @@ public sealed class StorageBackgroundWorker
         while (unwritten.Count != 0)
         {
             if (Change(unwritten[0]) is { } failure)
-                return failure;
+            {
+                if (Retryable(failure))
+                    return failure;
+                // Dropped, as in Record: it would never be written.
+                progress = "Stored-file work could not record an outcome: " + failure + ".";
+            }
             unwritten.RemoveAt(0);
         }
         return null;
     }
+
+    private static bool Retryable(string failure) =>
+        failure != StorageCompressionStates.TooMany && failure != StorageCompressionStates.Unreadable;
 
     private string Status(StorageFileOperation wanted, Round current, StorageLocationState location)
     {

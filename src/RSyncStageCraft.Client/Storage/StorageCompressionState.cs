@@ -413,6 +413,8 @@ public static class StorageCompressionLocations
         var set = location.Entries.Where(entry => entry.Owner == StorageFolderOwner.Rsc && entry.State == StorageFolderState.Set).Select(entry => entry.Name);
         if (!decompression)
             return set.ToList();
+        // Decompression and recovery: every folder RSC owns, in any state (one whose clear failed stays "clearing" and may hold compressed files).
+        set = location.Entries.Where(entry => entry.Owner == StorageFolderOwner.Rsc).Select(entry => entry.Name);
         var named = location.Entries.Select(entry => entry.Name).ToHashSet(StringComparer.Ordinal);
         return set.Concat((location.Cleared ?? []).Where(name => !named.Contains(name))).Distinct(StringComparer.Ordinal).ToList();
     }

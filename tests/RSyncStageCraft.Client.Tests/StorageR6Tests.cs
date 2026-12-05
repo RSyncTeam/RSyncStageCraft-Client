@@ -362,6 +362,52 @@ public sealed class StorageR6Tests : IDisposable
     }
 
     [Fact]
+    public void ARecoveryWhoseFileCannotBeOpenedWaitsInsteadOfRetryingAtOnce()
+    {
+        var files = Prepare(1);
+        var target = Path.GetFileName(files[0]);
+        var crashing = Worker();
+        crashing.Checkpoint = (point, hash) =>
+        {
+            if (point == "set" && hash == target)
+                throw new Crash();
+        };
+        Assert.Throws<Crash>(() => Drain(crashing));
+
+        // Something else (antivirus, a backup tool) holds the file with no sharing.
+        var begun = 0;
+        var worker = Worker();
+        worker.Checkpoint = (point, hash) =>
+        {
+            if (point == "begun" && hash == target)
+                begun++;
+        };
+        using (new FileStream(files[0], FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            for (var step = 0; step < 50; step++)
+                worker.Step();
+        }
+        // One attempt, then the busy wait: no loop of record writes, and the count is unchanged.
+        Assert.Equal(1, begun);
+        Assert.Equal(1, State().Entry(target)!.Interrupted);
+    }
+
+    [Fact]
+    public void AFolderWhoseClearFailedStaysInTheDecompressionScope()
+    {
+        Prepare(1);
+        Assert.Equal(StorageReadStatus.Read, StorageCompressionLocations.Read(layout, out var record));
+        var location = record!.Locations.Single();
+        var clearing = location.Entries.First(entry => entry.Owner == StorageFolderOwner.Rsc && entry.State == StorageFolderState.Set);
+        StorageFiles.Write(layout.CompressionLocationsPath, record with
+        {
+            Locations = [location with { Entries = location.Entries.Select(entry => entry.Name == clearing.Name ? entry with { State = StorageFolderState.Clearing } : entry).ToList() }],
+        });
+        Assert.DoesNotContain(clearing.Name, StorageCompressionLocations.RscFolders(layout, Commit().CatalogueId, Commit().Root));
+        Assert.Contains(clearing.Name, StorageCompressionLocations.RscFolders(layout, Commit().CatalogueId, Commit().Root, decompression: true));
+    }
+
+    [Fact]
     public void RecoveryActsOnTheCopyThatWasChangedNeverOnTheSavedLooksCopyInAUserFolder()
     {
         var files = Prepare(1);

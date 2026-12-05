@@ -795,47 +795,27 @@ internal sealed class StorageLocationRun
             return;
         shutDown = true;
         stopping.Cancel();
+        // One 5 s bound for every task this load started (r6 r2): the move, the legacy pass, the background worker and a
+        // setting change are waited for together. An in-flight native call is never interrupted; a task still running after
+        // the bound keeps its lease, and (ReleaseInUse) this load's storage holds, until it has wholly exited.
+        var tasks = new[] { worker, passWorker, backgroundTask, setting?.Running }.Where(task => task is not null).Select(task => task!).ToArray();
         try
         {
-            if (worker is not null && !worker.Wait(UnloadWait))
-                log("RSC storage: the move did not stop within the 5 s bound; a reload in this game process waits until it has.");
+            if (tasks.Length != 0)
+                Task.WaitAll(tasks, UnloadWait);
         }
         catch (AggregateException)
         {
-            // Reported by the worker itself where it could be; the next load recovers from the journal.
+            // Each task reports its own failure where it can; the next load recovers (journal, open entries, a Running pass record).
         }
-        try
-        {
-            // S2: an in-flight native call is never interrupted; the worker keeps its lease and locks until it has wholly exited.
-            if (passWorker is not null && !passWorker.Wait(UnloadWait))
-                log("RSC storage: the compression pass did not stop within the 5 s bound (a file's native call may still be running); " +
-                    "a reload in this game process waits until it has.");
-        }
-        catch (AggregateException)
-        {
-            // The record stays Running and the next load counts the attempt.
-        }
-        try
-        {
-            // r6: a compression-setting change stops between folder attempts; its folder call is never interrupted.
-            if (setting?.Running is { } settingTask && !settingTask.Wait(UnloadWait))
-                log("RSC storage: the compression setting change did not stop within the 5 s bound; this load's storage holds are kept until it has.");
-        }
-        catch (AggregateException)
-        {
-            // Logged by the task itself where it could be.
-        }
-        try
-        {
-            // r6: the background worker stops between files; an in-flight native call is never interrupted.
-            if (backgroundTask is not null && !backgroundTask.Wait(UnloadWait))
-                log("RSC storage: stored-file work did not stop within the 5 s bound (a file's native call may still be running); " +
-                    "a reload in this game process waits until it has.");
-        }
-        catch (AggregateException)
-        {
-            // An open file entry stays open; the next start counts it as interrupted.
-        }
+        if (worker is { IsCompleted: false })
+            log("RSC storage: the move did not stop within the 5 s bound; a reload in this game process waits until it has.");
+        if (passWorker is { IsCompleted: false })
+            log("RSC storage: the compression pass did not stop within the 5 s bound (a file's native call may still be running); " +
+                "a reload in this game process waits until it has.");
+        if (tasks.Any(task => !task.IsCompleted && task != worker && task != passWorker))
+            log("RSC storage: stored-file work did not stop within the 5 s bound (a file's native call may still be running); " +
+                "this load's storage holds are kept until it has.");
     }
 
     /// <summary>
