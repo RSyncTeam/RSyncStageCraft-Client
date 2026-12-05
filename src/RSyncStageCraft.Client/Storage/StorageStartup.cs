@@ -134,7 +134,12 @@ public sealed record StorageStartupContext(
 /// must be rebuilt): a fresh install id is issued only under the exclusive
 /// lock, or the load is unavailable.
 /// </param>
-/// <param name="RedirectPending">r6: a pending redirect differs from the active location; it commits only under the exclusive lock.</param>
+/// <param name="RedirectPending">
+/// Live data root (design r6, section 4, step 5): <c>storage-history.json</c>
+/// describes a catalogue other than the committed one (a crash between a
+/// switch's writes 5.2 and 5.3); it is rewritten only under the exclusive lock.
+/// A <c>storage-redirect.json</c> is never applied any more.
+/// </param>
 /// <param name="ClearPending">r6 (5.1): a "Clear old downloads" request is present; it runs only under the exclusive lock and the record lock.</param>
 public sealed record StorageInspection(bool JournalPresent, bool MovePending, bool PassPending, bool FirstRecordPending = false,
     bool IdentityPending = false, bool RedirectPending = false, bool ClearPending = false)
@@ -372,11 +377,17 @@ public static class StorageStartupResolver
         var firstRecord = StorageFiles.Read(layout.CommitPath, out StorageCommitRecord? _) == StorageReadStatus.Absent;
         // r6: a copied or moved settings folder, and a pending redirect.
         var identity = context.Roots is { } roots && StorageIdentity.NeedsExclusive(layout, roots);
-        var redirect = context.Roots is not null && StorageRedirect.Differs(layout);
+        var redirect = context.Roots is not null && HistoryDiffers(layout);
         // r6 (5.1): any request file, readable or not (an unreadable one is removed under the lock).
         var clear = context.Roots is not null && (File.Exists(layout.ClearDownloadsPath) || Directory.Exists(layout.ClearDownloadsPath));
         return new StorageInspection(journal, move, pass, firstRecord, identity, redirect, clear);
     }
+
+    /// <summary>Live data root: read only, true when the active history describes another catalogue than the committed one.</summary>
+    private static bool HistoryDiffers(StorageLayout layout) =>
+        StorageFiles.Read(layout.CommitPath, out StorageCommitRecord? commit) == StorageReadStatus.Read &&
+        StorageFiles.Read(layout.HistoryPath, out StorageHistory? history) == StorageReadStatus.Read &&
+        history!.Format == StorageHistory.CurrentFormat && history.CatalogueId != commit!.CatalogueId;
 
     /// <summary>
     /// S1's steps, unchanged and in their order, run only while the in-use
@@ -446,12 +457,20 @@ public static class StorageStartupResolver
             return Unavailable("the storage location record could not be read; no location was opened", notes, folders);
         }
 
-        // r6 (design section 5.1): a pending redirect commits here, under the exclusive lock, before the active location is opened.
-        if (roots is not null && rootUse is null)
+        // Live data root (design r6, section 4): a storage-redirect.json left by a test or development build is never applied;
+        // Settings shows it with "Use this data root" and "Dismiss". The load-time history rule runs instead, under the
+        // exclusive lock: a history describing another catalogue than the committed one is rewritten.
+        if (roots is not null && exclusive && commit is not null)
         {
-            var redirected = StorageRedirect.Commit(context, roots, installId!, exclusive && !postponed, notes, folders, ref commit);
-            if (redirected is not null)
-                return Unavailable(redirected, notes, folders) with { InstallId = installId };
+            try
+            {
+                if (StorageLiveSwitch.HistoryAtLoad(layout, commit))
+                    notes.Add("The storage history was brought in line with the data root in use (an earlier data root change was interrupted).");
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                notes.Add($"The storage history could not be brought in line with the data root in use ({exception.GetType().Name}); it is tried again at the next load.");
+            }
         }
 
         // r6 (design section 2.1): an explicit data root is used only as the table allows; the older default is private and owned.
@@ -532,12 +551,6 @@ public static class StorageStartupResolver
         {
             StorageFiles.TryDeleteFile(layout.PendingPath);
             return Pass(context, record, allowStart, postponed, notes, folders);
-        }
-        // r6: a move (the explicit "Copy my saved looks here") and a redirect pending together: neither starts.
-        if (context.Roots is not null && StorageRedirect.Read(layout, out _) != StorageReadStatus.Absent)
-        {
-            notes.Add(StorageRedirect.BothPending);
-            return Ready(active, layout, notes, folders, pending.Root, hasPending: true);
         }
         // S2: a move and a pass pending together (a rolled-back build can record a move beside a pass): neither starts.
         if (StorageCompressionPass.IsActive(layout))

@@ -614,6 +614,23 @@ public static class StorageRootAccess
         }
     }
 
+    /// <summary>
+    /// Live data root (design r6, section 4, step 1): steps 4 and 5 only, for a
+    /// root this installation owns: the shared hold (retried as a load does),
+    /// then the owner read again. Null when it cannot be held or is not owned.
+    /// </summary>
+    public static StorageLockHold? OpenOwnedShared(StorageRootContext roots, string root, string installId)
+    {
+        ArgumentNullException.ThrowIfNull(roots);
+        var shared = OpenShared(roots, root);
+        if (shared is null)
+            return null;
+        if (ReadOwner(root, out var owner) == StorageReadStatus.Read && owner == installId)
+            return shared;
+        shared.Dispose();
+        return null;
+    }
+
     private static StorageLockHold? OpenShared(StorageRootContext roots, string root)
     {
         var waited = TimeSpan.Zero;

@@ -656,10 +656,10 @@ public sealed class StorageR6Tests : IDisposable
         startup.RootHold?.Dispose();
     }
 
-    // ---------- 5.1 and 5.2: redirect at the next reload, then "Clear old downloads" ----------
+    // ---------- 5.1 and 5.2, as the live data root (design r6, sections 2 and 4): a switch's records, then "Clear old downloads" ----------
 
     [Fact]
-    public void ARedirectIsRecordedNowRefusedForEachCheckAndTakesEffectOnlyAtTheNextLoad()
+    public void ADataRootChoiceIsRefusedForEachCheckAndItsRecordsDecideWhichRootTheNextLoadUses()
     {
         Prepare(0);
         var roots = new StorageRootContext(Path.Combine(root, "default-root"), Locks()) { Wait = _ => { }, SharedRetry = TimeSpan.Zero };
@@ -671,37 +671,34 @@ public sealed class StorageR6Tests : IDisposable
         string? NoModFolder() => null;
         string? RelativeModFolder() => "mods";
 
-        // The refusals of 5.1, when chosen.
-        Assert.NotNull(StorageRedirect.Choose(layout, installId, null, before.Root, [], PenumbraModFolder, _ => true));
+        // The refusals of 5.1, checked by the switch's validation (read only: nothing is recorded or created).
+        string? Check(string? target, string? modFolder, bool localFixed = true) =>
+            StorageLiveSwitch.Validate(layout, installId, target!, before, [], modFolder, _ => localFixed, separateCopy: false, out _);
+        Assert.NotNull(Check(null, PenumbraModFolder()));
         var target = Path.Combine(root, "new-root");
-        Assert.Contains("local fixed drive", StorageRedirect.Choose(layout, installId, target, before.Root, [], PenumbraModFolder, _ => false));
-        // Penumbra's mod folder unread (none reported, or not a full path): refused, nothing recorded.
-        Assert.Contains(PenumbraUnread, StorageRedirect.Choose(layout, installId, target, before.Root, [], NoModFolder, _ => true));
-        Assert.Contains(PenumbraUnread, StorageRedirect.Choose(layout, installId, target, before.Root, [], RelativeModFolder, _ => true));
-        Assert.Equal(StorageReadStatus.Absent, StorageRedirect.Read(layout, out _));
+        Assert.Contains("local fixed drive", Check(target, PenumbraModFolder(), localFixed: false));
+        // Penumbra's mod folder unread (none reported, or not a full path): refused.
+        Assert.Contains(PenumbraUnread, Check(target, NoModFolder()));
+        Assert.Contains(PenumbraUnread, Check(target, RelativeModFolder()));
         // A non-empty root this installation never used, with no owner file, needs the take-over (2.1) before any other check.
         var stranger = Path.Combine(root, "stranger-root");
         Directory.CreateDirectory(Path.Combine(stranger, "something"));
-        Assert.Contains("take over", StorageRedirect.Choose(layout, installId, stranger, before.Root, [], PenumbraModFolder, _ => true),
-            StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("take over", Check(stranger, PenumbraModFolder()), StringComparison.OrdinalIgnoreCase);
         // Roots this installation used before (listed) reach the remaining checks.
         var staged = Path.Combine(root, "staged-root");
         Directory.CreateDirectory(Path.Combine(staged, ".rsc-move-0001"));
         Assert.True(StorageKnownLocations.Touch(layout, StorageFiles.NewId(), staged, DateTime.UtcNow));
-        Assert.Contains("unfinished", StorageRedirect.Choose(layout, installId, staged, before.Root, [], PenumbraModFolder, _ => true));
+        Assert.Contains("unfinished", Check(staged, PenumbraModFolder()));
         var copy = Path.Combine(root, "copy-root");
         CopyFolder(layout.DefaultCatalogue, layout.Catalogue(copy));
         Assert.True(StorageKnownLocations.Touch(layout, StorageFiles.NewId(), copy, DateTime.UtcNow));
-        Assert.Contains("same catalogue id", StorageRedirect.Choose(layout, installId, copy, before.Root, [], PenumbraModFolder, _ => true));
+        Assert.Contains("same catalogue id", Check(copy, PenumbraModFolder()));
+        Assert.Equal(before, Commit());
+        Assert.False(Directory.Exists(target));
         Assert.Equal(StorageReadStatus.Absent, StorageRedirect.Read(layout, out _));
 
-        // Accepted: recorded only; the active location is unchanged until the next load (D-C).
-        Assert.Null(StorageRedirect.Choose(layout, installId, target, before.Root, [], PenumbraModFolder, _ => true));
-        Assert.Equal(StorageReadStatus.Read, StorageRedirect.Read(layout, out var choice));
-        Assert.True(StorageLayout.SameRoot(target, choice!.Root));
-        Assert.Equal(before, Commit());
-        Assert.False(Directory.Exists(layout.Catalogue(target)));
-
+        // Accepted: the switch's records name the new root at the next generation, and a load uses it.
+        Switch(roots, installId, target);
         Load(roots);
         var after = Commit();
         Assert.True(StorageLayout.SameRoot(target, after.Root));
@@ -709,8 +706,9 @@ public sealed class StorageR6Tests : IDisposable
         Assert.NotEqual(before.CatalogueId, after.CatalogueId);
         Assert.Equal(StorageReadStatus.Read, StorageRootAccess.ReadOwner(target, out var owner));
         Assert.Equal(installId, owner);
+        Assert.Equal(StorageRootMode.Managed, StorageRootModes.Recorded(layout, target));
         Assert.Equal(StorageReadStatus.Absent, StorageRedirect.Read(layout, out _));
-        // The previous location keeps its contents and is listed for a redirect back or "Clear old downloads".
+        // The previous location keeps its contents and is listed for a switch back or "Clear old downloads".
         Assert.True(File.Exists(Path.Combine(layout.DefaultCatalogue, StorageLayout.CatalogueIdFile)));
         Assert.Contains(StorageKnownLocations.Read(layout), entry => entry.CatalogueId == before.CatalogueId && entry.Root is null);
     }
@@ -724,7 +722,7 @@ public sealed class StorageR6Tests : IDisposable
         Assert.Equal(StorageReadStatus.Read, StorageIdentity.Read(layout, out var identity));
         var old = Commit();
         var target = Path.Combine(root, "new-root");
-        Assert.Null(StorageRedirect.Choose(layout, identity!.Id, target, old.Root, [], PenumbraModFolder, _ => true));
+        Switch(roots, identity!.Id, target);
         Load(roots);
         var active = Commit();
         Assert.True(StorageLayout.SameRoot(target, active.Root));
@@ -794,7 +792,7 @@ public sealed class StorageR6Tests : IDisposable
     }
 
     [Fact]
-    public async Task ARedirectThenAMigrationCopiesFromTheRedirectedRootHoldingItUntilTheMoveEnds()
+    public async Task ASwitchThenAMigrationCopiesFromTheSwitchedRootHoldingItUntilTheMoveEnds()
     {
         Prepare(0);
         var roots = new StorageRootContext(Path.Combine(root, "default-root"), Locks()) { Wait = _ => { }, SharedRetry = TimeSpan.Zero };
@@ -802,7 +800,7 @@ public sealed class StorageR6Tests : IDisposable
         Assert.Equal(StorageReadStatus.Read, StorageIdentity.Read(layout, out var identity));
         var installId = identity!.Id;
         var redirected = Path.Combine(root, "redirected-root");
-        Assert.Null(StorageRedirect.Choose(layout, installId, redirected, Commit().Root, [], PenumbraModFolder, _ => true));
+        Switch(roots, installId, redirected);
         Load(roots);
         var atRedirect = Commit();
         Assert.True(StorageLayout.SameRoot(redirected, atRedirect.Root));
@@ -839,14 +837,14 @@ public sealed class StorageR6Tests : IDisposable
     }
 
     [Fact]
-    public void AnUnusableDataRootCanBeLeftByARedirectChosenWhileTheLoadIsUnavailable()
+    public void AnUnusableDataRootCanBeLeftByASwitchChosenWhileTheLoadIsUnavailable()
     {
         Prepare(0);
         var roots = new StorageRootContext(Path.Combine(root, "default-root"), Locks()) { Wait = _ => { }, SharedRetry = TimeSpan.Zero };
         Load(roots);
         Assert.Equal(StorageReadStatus.Read, StorageIdentity.Read(layout, out var identity));
         var lost = Path.Combine(root, "lost-root");
-        Assert.Null(StorageRedirect.Choose(layout, identity!.Id, lost, Commit().Root, [], PenumbraModFolder, _ => true));
+        Switch(roots, identity!.Id, lost);
         Load(roots);
         // Another installation takes the root over.
         Assert.True(StorageRootAccess.TryReplaceOwner(lost, StorageFiles.NewId()));
@@ -856,12 +854,172 @@ public sealed class StorageR6Tests : IDisposable
         Assert.Equal(StorageRootOffer.TakeOver, refused.RootIssue!.Offer);
         Assert.Equal(identity.Id, refused.InstallId);
 
-        // "Choose a data root" while unavailable: recorded against the recorded location, committed at the next load before that root is opened.
+        // "Choose a data root" while unavailable: the switch's records are made against the recorded location, without opening that root.
         var next = Path.Combine(root, "next-root");
-        Assert.Null(StorageRedirect.Choose(layout, refused.InstallId, next, Commit().Root, [], PenumbraModFolder, _ => true));
+        Switch(roots, refused.InstallId!, next);
         Load(roots);
         Assert.True(StorageLayout.SameRoot(next, Commit().Root));
         Assert.False(File.Exists(Path.Combine(lost, StorageLayout.CatalogueFolder, StorageLayout.TombstoneFile)));
+    }
+
+    // ---------- the live switch's records (design r6, sections 2, 4 and 8) ----------
+
+    [Fact]
+    public void AHandCopyIsRefusedUnlessUsedAsASeparateCopyWhichWritesOnlyAFreshCatalogueId()
+    {
+        Prepare(0);
+        var roots = new StorageRootContext(Path.Combine(root, "default-root"), Locks()) { Wait = _ => { }, SharedRetry = TimeSpan.Zero };
+        Load(roots);
+        Assert.Equal(StorageReadStatus.Read, StorageIdentity.Read(layout, out var identity));
+        var before = Commit();
+        var copy = Path.Combine(root, "hand-copy-root");
+        CopyFolder(layout.DefaultCatalogue, layout.Catalogue(copy));
+        Assert.True(StorageKnownLocations.Touch(layout, StorageFiles.NewId(), copy, DateTime.UtcNow));
+        var idFile = Path.Combine(layout.Catalogue(copy), StorageLayout.CatalogueIdFile);
+        var others = Directory.EnumerateFiles(layout.Catalogue(copy), "*", SearchOption.AllDirectories)
+            .Where(file => file != idFile).Order(StringComparer.Ordinal).Select(file => (file, Hash(file))).ToList();
+
+        // D-J: refused and reported as a hand copy; nothing written.
+        var refusal = StorageLiveSwitch.Validate(layout, identity!.Id, copy, before, [], PenumbraModFolder(), _ => true, separateCopy: false, out var isHandCopy);
+        Assert.StartsWith("Those saved looks are a copy of", refusal);
+        Assert.True(isHandCopy);
+        Assert.Equal(before.CatalogueId, File.ReadAllText(idFile).Trim());
+
+        // Confirmed "Use as a separate copy": accepted, and the catalogue id file is the one file changed there.
+        Assert.Null(StorageLiveSwitch.Validate(layout, identity.Id, copy, before, [], PenumbraModFolder(), _ => true, separateCopy: true, out isHandCopy));
+        Assert.True(isHandCopy);
+        var after = Switch(roots, identity.Id, copy, separateCopy: true);
+        Assert.NotEqual(before.CatalogueId, after.CatalogueId);
+        Assert.Equal(after.CatalogueId, File.ReadAllText(idFile).Trim());
+        Assert.Equal(others, Directory.EnumerateFiles(layout.Catalogue(copy), "*", SearchOption.AllDirectories)
+            .Where(file => file != idFile).Order(StringComparer.Ordinal).Select(file => (file, Hash(file))).ToList());
+        // The original keeps its id.
+        Assert.Equal(StorageReadStatus.Read, StorageFiles.ReadCatalogueId(layout.DefaultCatalogue, out var original));
+        Assert.Equal(before.CatalogueId, original);
+        Load(roots);
+    }
+
+    [Fact]
+    public void ARecordedModeIsKeptAndARootThisInstallationOwnsIsNotClaimedAgainWhileItsOldSessionHoldsIt()
+    {
+        Prepare(0);
+        var roots = new StorageRootContext(Path.Combine(root, "default-root"), Locks()) { Wait = _ => { }, SharedRetry = TimeSpan.Zero };
+        Load(roots);
+        Assert.Equal(StorageReadStatus.Read, StorageIdentity.Read(layout, out var identity));
+        var a = Path.Combine(root, "root-a");
+        var b = Path.Combine(root, "root-b");
+
+        // A root recorded hands-off stays hands-off, whatever mode the scan found.
+        Directory.CreateDirectory(b);
+        Assert.True(StorageRootModes.Set(layout, b, StorageRootMode.HandsOff, DateTime.UtcNow));
+        Switch(roots, identity!.Id, a);
+        var notes = new List<string>();
+        var prepared = StorageLiveSwitch.Prepare(layout, roots, identity.Id, b, StorageRootMode.Managed, separateCopy: false, notes, out var refusal);
+        Assert.Null(refusal);
+        Assert.Equal(StorageRootMode.HandsOff, prepared!.Mode);
+        prepared.Hold.Dispose();
+        // A refused preparation (another installation owns the root) leaves only the mode record, before anything is created there.
+        var foreign = Path.Combine(root, "foreign-root");
+        Directory.CreateDirectory(foreign);
+        Assert.True(StorageRootAccess.TryReplaceOwner(foreign, StorageFiles.NewId()));
+        Assert.Null(StorageLiveSwitch.Prepare(layout, roots, identity.Id, foreign, StorageRootMode.HandsOff, separateCopy: false, notes, out refusal));
+        Assert.NotNull(refusal);
+        Assert.Equal(StorageRootMode.HandsOff, StorageRootModes.Recorded(layout, foreign));
+        Assert.False(Directory.Exists(layout.Catalogue(foreign)));
+
+        // A to B to A while A's old session still holds A shared: A is owned, so only its shared hold is opened.
+        Switch(roots, identity.Id, b);
+        using (var drainingA = roots.Locks.TryRoot(StorageLayout.Normalize(a), exclusive: false))
+        {
+            Assert.NotNull(drainingA);
+            var back = Switch(roots, identity.Id, a);
+            Assert.True(StorageLayout.SameRoot(a, back.Root));
+        }
+        Load(roots);
+    }
+
+    [Fact]
+    public void TheCommitIsReadAgainAndAChangedRecordRefusesTheSwitchWithNothingWritten()
+    {
+        Prepare(0);
+        var roots = new StorageRootContext(Path.Combine(root, "default-root"), Locks()) { Wait = _ => { }, SharedRetry = TimeSpan.Zero };
+        Load(roots);
+        Assert.Equal(StorageReadStatus.Read, StorageIdentity.Read(layout, out var identity));
+        var stale = Commit();
+        var target = Path.Combine(root, "late-root");
+        var notes = new List<string>();
+        var prepared = StorageLiveSwitch.Prepare(layout, roots, identity!.Id, target, StorageRootMode.Managed, separateCopy: false, notes, out var refusal);
+        Assert.Null(refusal);
+        // Meanwhile another switch commits (same root path, next generation: the generation alone differs).
+        StorageFiles.Write(layout.CommitPath, stale with { Generation = stale.Generation + 1 });
+        var commitBytes = File.ReadAllBytes(layout.CommitPath);
+        var locations = File.Exists(layout.LocationsPath) ? File.ReadAllBytes(layout.LocationsPath) : null;
+        using (prepared!.Hold)
+        using (var record = Locks().TryRecord())
+        {
+            Assert.NotNull(record);
+            Assert.Null(StorageLiveSwitch.Commit(layout, stale, prepared.Root, prepared.CatalogueId, DateTime.UtcNow, notes, out refusal));
+        }
+        Assert.Contains("changed meanwhile", refusal);
+        Assert.Equal(commitBytes, File.ReadAllBytes(layout.CommitPath));
+        Assert.Equal(locations, File.Exists(layout.LocationsPath) ? File.ReadAllBytes(layout.LocationsPath) : null);
+        Assert.False(File.Exists(layout.HistoryPath));
+        Assert.False(StorageLiveSwitch.SameCommit(stale, Commit()));
+    }
+
+    [Fact]
+    public void ACrashBetweenTheHistoryAndTheLocationRecordIsMendedAtTheNextLoad()
+    {
+        Prepare(0);
+        var roots = new StorageRootContext(Path.Combine(root, "default-root"), Locks()) { Wait = _ => { }, SharedRetry = TimeSpan.Zero };
+        Load(roots);
+        Assert.Equal(StorageReadStatus.Read, StorageIdentity.Read(layout, out var identity));
+        var before = Commit();
+        var history = new StorageHistory(StorageHistory.CurrentFormat, before.CatalogueId, before.Generation, ["an-old-copy"]);
+        StorageFiles.Write(layout.HistoryPath, history);
+
+        // The switch writes the locations list, then the histories, then the record.
+        var after = Switch(roots, identity!.Id, Path.Combine(root, "crash-root"));
+        Assert.Equal(StorageReadStatus.Read, StorageFiles.Read(layout.HistoryPath, out StorageHistory? written));
+        Assert.Equal(after.CatalogueId, written!.CatalogueId);
+        Assert.Contains(StorageKnownLocations.Read(layout), entry => entry.CatalogueId == after.CatalogueId);
+        Assert.Contains(StorageKnownLocations.Read(layout), entry => entry.CatalogueId == before.CatalogueId);
+
+        // As if the process ended after 5.2: the record still names the old location.
+        StorageFiles.Write(layout.CommitPath, before);
+        Load(roots);
+        Assert.Equal(before, Commit());
+        Assert.Equal(StorageReadStatus.Read, StorageFiles.Read(layout.HistoryPath, out StorageHistory? mended));
+        Assert.Equal(before.CatalogueId, mended!.CatalogueId);
+        Assert.Equal(new[] { "an-old-copy" }, mended.Unmarked);
+        // Nothing is left to mend: the next load is not exclusive for it.
+        Assert.False(StorageStartupResolver.Inspect(Context(GameA) with { Roots = roots }).RedirectPending);
+    }
+
+    [Fact]
+    public void ALeftoverRedirectRecordIsNeverAppliedAndCanBeDismissed()
+    {
+        Prepare(0);
+        var roots = new StorageRootContext(Path.Combine(root, "default-root"), Locks()) { Wait = _ => { }, SharedRetry = TimeSpan.Zero };
+        Load(roots);
+        Assert.Equal(StorageReadStatus.Read, StorageIdentity.Read(layout, out var identity));
+        var before = Commit();
+        var leftover = Path.Combine(root, "leftover-root");
+        // As an earlier test build recorded it.
+        Assert.Null(StorageRedirect.Choose(layout, identity!.Id, leftover, before.Root, [], PenumbraModFolder, _ => true));
+
+        Load(roots);
+        Load(roots);
+        Assert.Equal(before, Commit());
+        Assert.False(Directory.Exists(leftover));
+        Assert.True(StorageLiveSwitch.LeftoverRedirect(layout, out var shown));
+        Assert.True(StorageLayout.SameRoot(leftover, shown));
+
+        Assert.True(StorageLiveSwitch.DismissRedirect(layout));
+        Assert.False(StorageLiveSwitch.LeftoverRedirect(layout, out shown));
+        Assert.Null(shown);
+        Load(roots);
+        Assert.Equal(before, Commit());
     }
 
     // ---------- 256 MiB (r6) ----------
@@ -971,6 +1129,31 @@ public sealed class StorageR6Tests : IDisposable
         Assert.Equal(StorageStartupKind.Ready, startup.Kind);
         startup.Hold?.Dispose();
         startup.RootHold?.Dispose();
+    }
+
+    /// <summary>
+    /// A live switch's record steps (design r6, section 4) as the plugin runs
+    /// them: validation, preparation at the target, then the commit under the
+    /// record lock. The target's shared hold is released after.
+    /// </summary>
+    private StorageCommitRecord Switch(StorageRootContext roots, string installId, string target, bool separateCopy = false,
+        StorageRootMode mode = StorageRootMode.Managed)
+    {
+        var active = Commit();
+        Assert.Null(StorageLiveSwitch.Validate(layout, installId, target, active, [], PenumbraModFolder(), _ => true, separateCopy, out _));
+        var notes = new List<string>();
+        var prepared = StorageLiveSwitch.Prepare(layout, roots, installId, target, mode, separateCopy, notes, out var refusal);
+        Assert.Null(refusal);
+        using (prepared!.Hold)
+        {
+            using var record = Locks().TryRecord();
+            Assert.NotNull(record);
+            var next = StorageLiveSwitch.Commit(layout, active, prepared.Root, prepared.CatalogueId, DateTime.UtcNow, notes, out refusal);
+            Assert.Null(refusal);
+            Assert.NotNull(next);
+            Assert.Equal(next, Commit());
+            return next!;
+        }
     }
 
     private (StorageLayout Layout, StorageRootContext Roots, string Id) Installation(string settings, string dataRoot)
