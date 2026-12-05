@@ -610,31 +610,56 @@ internal sealed class StorageLocationRun
     private async Task ApplySettingAsync(bool on, Func<bool> superseded, CancellationToken cancellationToken)
     {
         // r6 r3: the change is the folder attribute and the location's state; each part is applied once, and the choice
-        // stays pending while either part finds the record lock held by another game process.
+        // stays pending while either part finds the record lock held by another game process (or the state record could
+        // not be reached for a moment).
+        var done = on ? "New files are compressed from now on." : "New files are no longer compressed. Nothing was decompressed.";
         var foldersApplied = false;
         var stateDone = false;
+        var attempts = 0;
+        var shownWaiting = false;
         await StorageSettingRetry.RunAsync(() =>
         {
             if (!foldersApplied)
-                foldersApplied = ApplyFolderCompression(on);
+                foldersApplied = ApplyFolderCompression(on, logRepeatedNotes: attempts++ == 0);
             if (!foldersApplied)
                 return false;
             if (!stateDone)
             {
                 if (Commit is not { } commit)
+                {
+                    Report(null, done);
                     return stateDone = true;
-                var recorded = StorageWork.SettingChanged(Layout, locks, commit, on);
+                }
+                string? recorded;
+                try
+                {
+                    recorded = StorageWork.SettingChanged(Layout, locks, commit, on);
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    // Retried like a held lock; the type only (a message may name a path).
+                    if (!shownWaiting)
+                        log($"RSC storage: the compression setting is retried ({exception.GetType().Name}).");
+                    return false;
+                }
                 stateDone = recorded != StorageCompressionStates.Busy;
                 if (stateDone)
-                    Report(recorded, on ? "New files are compressed from now on." : "New files are no longer compressed. Nothing was decompressed.");
+                    Report(recorded, done);
             }
             return stateDone;
         }, superseded, () => StorageActivityGate.Shared.ForegroundActive, () =>
         {
+            // Shown once per change, so a later message (another action's result) is not overwritten while this one waits.
+            if (shownWaiting)
+                return;
+            shownWaiting = true;
             lock (gate)
                 workMessage = "Compression setting: waiting for another game process.";
-        }, Task.Delay, () => DateTime.UtcNow, cancellationToken).ConfigureAwait(false);
+        }, Task.Delay, MonotonicNow, cancellationToken).ConfigureAwait(false);
     }
+
+    /// <summary>r6 r3: a clock that a change of the system time never moves (for the retry windows).</summary>
+    private static DateTime MonotonicNow() => DateTime.UnixEpoch.AddMilliseconds(Environment.TickCount64);
 
     /// <summary>D-A: whether the one-time upgrade notice is due. Read at most every 2 s.</summary>
     internal bool NeedsUpgradeConfirmation(bool settingOn) => Ready && settingOn && upgradeNotice.Get(() => StorageWork.NeedsUpgradeConfirmation(Layout, settingOn: true));
@@ -760,7 +785,9 @@ internal sealed class StorageLocationRun
     /// nothing is touched, written or called.
     /// </summary>
     /// <returns>r6 r3: false only when the record lock was held by another load or game process (retry later).</returns>
-    internal bool ApplyFolderCompression(bool on)
+    /// <param name="on">The setting.</param>
+    /// <param name="logRepeatedNotes">r6 r3: false for a retry of one change, so the same notes are logged once per change.</param>
+    internal bool ApplyFolderCompression(bool on, bool logRepeatedNotes = true)
     {
         if (!Ready)
             return true;
@@ -780,8 +807,8 @@ internal sealed class StorageLocationRun
             before = folderNotes;
             folderNotes = notes;
         }
-        // r6 r3: a change left waiting for the record lock is retried for as long as it is pending; the same notes are logged once.
-        if (!notes.SequenceEqual(before))
+        // r6 r3: a change left waiting for the record lock is retried for as long as it is pending; its retries log only new notes.
+        if (logRepeatedNotes || !notes.SequenceEqual(before))
         {
             foreach (var note in notes)
                 log("RSC storage: " + note);
