@@ -221,7 +221,7 @@ public static class StorageSlotUse
     public const string MaintenanceBusy = "storage busy: stored-file work in another game process did not pause within 30 s; try again in a moment";
 
     /// <summary>r6 r4: the refusal where the storage's byte-range locks are not available.</summary>
-    public const string Unsupported = "storage unavailable: its file locks are not supported on this operating system; nothing was changed";
+    public const string Unsupported = "storage unavailable: its file locks are not supported on this operating system; no stored file was touched";
 
     /// <summary>The 250 ms poll and the 30 s bound.</summary>
     public static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(250);
