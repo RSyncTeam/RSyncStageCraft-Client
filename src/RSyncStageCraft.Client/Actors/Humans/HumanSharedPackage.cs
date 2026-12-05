@@ -411,7 +411,15 @@ public static class HumanSharedSpawnPreparation
                 var keep = members.Contains(blob.Hash.Value) ? blob.Size : 0;
                 var (state, lease) = await cache.AcquireHeldAsync(blob, keep, cancellationToken).ConfigureAwait(false);
                 if (lease is null)
-                    return (null, $"a file of the bundle is {(state == AppearanceCacheState.Missing ? "missing from" : "unavailable in")} the cache ({blob.Hash.Value[..8]}); nothing was created");
+                {
+                    var where = state switch
+                    {
+                        AppearanceCacheState.Missing => "missing from",
+                        AppearanceCacheState.Damaged => "damaged in",
+                        _ => "unavailable in",
+                    };
+                    return (null, $"a file of the bundle is {where} the cache ({blob.Hash.Value[..8]}); nothing was created");
+                }
                 leases.Add(blob.Hash.Value, lease);
             }
             byte[]? Bytes(ContentHash hash) =>

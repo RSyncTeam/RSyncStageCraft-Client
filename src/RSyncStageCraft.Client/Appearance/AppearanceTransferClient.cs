@@ -265,6 +265,8 @@ public sealed class AppearanceTransferClient : IDisposable
                 }
                 if (state == AppearanceCacheState.Unavailable)
                     return new(new(AppearanceTransferStatus.CacheUnavailable, Blob: blob.Hash));
+                if (state == AppearanceCacheState.Damaged)
+                    return new(new(AppearanceTransferStatus.CacheDamaged, Blob: blob.Hash));
                 var file = index;
                 var done = finished;
                 var reused = cached;
@@ -343,6 +345,8 @@ public sealed class AppearanceTransferClient : IDisposable
             {
                 if (state == AppearanceCacheState.Unavailable)
                     return new(new(AppearanceTransferStatus.CacheUnavailable, Blob: blob.Hash), blob.Hash);
+                if (state == AppearanceCacheState.Damaged)
+                    return new(new(AppearanceTransferStatus.CacheDamaged, Blob: blob.Hash), blob.Hash);
                 var downloaded = await DownloadBlobAsync(target, bundleId, blob, leases, cancellationToken).ConfigureAwait(false);
                 if (!downloaded.Succeeded)
                     return new(downloaded, blob.Hash);
@@ -677,6 +681,8 @@ public sealed class AppearanceTransferClient : IDisposable
         {
             if (state == AppearanceCacheState.Unavailable)
                 return new(AppearanceTransferStatus.CacheUnavailable, Blob: blob.Hash);
+            if (state == AppearanceCacheState.Damaged)
+                return new(AppearanceTransferStatus.CacheDamaged, Blob: blob.Hash);
             var downloaded = await DownloadBlobAsync(target, bundleId, blob, shortLeases, cancellationToken).ConfigureAwait(false);
             if (!downloaded.Succeeded)
                 return downloaded;
@@ -703,6 +709,8 @@ public sealed class AppearanceTransferClient : IDisposable
         }
         if (state == AppearanceCacheState.Unavailable)
             return new(AppearanceTransferStatus.CacheUnavailable, Blob: blob.Hash);
+        if (state == AppearanceCacheState.Damaged)
+            return new(AppearanceTransferStatus.CacheDamaged, Blob: blob.Hash);
         return await DownloadBlobAsync(target, bundleId, blob, shortLeases, cancellationToken).ConfigureAwait(false);
     }
 
@@ -919,6 +927,9 @@ public sealed class AppearanceTransferClient : IDisposable
                 AppearanceCacheStoreStatus.Invalid => new AppearanceTransferResult(AppearanceTransferStatus.InvalidResponse, Blob: blob.Hash),
                 AppearanceCacheStoreStatus.Full => new AppearanceTransferResult(AppearanceTransferStatus.CacheFull, Blob: blob.Hash),
                 AppearanceCacheStoreStatus.OverLimit => new AppearanceTransferResult(AppearanceTransferStatus.CacheOverLimit, Blob: blob.Hash),
+                AppearanceCacheStoreStatus.Damaged => new AppearanceTransferResult(AppearanceTransferStatus.CacheDamaged, Blob: blob.Hash),
+                AppearanceCacheStoreStatus.Incomplete => new AppearanceTransferResult(AppearanceTransferStatus.CacheCountIncomplete, Blob: blob.Hash),
+                AppearanceCacheStoreStatus.HandsOffFull => new AppearanceTransferResult(AppearanceTransferStatus.CacheHandsOffFull, Blob: blob.Hash),
                 _ => new AppearanceTransferResult(AppearanceTransferStatus.CacheUnavailable, Blob: blob.Hash),
             };
         }, failure => failure with { Blob = blob.Hash }).ConfigureAwait(false);
@@ -940,7 +951,13 @@ public sealed class AppearanceTransferClient : IDisposable
             return new(AppearanceTransferStatus.Cancelled, Blob: blob.Hash);
         }
         if (reservation is null)
-            return new(reserveStatus == AppearanceCacheReserveStatus.OverLimit ? AppearanceTransferStatus.CacheOverLimit : AppearanceTransferStatus.CacheFull, Blob: blob.Hash);
+            return new(reserveStatus switch
+            {
+                AppearanceCacheReserveStatus.OverLimit => AppearanceTransferStatus.CacheOverLimit,
+                AppearanceCacheReserveStatus.Incomplete => AppearanceTransferStatus.CacheCountIncomplete,
+                AppearanceCacheReserveStatus.HandsOffFull => AppearanceTransferStatus.CacheHandsOffFull,
+                _ => AppearanceTransferStatus.CacheFull,
+            }, Blob: blob.Hash);
         using var reserved = reservation;
         string envelopePath, scratch;
         try

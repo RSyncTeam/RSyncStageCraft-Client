@@ -13,6 +13,26 @@ public enum AppearanceCacheState
     Missing,
     /// <summary>The cache could not be read or written.</summary>
     Unavailable,
+    /// <summary>
+    /// Live data root (design r6, section 7): the entry is a link or proven
+    /// damaged, and the cache does not delete at this data root (hands-off or
+    /// prospective). The entry is kept and its hash is marked unusable until
+    /// Scan/Refresh, "Remove damaged downloads" or "Let RSC manage this data root".
+    /// </summary>
+    Damaged,
+}
+
+/// <summary>
+/// Live data root (design r6, sections 4 and 7): what the cache may delete on its own.
+/// </summary>
+public enum AppearanceCacheMode
+{
+    /// <summary>Today's behaviour: start-up clean-up, trims, eviction, and verification removes damaged entries.</summary>
+    Managed,
+    /// <summary>The owner's content: no trim, no eviction, no clean-up, and damaged entries are kept. Only explicit actions delete.</summary>
+    HandsOff,
+    /// <summary>A switch's session before it is current: deletes nothing, not even by an explicit action.</summary>
+    Prospective,
 }
 
 public enum AppearanceCacheStoreStatus
@@ -37,6 +57,12 @@ public enum AppearanceCacheStoreStatus
     /// refused until it is within the limit again. Nothing was written.
     /// </summary>
     OverLimit,
+    /// <summary>A damaged or link entry at a hands-off data root blocks this file. Nothing was written.</summary>
+    Damaged,
+    /// <summary>The cache's count is incomplete (an interrupted Scan/Refresh); every new file is refused until a complete recount. Nothing was written.</summary>
+    Incomplete,
+    /// <summary>The cache at this hands-off data root has no room, and RSC deletes nothing there. Nothing was written.</summary>
+    HandsOffFull,
 }
 
 /// <summary>The outcome of a reservation of temporary space.</summary>
@@ -47,7 +73,22 @@ public enum AppearanceCacheReserveStatus
     Full,
     /// <summary>The cache is over its selected limit: every new reservation is refused until it is within it.</summary>
     OverLimit,
+    /// <summary>
+    /// Design r6, section 3: the cache's accounting is incomplete (a Scan/Refresh
+    /// rebuild is running, or did not finish, or a count exited early). Every
+    /// new reservation is refused until a complete recount succeeds.
+    /// </summary>
+    Incomplete,
+    /// <summary>Design r6, section 7: the reservation does not fit, and the cache evicts nothing at this data root.</summary>
+    HandsOffFull,
 }
+
+/// <summary>
+/// The outcome of a Scan/Refresh index rebuild (design r6, section 3).
+/// </summary>
+/// <param name="Complete">True when the folder was listed in full and the new index swapped in; false keeps the previous index and leaves the accounting marked incomplete.</param>
+/// <param name="Reason">Why it did not complete (null when it did).</param>
+public sealed record AppearanceCacheRebuild(bool Complete, string? Reason, AppearanceCacheUsage Usage);
 
 /// <summary>What the cache holds against its limit.</summary>
 /// <param name="StoredBytes">Bytes of the stored entries (raw files), including any not recognised as a blob.</param>
@@ -56,6 +97,18 @@ public enum AppearanceCacheReserveStatus
 public sealed record AppearanceCacheUsage(long LimitBytes, long StoredBytes, int Entries, long InUseBytes, int InUseEntries, long TemporaryBytes)
 {
     public long TotalBytes => StoredBytes + TemporaryBytes;
+
+    /// <summary>Design r6, section 7: what the cache may delete on its own.</summary>
+    public AppearanceCacheMode Mode { get; init; } = AppearanceCacheMode.Managed;
+
+    /// <summary>Design r6, section 3: the count is incomplete, so every new reservation is refused until a complete recount.</summary>
+    public bool AccountingIncomplete { get; init; }
+
+    /// <summary>Entries verification found damaged or linked and kept (hands-off), awaiting "Remove damaged downloads".</summary>
+    public int DamagedEntries { get; init; }
+
+    /// <summary>Temporary files left by an earlier session and still present (counted in the total, never written by this session).</summary>
+    public int LeftoverTemporaryFiles { get; init; }
 
     /// <summary>
     /// Over the selected limit: only because the limit was lowered below what
@@ -270,6 +323,25 @@ public sealed class AppearanceBlobCache
     private long reservedBytes;
     private long limitBytes;
 
+    // Live data root (design r6, sections 3, 4 and 7). All under `sync`
+    // except where noted. `mode` changes only under `evictionGate` too, so an
+    // eviction or trim (always under that gate) sees one mode throughout.
+    private AppearanceCacheMode mode;
+    private bool accountingIncomplete;
+    // Temporary files this instance did not create (left by an earlier session),
+    // counted in the total so they limit the room but are never reserved bytes.
+    private readonly Dictionary<string, long> leftovers = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+    private long leftoverBytes;
+    // Every temporary path this instance handed out (thread-safe; never pruned,
+    // a name per temporary file), so a recount never takes a live one for a leftover.
+    private readonly ConcurrentDictionary<string, byte> issuedTemporary = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+    // Hashes whose entry verification found damaged or linked and kept (thread-safe).
+    private readonly ConcurrentDictionary<string, string> damaged = new(StringComparer.Ordinal);
+    // Index order, so a rebuild keeps entries indexed after its listing began.
+    private long indexSequence;
+    // Paths unindexed while a rebuild lists the folder (null when none runs).
+    private HashSet<string>? removedDuringRebuild;
+
     /// <summary>
     /// Opens (and creates) the cache under <paramref name="directory"/> with the
     /// default limit, removes temporary files a previous session left behind,
@@ -282,15 +354,29 @@ public sealed class AppearanceBlobCache
 
     /// <summary>As above with <paramref name="limitBytes"/> (2 to 64 GiB).</summary>
     public AppearanceBlobCache(string directory, long limitBytes)
-        : this(directory, IsValidLimit(limitBytes) ? limitBytes : throw new ArgumentOutOfRangeException(nameof(limitBytes)), validated: true)
+        : this(directory, limitBytes, AppearanceCacheMode.Managed)
     {
     }
 
-    private AppearanceBlobCache(string directory, long limitBytes, bool validated)
+    /// <summary>
+    /// As above, in <paramref name="mode"/> (design r6, sections 4 and 7). Only
+    /// <see cref="AppearanceCacheMode.Managed"/> removes temporary files and
+    /// trims at construction; the other modes delete nothing. A prospective
+    /// cache must count its folder in full, or construction fails; a count
+    /// that exits early in another mode marks the accounting incomplete.
+    /// </summary>
+    public AppearanceBlobCache(string directory, long limitBytes, AppearanceCacheMode mode)
+        : this(directory, IsValidLimit(limitBytes) ? limitBytes : throw new ArgumentOutOfRangeException(nameof(limitBytes)), mode, validated: true)
+    {
+    }
+
+    private AppearanceBlobCache(string directory, long limitBytes, AppearanceCacheMode mode, bool validated)
     {
         _ = validated; // distinguishes the unchecked constructor (tests) from the public ones
         ArgumentException.ThrowIfNullOrWhiteSpace(directory);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limitBytes);
+        if (!Enum.IsDefined(mode))
+            throw new ArgumentOutOfRangeException(nameof(mode));
         Root = Path.Combine(Path.GetFullPath(directory), FormatFolder);
         BlobsDirectory = Path.Combine(Root, BlobsFolder);
         TemporaryDirectory = Path.Combine(Root, TemporaryFolder);
@@ -299,14 +385,35 @@ public sealed class AppearanceBlobCache
         // Links are never followed: a cache whose own folders are links is refused.
         if (!IsInsideWithoutLinks(BlobsDirectory) || !IsInsideWithoutLinks(TemporaryDirectory))
             throw new IOException("The appearance cache folder is a link.");
-        RemoveTemporaryFiles();
+        this.mode = mode;
+        // Design r6, section 7: only a managed cache cleans up on its own.
+        if (mode == AppearanceCacheMode.Managed)
+            RemoveTemporaryFiles();
         this.limitBytes = limitBytes;
-        Scan(startup: true);
-        StartupTrim = Evict(0, reserve: false, all: false).Trim;
+        if (!Scan(startup: true))
+        {
+            // Design r6, section 3: a count that exits early is incomplete. A
+            // switch's session must count in full, so it fails the switch.
+            if (mode == AppearanceCacheMode.Prospective)
+                throw new IOException("The download cache could not be counted in full.");
+            accountingIncomplete = true;
+        }
+        if (mode == AppearanceCacheMode.Managed)
+        {
+            StartupTrim = Evict(0, reserve: false, all: false).Trim;
+        }
+        else
+        {
+            lock (sync)
+                StartupTrim = TrimLocked(0, 0);
+        }
     }
 
     /// <summary>Test seam: any positive limit, so tests can use small files.</summary>
-    internal static AppearanceBlobCache CreateForTests(string directory, long limitBytes) => new(directory, limitBytes, validated: false);
+    internal static AppearanceBlobCache CreateForTests(string directory, long limitBytes) => new(directory, limitBytes, AppearanceCacheMode.Managed, validated: false);
+
+    /// <summary>Test seam: any positive limit, in <paramref name="mode"/>.</summary>
+    internal static AppearanceBlobCache CreateForTests(string directory, long limitBytes, AppearanceCacheMode mode) => new(directory, limitBytes, mode, validated: false);
 
     public static bool IsValidLimit(long limitBytes) => limitBytes is >= MinimumLimitBytes and <= MaximumLimitBytes;
 
@@ -328,8 +435,18 @@ public sealed class AppearanceBlobCache
         }
     }
 
-    /// <summary>What the startup trim removed (entries above the limit).</summary>
+    /// <summary>What the startup trim removed (entries above the limit; nothing unless managed).</summary>
     public AppearanceCacheTrim StartupTrim { get; }
+
+    /// <summary>Design r6, section 7: what the cache may delete on its own now.</summary>
+    public AppearanceCacheMode Mode
+    {
+        get
+        {
+            lock (sync)
+                return mode;
+        }
+    }
 
     public AppearanceCacheUsage Usage
     {
@@ -347,10 +464,23 @@ public sealed class AppearanceBlobCache
                         inUseEntries++;
                     }
                 }
-                return new(limitBytes, storedBytes, entries.Count, inUse, inUseEntries, reservedBytes);
+                // Leftover temporary files: reserved space in a managed cache (as
+                // today), stored bytes elsewhere (design r6, section 7).
+                var managed = mode == AppearanceCacheMode.Managed;
+                return new(limitBytes, managed ? storedBytes : storedBytes + leftoverBytes, entries.Count, inUse, inUseEntries,
+                    managed ? reservedBytes + leftoverBytes : reservedBytes)
+                {
+                    Mode = mode,
+                    AccountingIncomplete = accountingIncomplete,
+                    DamagedEntries = damaged.Count,
+                    LeftoverTemporaryFiles = leftovers.Count,
+                };
             }
         }
     }
+
+    /// <summary>Under <see cref="sync"/>: everything counted against the limit.</summary>
+    private long TotalLocked() => storedBytes + reservedBytes + leftoverBytes;
 
     /// <summary>The versioned cache root (<c>.../v1</c>).</summary>
     public string Root { get; }
@@ -359,13 +489,19 @@ public sealed class AppearanceBlobCache
 
     public string PathOf(ContentHash hash) => Path.Combine(BlobsDirectory, hash.Value[..2], hash.Value);
 
-    /// <summary>Removes every temporary file (startup; nothing is in flight).</summary>
+    /// <summary>
+    /// Removes every temporary file this instance did not hand out (a managed
+    /// cache's start-up, or its first set-up after a switch; nothing is in
+    /// flight). Never in another mode, and never through a folder link.
+    /// </summary>
     public int RemoveTemporaryFiles()
     {
+        if (Mode != AppearanceCacheMode.Managed || !IsInsideWithoutLinks(TemporaryDirectory))
+            return 0;
         var removed = 0;
         foreach (var file in Directory.EnumerateFiles(TemporaryDirectory))
         {
-            if (TryDelete(file))
+            if (!issuedTemporary.ContainsKey(file) && TryDelete(file))
                 removed++;
         }
         return removed;
@@ -378,7 +514,10 @@ public sealed class AppearanceBlobCache
         Directory.CreateDirectory(TemporaryDirectory);
         if (!IsInsideWithoutLinks(TemporaryDirectory))
             throw new IOException("The appearance cache folder is a link.");
-        return Path.Combine(TemporaryDirectory, $"{hash.Value}.{Guid.NewGuid():N}.{kind}");
+        var path = Path.Combine(TemporaryDirectory, $"{hash.Value}.{Guid.NewGuid():N}.{kind}");
+        // Recorded before the file exists, so no recount takes it for a leftover.
+        issuedTemporary.TryAdd(path, 0);
+        return path;
     }
 
     /// <summary>
@@ -486,6 +625,13 @@ public sealed class AppearanceBlobCache
         await evictionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            // Design r6, section 3: checked after the eviction gate, so a
+            // reservation that waited for a rebuild is decided by its outcome.
+            lock (sync)
+            {
+                if (accountingIncomplete)
+                    return (AppearanceCacheReserveStatus.Incomplete, null);
+            }
             var status = Evict(bytes, reserve: true, all: false).Status;
             return (status, status == AppearanceCacheReserveStatus.Reserved ? new AppearanceCacheReservation(this, bytes) : null);
         }
@@ -555,7 +701,10 @@ public sealed class AppearanceBlobCache
     /// <summary>
     /// "Clear unused": removes every entry that is not in use and whose hash
     /// lock is free. Entries in use, locked entries and temporary files being
-    /// written are kept.
+    /// written are kept. It is an explicit action (design r6, section 7): at a
+    /// hands-off data root it removes only unused blob entries, never a file
+    /// that is not one, a link, or an entry marked damaged; a prospective cache
+    /// removes nothing.
     /// </summary>
     public async Task<AppearanceCacheTrim> ClearUnusedAsync(CancellationToken cancellationToken = default)
     {
@@ -565,11 +714,407 @@ public sealed class AppearanceBlobCache
         try
         {
             Scan(startup: false);
-            return Evict(0, reserve: false, all: true).Trim;
+            return Evict(0, reserve: false, all: true, explicitClear: true).Trim;
         }
         finally
         {
             evictionGate.Release();
+        }
+    }
+
+    // ---- Live data root (design r6) -----------------------------------------
+
+    /// <summary>The bound of a Scan/Refresh rebuild's folder listing (design r6, section 2).</summary>
+    public static readonly TimeSpan RebuildBound = TimeSpan.FromSeconds(60);
+
+    /// <summary>
+    /// Scan/Refresh (design r6, section 3): rebuilds the index from a full
+    /// listing of the folder. The eviction gate is held from before the listing
+    /// to the swap, so no trim or eviction runs meanwhile; the listing runs
+    /// outside <see cref="sync"/>, so a usage read or a lease release never
+    /// waits for it. The accounting is marked incomplete when it starts, and only
+    /// a listing that finishes clears the mark: vanished files leave the index,
+    /// new files join it, entries indexed after the listing began are kept, and
+    /// the "verified" mark is withdrawn from every entry not held. A rebuild
+    /// that is cancelled, fails, exceeds <paramref name="bound"/> or finds the
+    /// blobs folder behind a link swaps nothing and leaves every new reservation
+    /// refused. It never deletes.
+    /// </summary>
+    public async Task<AppearanceCacheRebuild> RebuildIndexAsync(TimeSpan bound, CancellationToken cancellationToken = default)
+    {
+        using var storageActivity = await StorageActivityGate.Shared.EnterAsync(cancellationToken).ConfigureAwait(false);
+        await evictionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            long start;
+            lock (sync)
+            {
+                accountingIncomplete = true;
+                start = indexSequence;
+                removedDuringRebuild = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+            }
+            try
+            {
+                List<FileInfo>? listing;
+                string? reason = null;
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeout.CancelAfter(bound);
+                try
+                {
+                    listing = await Task.Run(() => ListForRebuild(timeout.Token), timeout.Token).ConfigureAwait(false);
+                    if (listing is null)
+                        reason = "the download cache's folder is a link or could not be checked";
+                    else if (RebuildListingHook is { } hook)
+                        await hook(timeout.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    listing = null;
+                    reason = cancellationToken.IsCancellationRequested ? "cancelled" : "the time limit was reached";
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+                {
+                    listing = null;
+                    reason = "the download cache's folder could not be read";
+                }
+                if (listing is null)
+                    return new(false, reason, Usage);
+                lock (sync)
+                    SwapIndexLocked(listing, start);
+                return new(true, null, Usage);
+            }
+            finally
+            {
+                lock (sync)
+                    removedDuringRebuild = null;
+            }
+        }
+        finally
+        {
+            evictionGate.Release();
+        }
+    }
+
+    /// <summary>Off every lock: every file below the root, or null when the blobs folder is behind a link (an early exit).</summary>
+    private List<FileInfo>? ListForRebuild(CancellationToken cancellationToken)
+    {
+        if (!IsInsideWithoutLinks(BlobsDirectory) || !IsInsideWithoutLinks(TemporaryDirectory))
+            return null;
+        var files = new List<FileInfo>();
+        foreach (var file in FilesBelow(new DirectoryInfo(Root)))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            // Each file's details are read now, outside the lock.
+            file.Refresh();
+            if (file.Exists)
+                files.Add(file);
+        }
+        return files;
+    }
+
+    /// <summary>Under <see cref="sync"/>: replaces the index with a complete listing taken since <paramref name="start"/>.</summary>
+    private void SwapIndexLocked(List<FileInfo> listing, long start)
+    {
+        var next = new Dictionary<string, Entry>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        var nextLeftovers = new Dictionary<string, long>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        long stored = 0, leftover = 0;
+        foreach (var file in listing)
+        {
+            // Unindexed after the listing saw it (it vanished): not brought back.
+            if (removedDuringRebuild!.Contains(file.FullName))
+                continue;
+            var isLink = file.LinkTarget is not null || (file.Attributes & FileAttributes.ReparsePoint) != 0;
+            var bytes = isLink ? 0 : file.Length;
+            if (IsBelow(file.FullName, TemporaryDirectory))
+            {
+                // A live temporary file is counted by its reservation.
+                if (!issuedTemporary.ContainsKey(file.FullName))
+                {
+                    nextLeftovers[file.FullName] = bytes;
+                    leftover += bytes;
+                }
+                continue;
+            }
+            ContentHash? hash = null;
+            var path = file.FullName;
+            if (!isLink && ContentHash.TryParse(file.Name.ToLowerInvariant(), out var parsed) && string.Equals(PathOf(parsed), file.FullName, PathComparison))
+            {
+                hash = parsed;
+                path = PathOf(parsed);
+            }
+            if (next.ContainsKey(path))
+                continue;
+            Entry entry;
+            if (entries.TryGetValue(path, out var known) && known.Hash == hash)
+            {
+                // The same entry: its object (and so any lease's view of it) is kept.
+                entry = known;
+                entry.Bytes = bytes;
+                if (file.LastWriteTimeUtc > entry.LastUse)
+                    entry.LastUse = file.LastWriteTimeUtc;
+            }
+            else
+            {
+                entry = new Entry(path, hash, bytes, file.LastWriteTimeUtc) { Sequence = ++indexSequence };
+            }
+            next[path] = entry;
+            stored += bytes;
+        }
+        // Indexed after the listing began (a download published meanwhile): kept.
+        foreach (var (path, entry) in entries)
+        {
+            if (entry.Sequence > start && !next.ContainsKey(path))
+            {
+                next[path] = entry;
+                stored += entry.Bytes;
+            }
+        }
+        entries.Clear();
+        foreach (var (path, entry) in next)
+            entries[path] = entry;
+        storedBytes = stored;
+        leftovers.Clear();
+        foreach (var (path, bytes) in nextLeftovers)
+            leftovers[path] = bytes;
+        leftoverBytes = leftover;
+        // A file replaced by hand is hashed again before use, unless it is held.
+        foreach (var hash in verified.Keys)
+        {
+            if (!pins.ContainsKey(hash))
+                verified.TryRemove(hash, out _);
+        }
+        // Damaged marks are re-established by the next verification.
+        damaged.Clear();
+        accountingIncomplete = false;
+    }
+
+    /// <summary>
+    /// A switch's step 6 (design r6, section 4): the session became current, so
+    /// its cache leaves prospective mode. A hands-off cache only changes mode.
+    /// A managed one first runs the clean-up a normal load runs at
+    /// construction: temporary files are removed (no operation can be in flight
+    /// yet), those that remain are recounted as leftovers, and the cache trims
+    /// to its limit. Returns what the trim removed.
+    /// </summary>
+    public async Task<AppearanceCacheTrim> LeaveProspectiveAsync(bool managed, CancellationToken cancellationToken = default)
+    {
+        await evictionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            lock (sync)
+            {
+                if (mode != AppearanceCacheMode.Prospective)
+                    throw new InvalidOperationException("The cache is not prospective.");
+                mode = managed ? AppearanceCacheMode.Managed : AppearanceCacheMode.HandsOff;
+                if (!managed)
+                    return TrimLocked(0, 0);
+            }
+            RemoveTemporaryFiles();
+            RecountLeftovers();
+            return Evict(0, reserve: false, all: false).Trim;
+        }
+        finally
+        {
+            evictionGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// At a switch's commit (design r6, sections 4 and 7): the old session's
+    /// cache stops deleting on its own until it is disposed. Taken under the
+    /// eviction gate, so a trim queued earlier does nothing afterwards.
+    /// </summary>
+    public async Task MakeHandsOffAsync(CancellationToken cancellationToken = default)
+    {
+        await evictionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            lock (sync)
+                mode = AppearanceCacheMode.HandsOff;
+        }
+        finally
+        {
+            evictionGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// "Let RSC manage this data root" (design r6, section 7): a hands-off cache
+    /// returns to today's behaviour. The damaged marks are withdrawn, so the
+    /// next verification removes such entries, and the cache trims to its limit
+    /// now. Leftover temporary files stay counted until the next load removes
+    /// them, since a download may be writing beside them. Returns what the trim
+    /// removed; a prospective or managed cache is left unchanged.
+    /// </summary>
+    public async Task<AppearanceCacheTrim> ManageAsync(CancellationToken cancellationToken = default)
+    {
+        using var storageActivity = await StorageActivityGate.Shared.EnterAsync(cancellationToken).ConfigureAwait(false);
+        await evictionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            lock (sync)
+            {
+                if (mode != AppearanceCacheMode.HandsOff)
+                    return TrimLocked(0, 0);
+                mode = AppearanceCacheMode.Managed;
+            }
+            damaged.Clear();
+            return Evict(0, reserve: false, all: false).Trim;
+        }
+        finally
+        {
+            evictionGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// What a trim to the limit could remove now, at most (for the "Let RSC
+    /// manage this data root" confirmation): everything above the limit.
+    /// </summary>
+    public long BytesAboveLimit
+    {
+        get
+        {
+            lock (sync)
+                return Math.Max(0, TotalLocked() - limitBytes);
+        }
+    }
+
+    /// <summary>
+    /// "Remove damaged downloads" (design r6, section 7): removes each entry
+    /// verification marked damaged (a link itself, never its target), under its
+    /// hash lock, unless it is in use or its lock is busy. Nothing else. A
+    /// prospective cache removes nothing.
+    /// </summary>
+    public async Task<AppearanceCacheTrim> RemoveDamagedAsync(CancellationToken cancellationToken = default)
+    {
+        using var storageActivity = await StorageActivityGate.Shared.EnterAsync(cancellationToken).ConfigureAwait(false);
+        await evictionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (Mode == AppearanceCacheMode.Prospective)
+            {
+                lock (sync)
+                    return TrimLocked(0, 0);
+            }
+            var removed = 0;
+            long removedBytes = 0;
+            foreach (var hashValue in damaged.Keys.ToList())
+            {
+                if (!ContentHash.TryParse(hashValue, out var hash))
+                    continue;
+                var held = TryTakeLock(hash);
+                if (held is null)
+                    continue;
+                try
+                {
+                    lock (sync)
+                    {
+                        if (pins.ContainsKey(hash.Value))
+                            continue;
+                    }
+                    var path = PathOf(hash);
+                    // Only the entry itself, never through a folder link.
+                    if (!IsInsideWithoutLinks(Path.GetDirectoryName(path)!) || Directory.Exists(path))
+                        continue;
+                    long bytes;
+                    lock (sync)
+                        bytes = entries.TryGetValue(path, out var entry) ? entry.Bytes : 0;
+                    if (File.Exists(path) || new FileInfo(path).LinkTarget is not null)
+                    {
+                        if (!TryDelete(path))
+                            continue;
+                    }
+                    Unindex(path);
+                    verified.TryRemove(hash.Value, out _);
+                    damaged.TryRemove(hash.Value, out _);
+                    removed++;
+                    removedBytes += bytes;
+                }
+                finally
+                {
+                    held.Gate.Release();
+                    Leave(hash.Value, held);
+                }
+            }
+            lock (sync)
+                return TrimLocked(removed, removedBytes);
+        }
+        finally
+        {
+            evictionGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// "Remove leftover temporary files" (design r6, section 7): removes only
+    /// the temporary files an earlier session left in this cache's temporary
+    /// folder, never one this instance handed out, and never through a link.
+    /// A prospective cache removes nothing.
+    /// </summary>
+    public async Task<AppearanceCacheTrim> RemoveLeftoverTemporaryFilesAsync(CancellationToken cancellationToken = default)
+    {
+        using var storageActivity = await StorageActivityGate.Shared.EnterAsync(cancellationToken).ConfigureAwait(false);
+        await evictionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            List<KeyValuePair<string, long>> candidates;
+            lock (sync)
+            {
+                if (mode == AppearanceCacheMode.Prospective || !IsInsideWithoutLinks(TemporaryDirectory))
+                    return TrimLocked(0, 0);
+                candidates = leftovers.ToList();
+            }
+            var removed = 0;
+            long removedBytes = 0;
+            foreach (var (path, bytes) in candidates)
+            {
+                if (issuedTemporary.ContainsKey(path) || !IsBelow(path, TemporaryDirectory) ||
+                    !string.Equals(Path.GetDirectoryName(path), Path.TrimEndingDirectorySeparator(TemporaryDirectory), PathComparison))
+                    continue;
+                var gone = !File.Exists(path) && new FileInfo(path).LinkTarget is null;
+                if (!gone && !TryDelete(path))
+                    continue;
+                lock (sync)
+                {
+                    if (leftovers.Remove(path))
+                        leftoverBytes -= bytes;
+                }
+                removed++;
+                removedBytes += bytes;
+            }
+            lock (sync)
+                return TrimLocked(removed, removedBytes);
+        }
+        finally
+        {
+            evictionGate.Release();
+        }
+    }
+
+    /// <summary>Recounts the temporary files present that this instance did not hand out (after a managed clean-up).</summary>
+    private void RecountLeftovers()
+    {
+        var found = new Dictionary<string, long>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        if (IsInsideWithoutLinks(TemporaryDirectory))
+        {
+            foreach (var file in new DirectoryInfo(TemporaryDirectory).EnumerateFiles())
+            {
+                if (issuedTemporary.ContainsKey(file.FullName))
+                    continue;
+                var isLink = file.LinkTarget is not null || (file.Attributes & FileAttributes.ReparsePoint) != 0;
+                found[file.FullName] = isLink ? 0 : file.Length;
+            }
+        }
+        lock (sync)
+        {
+            leftovers.Clear();
+            leftoverBytes = 0;
+            foreach (var (path, bytes) in found)
+            {
+                leftovers[path] = bytes;
+                leftoverBytes += bytes;
+            }
         }
     }
 
@@ -619,8 +1164,9 @@ public sealed class AppearanceBlobCache
             // No room for a temporary file: an entry already there is still
             // found (nothing is read or written); otherwise it is refused.
             using var present = await LockAsync(expected.Hash, cancellationToken).ConfigureAwait(false);
-            if (await EnsureVerifiedLockedAsync(expected, cancellationToken).ConfigureAwait(false) != AppearanceCacheState.Present)
-                return (reserveStatus == AppearanceCacheReserveStatus.OverLimit ? AppearanceCacheStoreStatus.OverLimit : AppearanceCacheStoreStatus.Full,
+            var found = await EnsureVerifiedLockedAsync(expected, cancellationToken).ConfigureAwait(false);
+            if (found != AppearanceCacheState.Present)
+                return (found == AppearanceCacheState.Damaged ? AppearanceCacheStoreStatus.Damaged : StoreStatusOf(reserveStatus),
                     AppearanceEnvelopeStatus.Valid, AppearancePayloadStatus.Valid, null);
             return (AppearanceCacheStoreStatus.AlreadyPresent, AppearanceEnvelopeStatus.Valid, AppearancePayloadStatus.Valid, pin ? Acquired(expected) : null);
         }
@@ -662,6 +1208,9 @@ public sealed class AppearanceBlobCache
                     return (AppearanceCacheStoreStatus.AlreadyPresent, AppearanceEnvelopeStatus.Valid, AppearancePayloadStatus.Valid, pin ? Acquired(expected) : null);
                 if (present == AppearanceCacheState.Unavailable)
                     return (AppearanceCacheStoreStatus.Unavailable, AppearanceEnvelopeStatus.Valid, AppearancePayloadStatus.Valid, null);
+                // Design r6, section 7: a kept damaged entry is never written over.
+                if (present == AppearanceCacheState.Damaged)
+                    return (AppearanceCacheStoreStatus.Damaged, AppearanceEnvelopeStatus.Valid, AppearancePayloadStatus.Valid, null);
                 var destination = PathOf(expected.Hash);
                 Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
                 // Never published through a folder link.
@@ -696,6 +1245,14 @@ public sealed class AppearanceBlobCache
         }
     }
 
+    private static AppearanceCacheStoreStatus StoreStatusOf(AppearanceCacheReserveStatus status) => status switch
+    {
+        AppearanceCacheReserveStatus.OverLimit => AppearanceCacheStoreStatus.OverLimit,
+        AppearanceCacheReserveStatus.Incomplete => AppearanceCacheStoreStatus.Incomplete,
+        AppearanceCacheReserveStatus.HandsOffFull => AppearanceCacheStoreStatus.HandsOffFull,
+        _ => AppearanceCacheStoreStatus.Full,
+    };
+
     /// <summary>Under the hash lock: holds a present entry in use and records the use.</summary>
     private AppearanceCacheLease Acquired(AppearanceBlobRef blob)
     {
@@ -708,7 +1265,9 @@ public sealed class AppearanceBlobCache
     /// Under the blob's lock: Present if a verified copy is there (fully
     /// re-hashed on its first use in this session), Missing if there is none
     /// or a corrupt one was just deleted, Unavailable if it cannot be read or
-    /// a corrupt one cannot be removed.
+    /// a corrupt one cannot be removed. Design r6, section 7: where the cache
+    /// does not delete, a link or corrupt entry is kept, its hash is marked
+    /// damaged, and the result is <see cref="AppearanceCacheState.Damaged"/>.
     /// </summary>
     private async Task<AppearanceCacheState> EnsureVerifiedLockedAsync(AppearanceBlobRef blob, CancellationToken cancellationToken)
     {
@@ -720,9 +1279,13 @@ public sealed class AppearanceBlobCache
                 return AppearanceCacheState.Unavailable;
             if (Directory.Exists(path))
                 return AppearanceCacheState.Unavailable;
+            if (damaged.ContainsKey(blob.Hash.Value))
+                return AppearanceCacheState.Damaged;
             var info = new FileInfo(path);
             if (info.LinkTarget is not null || (info.Exists && (info.Attributes & FileAttributes.ReparsePoint) != 0))
             {
+                if (KeepDamaged(blob.Hash, "link"))
+                    return AppearanceCacheState.Damaged;
                 // A link or reparse point is never followed or trusted: the link
                 // itself (never its target) is removed like a corrupt entry.
                 File.Delete(path);
@@ -748,6 +1311,8 @@ public sealed class AppearanceBlobCache
                 Indexed(path, blob.Hash, info);
                 return AppearanceCacheState.Present;
             }
+            if (KeepDamaged(blob.Hash, "damaged"))
+                return AppearanceCacheState.Damaged;
             // Proven corrupt: this exact entry is removed so a verified copy can replace it.
             File.Delete(path);
             Unindex(path);
@@ -773,9 +1338,13 @@ public sealed class AppearanceBlobCache
                 return (AppearanceCacheState.Unavailable, null);
             if (Directory.Exists(path))
                 return (AppearanceCacheState.Unavailable, null);
+            if (damaged.ContainsKey(blob.Hash.Value))
+                return (AppearanceCacheState.Damaged, null);
             var info = new FileInfo(path);
             if (info.LinkTarget is not null || (info.Exists && (info.Attributes & FileAttributes.ReparsePoint) != 0))
             {
+                if (KeepDamaged(blob.Hash, "link"))
+                    return (AppearanceCacheState.Damaged, null);
                 // A link or reparse point is never followed or trusted: the link
                 // itself (never its target) is removed like a corrupt entry.
                 File.Delete(path);
@@ -823,6 +1392,8 @@ public sealed class AppearanceBlobCache
                 CloseHeld(file);
                 file = null;
                 Distrust(blob.Hash);
+                if (KeepDamaged(blob.Hash, "damaged"))
+                    return (AppearanceCacheState.Damaged, null);
                 File.Delete(path);
                 Unindex(path);
                 return (AppearanceCacheState.Missing, null);
@@ -883,6 +1454,24 @@ public sealed class AppearanceBlobCache
         }
     }
 
+    /// <summary>
+    /// Under the blob's lock: true when the cache does not delete now (design
+    /// r6, section 7), after marking the hash damaged and withdrawing trust;
+    /// the caller then keeps the entry. False in a managed cache, which removes
+    /// it as today. A switch makes a cache hands-off only after draining every
+    /// operation, so no verification spans that change; "Let RSC manage this
+    /// data root" may overlap one, which then removes that entry as the owner
+    /// has just allowed.
+    /// </summary>
+    private bool KeepDamaged(ContentHash hash, string kind)
+    {
+        if (Mode == AppearanceCacheMode.Managed)
+            return false;
+        Distrust(hash);
+        damaged[hash.Value] = kind;
+        return true;
+    }
+
     /// <summary>Closes a held handle and counts it closed.</summary>
     private void CloseHeld(FileStream file)
     {
@@ -940,6 +1529,8 @@ public sealed class AppearanceBlobCache
         public long Bytes { get; set; } = bytes;
         public DateTime LastUse { get; set; } = lastUse;
         public bool Deleting { get; set; }
+        /// <summary>When it was indexed (design r6, section 3: a rebuild keeps entries indexed after its listing began).</summary>
+        public long Sequence { get; set; }
     }
 
     /// <summary>
@@ -951,11 +1542,13 @@ public sealed class AppearanceBlobCache
     /// temporary files the cleanup could not remove stay reserved until a later
     /// startup removes them; later counts leave temporary files to their
     /// reservations. Files already counted are updated, never removed here.
+    /// False when the count exited early (its link check on the blobs folder
+    /// failed): nothing was counted (design r6, section 3).
     /// </summary>
-    private void Scan(bool startup)
+    private bool Scan(bool startup)
     {
         if (!IsInsideWithoutLinks(BlobsDirectory))
-            return;
+            return false;
         lock (sync)
         {
             foreach (var file in FilesBelow(new DirectoryInfo(Root)))
@@ -963,8 +1556,14 @@ public sealed class AppearanceBlobCache
                 var isLink = file.LinkTarget is not null || (file.Attributes & FileAttributes.ReparsePoint) != 0;
                 if (IsBelow(file.FullName, TemporaryDirectory))
                 {
-                    if (startup)
-                        reservedBytes += isLink ? 0 : file.Length;
+                    // Left by an earlier session: counted in the total, never
+                    // reserved, until removed (design r6, section 7).
+                    if (startup && !issuedTemporary.ContainsKey(file.FullName) && !leftovers.ContainsKey(file.FullName))
+                    {
+                        var bytes = isLink ? 0 : file.Length;
+                        leftovers[file.FullName] = bytes;
+                        leftoverBytes += bytes;
+                    }
                     continue;
                 }
                 if (isLink)
@@ -976,6 +1575,7 @@ public sealed class AppearanceBlobCache
                     IndexLocked(file.FullName, null, file.Length, file.LastWriteTimeUtc);
             }
         }
+        return true;
     }
 
     /// <summary>
@@ -1021,6 +1621,7 @@ public sealed class AppearanceBlobCache
 
     private void IndexLocked(string path, ContentHash? hash, long bytes, DateTime lastUse)
     {
+        removedDuringRebuild?.Remove(path);
         if (entries.TryGetValue(path, out var entry))
         {
             storedBytes += bytes - entry.Bytes;
@@ -1029,7 +1630,7 @@ public sealed class AppearanceBlobCache
                 entry.LastUse = lastUse;
             return;
         }
-        entries[path] = new Entry(path, hash, bytes, lastUse);
+        entries[path] = new Entry(path, hash, bytes, lastUse) { Sequence = ++indexSequence };
         storedBytes += bytes;
     }
 
@@ -1045,7 +1646,7 @@ public sealed class AppearanceBlobCache
                 // Counted as a plain file at startup: it is this blob, so its
                 // lease and lock now protect it.
                 if (entry.Hash is null && !entry.Deleting)
-                    entries[path] = new Entry(path, hash, info.Length, entry.LastUse);
+                    entries[path] = new Entry(path, hash, info.Length, entry.LastUse) { Sequence = ++indexSequence };
             }
             else
             {
@@ -1062,6 +1663,8 @@ public sealed class AppearanceBlobCache
         {
             if (entries.Remove(path, out var entry))
                 storedBytes -= entry.Bytes;
+            // A rebuild listing now must not bring it back.
+            removedDuringRebuild?.Add(path);
         }
     }
 
@@ -1137,7 +1740,8 @@ public sealed class AppearanceBlobCache
 
     private void ScheduleTrimIfOverLimitLocked()
     {
-        if (trimScheduled || storedBytes + reservedBytes <= limitBytes)
+        // Design r6, section 7: only a managed cache trims on its own.
+        if (mode != AppearanceCacheMode.Managed || trimScheduled || TotalLocked() <= limitBytes)
             return;
         trimScheduled = true;
         trimTask = Task.Run(async () =>
@@ -1179,28 +1783,48 @@ public sealed class AppearanceBlobCache
     /// entry not in use and not locked is gone evicts nothing. Bytes of an
     /// entry being deleted still count until it is gone, so the limit holds on
     /// disk at every moment. The order is taken once per call.
+    /// Design r6, section 7: the mode is checked here, under the eviction gate,
+    /// so a trim queued before a change of mode does nothing after it. Outside
+    /// managed mode nothing is evicted: a reservation that fits is granted and
+    /// one that does not is refused (<see cref="AppearanceCacheReserveStatus.HandsOffFull"/>).
+    /// Only <paramref name="explicitClear"/> ("Clear unused downloads") deletes
+    /// at a hands-off root, and then only unused blob entries not marked damaged.
     /// </summary>
-    private (AppearanceCacheReserveStatus Status, AppearanceCacheTrim Trim) Evict(long needed, bool reserve, bool all)
+    private (AppearanceCacheReserveStatus Status, AppearanceCacheTrim Trim) Evict(long needed, bool reserve, bool all, bool explicitClear = false)
     {
         var removed = 0;
         long removedBytes = 0;
         List<Entry> order;
+        bool blobsOnly;
         lock (sync)
         {
+            var deletes = mode == AppearanceCacheMode.Managed || (explicitClear && all && mode == AppearanceCacheMode.HandsOff);
+            blobsOnly = mode != AppearanceCacheMode.Managed;
+            if (!deletes)
+            {
+                if (!reserve)
+                    return (AppearanceCacheReserveStatus.Reserved, TrimLocked(removed, removedBytes));
+                if (TotalLocked() + needed <= limitBytes)
+                {
+                    reservedBytes += needed;
+                    return (AppearanceCacheReserveStatus.Reserved, TrimLocked(removed, removedBytes));
+                }
+                return (AppearanceCacheReserveStatus.HandsOffFull, TrimLocked(removed, removedBytes));
+            }
             // Over the selected limit: every reservation is refused at once.
-            if (reserve && storedBytes + reservedBytes > limitBytes)
+            if (reserve && TotalLocked() > limitBytes)
             {
                 // Self-healing: anything eligible that a missed event left is trimmed.
                 ScheduleTrimIfOverLimitLocked();
                 return (AppearanceCacheReserveStatus.OverLimit, TrimLocked(removed, removedBytes));
             }
-            if (!all && storedBytes + reservedBytes + needed <= limitBytes)
+            if (!all && TotalLocked() + needed <= limitBytes)
             {
                 if (reserve)
                     reservedBytes += needed;
                 return (AppearanceCacheReserveStatus.Reserved, TrimLocked(removed, removedBytes));
             }
-            if (reserve && HeldBytesLocked() + reservedBytes + needed > limitBytes)
+            if (reserve && HeldBytesLocked() + reservedBytes + leftoverBytes + needed > limitBytes)
                 return (AppearanceCacheReserveStatus.Full, TrimLocked(removed, removedBytes));
             order = entries.Values.OrderBy(entry => entry.LastUse).ThenBy(entry => entry.Path, StringComparer.Ordinal).ToList();
         }
@@ -1209,7 +1833,7 @@ public sealed class AppearanceBlobCache
             HashLock? held = null;
             lock (sync)
             {
-                if (!all && storedBytes + reservedBytes + needed <= limitBytes)
+                if (!all && TotalLocked() + needed <= limitBytes)
                 {
                     if (reserve)
                         reservedBytes += needed;
@@ -1218,6 +1842,9 @@ public sealed class AppearanceBlobCache
                 // Checked again now: still indexed, not in use, and its lock free.
                 if (!entries.TryGetValue(candidate.Path, out var current) || !ReferenceEquals(current, candidate) ||
                     candidate.Deleting || IsPinnedLocked(candidate))
+                    continue;
+                // Hands-off explicit clear: blob entries only, never one kept as damaged.
+                if (blobsOnly && (candidate.Hash is not { } blobHash || damaged.ContainsKey(blobHash.Value)))
                     continue;
                 if (candidate.Hash is { } hash && (held = TryTakeLock(hash)) is null)
                     continue;
@@ -1252,7 +1879,7 @@ public sealed class AppearanceBlobCache
         }
         lock (sync)
         {
-            var fits = storedBytes + reservedBytes + needed <= limitBytes;
+            var fits = TotalLocked() + needed <= limitBytes;
             if (!all && fits && reserve)
                 reservedBytes += needed;
             return (all || fits ? AppearanceCacheReserveStatus.Reserved : AppearanceCacheReserveStatus.Full, TrimLocked(removed, removedBytes));
@@ -1359,6 +1986,20 @@ public sealed class AppearanceBlobCache
         {
             return false;
         }
+    }
+
+    /// <summary>Test seam: awaited between a rebuild's listing and its swap, with the rebuild's bounded token. Null in production.</summary>
+    internal Func<CancellationToken, Task>? RebuildListingHook { get; set; }
+
+    /// <summary>Test seam: publishes <paramref name="raw"/> at its canonical path and indexes it, as a download that already held its reservation does.</summary>
+    internal void IndexForTests(byte[] raw)
+    {
+        var hash = ContentHash.Of(raw);
+        var path = PathOf(hash);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllBytes(path, raw);
+        lock (sync)
+            IndexLocked(path, hash, raw.Length, DateTime.UtcNow);
     }
 
     /// <summary>Test seam: awaited at named points so a test can force an interleaving. Null in production.</summary>

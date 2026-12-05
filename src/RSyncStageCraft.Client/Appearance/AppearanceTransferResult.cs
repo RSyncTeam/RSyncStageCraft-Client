@@ -61,6 +61,12 @@ public enum AppearanceTransferStatus
     /// paused until it is within the limit. Nothing was downloaded.
     /// </summary>
     CacheOverLimit,
+    /// <summary>Design r6, section 7: a damaged or link file at this hands-off data root blocks the file; RSC keeps it. Nothing was downloaded.</summary>
+    CacheDamaged,
+    /// <summary>Design r6, section 3: the download cache's count is incomplete; every new file is refused until Scan/Refresh completes.</summary>
+    CacheCountIncomplete,
+    /// <summary>Design r6, section 7: the download cache at this hands-off data root is full, and RSC deletes nothing there.</summary>
+    CacheHandsOffFull,
     /// <summary>The appearance changed since its summary; nothing was sent. Capture again.</summary>
     CaptureChanged,
     /// <summary>The capture holds a skeleton group, which can only be previewed; nothing was sent.</summary>
@@ -121,6 +127,9 @@ public sealed record AppearanceTransferResult(AppearanceTransferStatus Status, s
         AppearanceTransferStatus.CacheUnavailable => "The local appearance cache could not be used. Free space on the drive or delete unused appearances.",
         AppearanceTransferStatus.CacheFull => "The local appearance cache has no room within its size limit; appearances in use take the space. Free space on the drive or delete unused appearances.",
         AppearanceTransferStatus.CacheOverLimit => "The local appearance cache is over its selected limit, so new downloads are paused until appearances in use are released. Free space on the drive or delete unused appearances.",
+        AppearanceTransferStatus.CacheDamaged => "A damaged file at this data root blocks this download. RSC deletes nothing here on its own; use Remove damaged downloads in Settings, Storage.",
+        AppearanceTransferStatus.CacheCountIncomplete => "The download cache's count is incomplete; press Scan/Refresh in Settings, Storage.",
+        AppearanceTransferStatus.CacheHandsOffFull => "The download cache at this data root is full. RSC deletes nothing here on its own; use Clear unused downloads in Settings, Storage, or let RSC manage this data root.",
         AppearanceTransferStatus.CaptureChanged => "Your appearance changed since the summary. Nothing was sent; capture again.",
         AppearanceTransferStatus.SkeletonGroupUploadNotEnabled => "This capture includes a skeleton group, which can only be previewed in this build. Nothing was sent.",
         AppearanceTransferStatus.SkeletonGroupNotAllowed => "This appearance includes skeleton data this build does not accept. Nothing was downloaded.",
