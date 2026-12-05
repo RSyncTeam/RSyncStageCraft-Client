@@ -115,13 +115,33 @@ internal static class StorageFiles
         MaxDepth = 8,
     };
 
-    internal static void Write<T>(string file, T value)
+    internal static void Write<T>(string file, T value) => WriteBytes(file, JsonSerializer.SerializeToUtf8Bytes(value, Options));
+
+    /// <summary>
+    /// r6 r3 (Codex's review of f38b8dc): as <see cref="Write{T}"/>, for a
+    /// record whose reader refuses more than <paramref name="maximumBytes"/>.
+    /// The record is serialized first; when it is larger than its reader's
+    /// bound, nothing is written (no temporary file either) and false is
+    /// returned, so the existing readable record stays as it was.
+    /// </summary>
+    internal static bool WriteWithin<T>(string file, T value, int maximumBytes)
+    {
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(value, Options);
+        if (bytes.Length > maximumBytes)
+            return false;
+        WriteBytes(file, bytes);
+        return true;
+    }
+
+    /// <summary>r6 r3: the size of <paramref name="value"/> as <see cref="Write{T}"/> would write it.</summary>
+    internal static int SerializedBytes<T>(T value) => JsonSerializer.SerializeToUtf8Bytes(value, Options).Length;
+
+    private static void WriteBytes(string file, byte[] bytes)
     {
         var folder = Path.GetDirectoryName(file) ?? throw new IOException("A storage record has no folder.");
         var temporary = Path.Combine(folder, $"{Path.GetFileName(file)}.{Guid.NewGuid():N}.tmp");
         try
         {
-            var bytes = JsonSerializer.SerializeToUtf8Bytes(value, Options);
             using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 stream.Write(bytes);

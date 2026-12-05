@@ -824,6 +824,69 @@ public sealed class StorageR6Tests : IDisposable
         Assert.Contains("matched", State().LastCheck!.Text);
     }
 
+    // ---------- r6 r3: the state record never outgrows its reader ----------
+
+    [Fact]
+    public void AStateRecordOfExactlyItsReadersBoundIsWrittenAndOneByteMoreIsRefusedKeepingTheReadableRecord()
+    {
+        // r6 r3 (Codex's review of f38b8dc): the writer checks the serialized size against the reader's 1 MiB bound.
+        var id = StorageFiles.NewId();
+        StorageCompressionStateRecord Padded(int length) => StorageCompressionStateRecord.Empty with
+        {
+            Locations = [new StorageLocationState(id, null, StorageWorkMode.Compress, false, null, null, [],
+                new StorageStopMarker(StorageStopKind.Hash, 1, null, [], false, new string('x', length), 0))],
+        };
+        var fits = StorageFiles.MaximumLocationRecordBytes - StorageFiles.SerializedBytes(Padded(0));
+        var exact = Padded(fits);
+        var over = Padded(fits + 1);
+        Assert.Equal(StorageFiles.MaximumLocationRecordBytes, StorageFiles.SerializedBytes(exact));
+        Assert.Equal(StorageFiles.MaximumLocationRecordBytes + 1, StorageFiles.SerializedBytes(over));
+
+        // Exactly at the bound: written, and it reads back.
+        Assert.Null(StorageCompressionStates.Change(layout, Locks(), _ => exact, out var written));
+        Assert.Same(exact, written);
+        Assert.Equal(StorageFiles.MaximumLocationRecordBytes, new FileInfo(layout.CompressionStatePath).Length);
+        Assert.Equal(StorageReadStatus.Read, StorageCompressionStates.Read(layout, out var back));
+        Assert.Equal(fits, back!.Locations[0].Stop!.Text.Length);
+
+        // One byte over: refused as TooMany (the worker never retries it), and the readable record is left exactly as it was.
+        var before = File.ReadAllBytes(layout.CompressionStatePath);
+        Assert.Equal(StorageCompressionStates.TooMany, StorageCompressionStates.Change(layout, Locks(), _ => over, out written));
+        Assert.Null(written);
+        Assert.Equal(before, File.ReadAllBytes(layout.CompressionStatePath));
+        Assert.Equal(StorageReadStatus.Read, StorageCompressionStates.Read(layout, out back));
+        Assert.Equal(fits, back!.Locations[0].Stop!.Text.Length);
+        Assert.Empty(Directory.EnumerateFiles(layout.ConfigDirectory, "*.tmp"));
+    }
+
+    [Fact]
+    public void EntryCountsWithinTheirBoundsThatWouldOutgrowTheReaderAreRefusedBeforeTheRecordIsReplaced()
+    {
+        // r6 r3: the case Codex named: every count within its bound, yet the JSON larger than 1 MiB.
+        var id = StorageFiles.NewId();
+        StorageLocationState Location(int index, int entries) => new(id, Path.Combine(root, $"data-{index}"), StorageWorkMode.Compress, false, null, null,
+            Enumerable.Range(0, entries).Select(n => new StorageFileEntry(((long)index << 32 | (long)n).ToString("x64"), StorageFileOperation.Compress, true, true,
+                StorageBackgroundWorker.InterruptLimit)).ToList(), null);
+        var small = StorageCompressionStateRecord.Empty with { Locations = [Location(0, 1)] };
+        Assert.Null(StorageCompressionStates.Change(layout, Locks(), _ => small, out _));
+        var before = File.ReadAllBytes(layout.CompressionStatePath);
+
+        var full = StorageCompressionStateRecord.Empty with
+        {
+            Locations = Enumerable.Range(0, 4).Select(index => Location(index, StorageCompressionStateRecord.MaximumEntries)).ToList(),
+        };
+        Assert.True(full.Locations.Count <= StorageCompressionStateRecord.MaximumLocations);
+        Assert.All(full.Locations, location => Assert.Equal(StorageCompressionStateRecord.MaximumEntries, location.Entries.Count));
+        Assert.True(StorageFiles.SerializedBytes(full) > StorageFiles.MaximumLocationRecordBytes);
+
+        Assert.Equal(StorageCompressionStates.TooMany, StorageCompressionStates.Change(layout, Locks(), _ => full, out var written));
+        Assert.Null(written);
+        Assert.Equal(before, File.ReadAllBytes(layout.CompressionStatePath));
+        Assert.Equal(StorageReadStatus.Read, StorageCompressionStates.Read(layout, out var back));
+        Assert.Single(back!.Locations[0].Entries);
+        Assert.Empty(Directory.EnumerateFiles(layout.ConfigDirectory, "*.tmp"));
+    }
+
     // ---------- helpers ----------
 
     /// <summary>One load with root coordination and the fake slots, as production composes it; its holds are released after.</summary>

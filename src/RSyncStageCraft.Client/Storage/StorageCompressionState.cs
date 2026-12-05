@@ -228,26 +228,41 @@ public static class StorageCompressionStates
             return null;
         }
         // A record over its bounds would read back as unreadable and pause all work for good: refused before it is written.
+        // r6 r3 (Codex's review of f38b8dc): counts within their bounds can still make a record larger than its reader's
+        // byte bound, so the serialized size is checked too; on refusal the existing readable record stays as it was.
         if (next.Locations.Count > StorageCompressionStateRecord.MaximumLocations ||
             next.Locations.Any(location => location.Entries.Count > StorageCompressionStateRecord.MaximumEntries))
             return TooMany;
-        if (!TryWrite(layout, next))
-            return "the storage compression state could not be written; nothing was changed";
+        switch (TryWrite(layout, next))
+        {
+            case WriteResult.TooLarge:
+                return TooMany;
+            case WriteResult.Failed:
+                return "the storage compression state could not be written; nothing was changed";
+        }
         written = next;
         return null;
     }
 
-    internal static bool TryWrite(StorageLayout layout, StorageCompressionStateRecord record)
+    internal enum WriteResult
+    {
+        Written,
+        TooLarge,
+        Failed,
+    }
+
+    internal static WriteResult TryWrite(StorageLayout layout, StorageCompressionStateRecord record)
     {
         try
         {
-            StorageFiles.Write(layout.CompressionStatePath, record);
+            if (!StorageFiles.WriteWithin(layout.CompressionStatePath, record, StorageFiles.MaximumLocationRecordBytes))
+                return WriteResult.TooLarge;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            return false;
+            return WriteResult.Failed;
         }
-        return Read(layout, out var back) == StorageReadStatus.Read && Same(back!, record);
+        return Read(layout, out var back) == StorageReadStatus.Read && Same(back!, record) ? WriteResult.Written : WriteResult.Failed;
     }
 
     private static bool Same(StorageCompressionStateRecord left, StorageCompressionStateRecord right) =>
@@ -483,7 +498,9 @@ public static class StorageCompressionLocations
         var next = new StorageCompressionLocationsRecord(StorageCompressionLocationsRecord.CurrentFormat, others, mirror);
         try
         {
-            StorageFiles.Write(layout.CompressionLocationsPath, next);
+            // r6 r3: never larger than its reader's bound; on refusal the existing record stays as it was.
+            if (!StorageFiles.WriteWithin(layout.CompressionLocationsPath, next, StorageFiles.MaximumLocationRecordBytes))
+                return false;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {

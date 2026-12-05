@@ -319,6 +319,112 @@ public sealed class StorageR6RouteTests : IDisposable
         Assert.False(choice.Set(true));
     }
 
+    // ---------- r6 r3: a choice left waiting for the record lock stays pending ----------
+
+    private sealed class FakeClock
+    {
+        public DateTime Now { get; private set; } = new(2026, 12, 5, 0, 0, 0, DateTimeKind.Utc);
+
+        public double Seconds => (Now - Start).TotalSeconds;
+
+        public DateTime Start { get; } = new(2026, 12, 5, 0, 0, 0, DateTimeKind.Utc);
+
+        public Action? AtEachStep { get; set; }
+
+        public Task Delay(TimeSpan span, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Now += span;
+            AtEachStep?.Invoke();
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.CompletedTask;
+        }
+    }
+
+    [Fact]
+    public async Task AChoiceWhoseLockFreesAfterTheFirstWindowIsAppliedAtALaterIdleMoment()
+    {
+        // r6 r3 (Codex's review of f38b8dc): the lock is held by another game process for 75 s, well past the 30 s window,
+        // and foreground work is in the gate from 40 s to 55 s. The choice stays pending and is applied once the lock frees.
+        var clock = new FakeClock();
+        var tries = new List<double>();
+        var waits = 0;
+        var outcome = await StorageSettingRetry.RunAsync(() =>
+        {
+            tries.Add(clock.Seconds);
+            return clock.Seconds >= 75;
+        }, () => false, () => clock.Seconds is >= 40 and < 55, () => waits++, clock.Delay, () => clock.Now, CancellationToken.None);
+
+        Assert.Equal(StorageSettingOutcome.Applied, outcome);
+        Assert.True(tries[^1] >= 75, $"applied at {tries[^1]} s");
+        Assert.True(tries[^1] < 75 + StorageSettingRetry.IdleRetry.TotalSeconds + 1, $"applied at {tries[^1]} s");
+        // Once a second in the first window.
+        Assert.Equal(Enumerable.Range(0, 30).Select(second => (double)second), tries.Where(at => at < 30));
+        var later = tries.Where(at => at >= 30).ToList();
+        // After it: never while foreground work is active, and never sooner than the idle retry interval.
+        Assert.DoesNotContain(later, at => at is >= 40 and < 55);
+        Assert.All(later.Zip(later.Skip(1)), pair => Assert.True(pair.Second - pair.First >= StorageSettingRetry.IdleRetry.TotalSeconds, $"{pair.First} then {pair.Second}"));
+        Assert.True(later.Count >= 3);
+        Assert.True(waits > 0);
+    }
+
+    [Fact]
+    public void TheLatestChoiceStaysPendingPastTheFirstWindowUntilItIsApplied()
+    {
+        // r6 r3: through the latest-choice runner, as StorageLocationRun uses it. A choice still waiting after 30 s is not
+        // counted as handled: the runner keeps it until the lock frees, and the folders end in the latest choice.
+        var clock = new FakeClock();
+        bool? folders = null;
+        var lockFree = false;
+        var stillPendingAfterWindow = false;
+        using var stopping = new CancellationTokenSource();
+        StorageLatestChoice<bool>? choice = null;
+        clock.AtEachStep = () =>
+        {
+            if (clock.Seconds == 45)
+                stillPendingAfterWindow = choice!.Running is { IsCompleted: false };
+            if (clock.Seconds == 90)
+                lockFree = true;
+        };
+        choice = new StorageLatestChoice<bool>((value, superseded, token) => StorageSettingRetry.RunAsync(() =>
+        {
+            if (!lockFree)
+                return false;
+            folders = value;
+            return true;
+        }, superseded, () => false, () => { }, clock.Delay, () => clock.Now, token), stopping.Token);
+
+        Assert.True(choice.Set(true));
+        Assert.True(SpinWait.SpinUntil(() => folders is not null && choice!.Running is null, TimeSpan.FromSeconds(5)));
+        Assert.True(stillPendingAfterWindow);
+        Assert.True(clock.Seconds >= 90);
+        Assert.True(folders);
+        Assert.Null(choice.Running);
+    }
+
+    [Fact]
+    public async Task APendingChoiceEndsOnlyWhenSupersededOrAtUnload()
+    {
+        // Superseded after the first window: it ends within one step and is never applied.
+        var clock = new FakeClock();
+        var outcome = await StorageSettingRetry.RunAsync(() => false, () => clock.Seconds >= 50, () => false, () => { }, clock.Delay, () => clock.Now,
+            CancellationToken.None);
+        Assert.Equal(StorageSettingOutcome.Superseded, outcome);
+        Assert.Equal(50, clock.Seconds);
+
+        // Unload after the first window: it ends at once, unapplied.
+        clock = new FakeClock();
+        using var stopping = new CancellationTokenSource();
+        clock.AtEachStep = () =>
+        {
+            if (clock.Seconds == 120)
+                stopping.Cancel();
+        };
+        outcome = await StorageSettingRetry.RunAsync(() => false, () => false, () => false, () => { }, clock.Delay, () => clock.Now, stopping.Token);
+        Assert.Equal(StorageSettingOutcome.Stopped, outcome);
+        Assert.Equal(120, clock.Seconds);
+    }
+
     // ---------- unload: holds kept until work has exited ----------
 
     [Fact]

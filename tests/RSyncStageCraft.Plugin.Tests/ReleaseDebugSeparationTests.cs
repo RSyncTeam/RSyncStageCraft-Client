@@ -1555,6 +1555,13 @@ public sealed class ReleaseDebugSeparationTests
         // Setting changes run only through the latest-choice runner (its own tests cover the ordering): ApplyCompressionNow starts no task itself.
         Assert.DoesNotContain(Plugin.CalledBy(caller => caller.Type.StartsWith(run, StringComparison.Ordinal) && caller.Name.Contains("ApplyCompressionNow", StringComparison.Ordinal)),
             target => target.Type == "System.Threading.Tasks.Task" && target.Name == "Run");
+        // r6 r3 (Codex's review of f38b8dc): a change left waiting for the record lock stays pending through StorageSettingRetry
+        // (its own tests cover the first window, the idle retries, a newer choice and unload), called only from ApplySettingAsync.
+        var retries = Plugin.ReferenceCallers(target =>
+            target.Type == "RSyncStageCraft.Core.Storage.StorageSettingRetry" && target.Name == "RunAsync").Distinct().ToArray();
+        Assert.NotEmpty(retries);
+        Assert.All(retries, caller => Assert.True(caller.Type.StartsWith(run, StringComparison.Ordinal) &&
+            (caller.Type.Contains("ApplySettingAsync", StringComparison.Ordinal) || caller.Name.Contains("ApplySettingAsync", StringComparison.Ordinal)), caller.ToString()));
     }
 
     [Theory]
