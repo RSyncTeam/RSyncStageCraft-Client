@@ -23,6 +23,13 @@ public interface IStorageSlots
 
     /// <summary>True when any slot other than <paramref name="ownSlot"/> is held now, by any handle, this process included. Unreadable counts as true.</summary>
     bool OtherSlotsInUse(int ownSlot);
+
+    /// <summary>
+    /// r6 r4: false where byte-range locks are not available (see
+    /// <see cref="FileStorageSlots"/>). A starting load then fails closed at
+    /// once with <see cref="StorageSlotUse.Unsupported"/>.
+    /// </summary>
+    bool LockingSupported => true;
 }
 
 /// <summary>
@@ -33,6 +40,15 @@ public interface IStorageSlots
 /// Windows releases a process's byte-range locks when its handles close or
 /// it ends. A slot handle kept with retained files keeps its slot until the
 /// game exits.
+/// <para>
+/// r6 r4 (run 47469461065, CA1416): <see cref="FileStream.Lock"/> and
+/// <see cref="FileStream.Unlock"/> are not supported on every platform. The
+/// byte-range locks are used on Windows only, behind an operating-system
+/// check. Anywhere else this class refuses safely: no slot and no
+/// maintenance byte is ever taken, other slots always count as in use, and
+/// the lock file is not even opened, so a load fails closed and no stored
+/// file is touched.
+/// </para>
 /// </summary>
 public sealed class FileStorageSlots : IStorageSlots
 {
@@ -40,11 +56,28 @@ public sealed class FileStorageSlots : IStorageSlots
     public const int MaintenanceByte = 64;
 
     private readonly StorageLayout layout;
+    private readonly bool lockingAllowed;
 
-    public FileStorageSlots(StorageLayout layout) => this.layout = layout ?? throw new ArgumentNullException(nameof(layout));
+    public FileStorageSlots(StorageLayout layout)
+        : this(layout, lockingAllowed: true)
+    {
+    }
+
+    /// <param name="layout">The settings folder's layout.</param>
+    /// <param name="lockingAllowed">Tests pass false to see the refusal of an unsupported platform on any platform.</param>
+    internal FileStorageSlots(StorageLayout layout, bool lockingAllowed)
+    {
+        this.layout = layout ?? throw new ArgumentNullException(nameof(layout));
+        this.lockingAllowed = lockingAllowed;
+    }
+
+    /// <inheritdoc/>
+    public bool LockingSupported => lockingAllowed && OperatingSystem.IsWindows();
 
     public StorageSlotHold? TryTakeSlot()
     {
+        if (!lockingAllowed || !OperatingSystem.IsWindows())
+            return null;
         var stream = OpenFile();
         if (stream is null)
             return null;
@@ -59,6 +92,8 @@ public sealed class FileStorageSlots : IStorageSlots
 
     public StorageLockHold? TryMaintenance()
     {
+        if (!lockingAllowed || !OperatingSystem.IsWindows())
+            return null;
         var stream = OpenFile();
         if (stream is null)
             return null;
@@ -70,6 +105,9 @@ public sealed class FileStorageSlots : IStorageSlots
 
     public bool OtherSlotsInUse(int ownSlot)
     {
+        // Unsupported counts as in use, like an unreadable lock file.
+        if (!lockingAllowed || !OperatingSystem.IsWindows())
+            return true;
         using var stream = OpenFile();
         if (stream is null)
             return true;
@@ -121,8 +159,11 @@ public sealed class FileStorageSlots : IStorageSlots
         }
     }
 
+    /// <summary>Only ever called after an operating-system check; refuses (false) anywhere but Windows.</summary>
     private static bool TryLock(FileStream stream, long position)
     {
+        if (!OperatingSystem.IsWindows())
+            return false;
         try
         {
             stream.Lock(position, 1);
@@ -179,6 +220,9 @@ public static class StorageSlotUse
 
     public const string MaintenanceBusy = "storage busy: stored-file work in another game process did not pause within 30 s; try again in a moment";
 
+    /// <summary>r6 r4: the refusal where the storage's byte-range locks are not available.</summary>
+    public const string Unsupported = "storage unavailable: its file locks are not supported on this operating system; nothing was changed";
+
     /// <summary>The 250 ms poll and the 30 s bound.</summary>
     public static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(250);
 
@@ -196,6 +240,11 @@ public static class StorageSlotUse
         ArgumentNullException.ThrowIfNull(slots);
         ArgumentNullException.ThrowIfNull(wait);
         ArgumentNullException.ThrowIfNull(utcNow);
+        if (!slots.LockingSupported)
+        {
+            refusal = Unsupported;
+            return null;
+        }
         var deadline = utcNow() + Bound;
         StorageSlotHold? slot;
         while ((slot = slots.TryTakeSlot()) is null)

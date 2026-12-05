@@ -141,6 +141,58 @@ public sealed class StorageR6Tests : IDisposable
     }
 
     [Fact]
+    public void TheSlotFileUsesByteRangeLocksOnWindowsAndRefusesSafelyWhereTheyAreUnsupported()
+    {
+        // r6 r4 (run 47469461065, CA1416): FileStream.Lock and Unlock run on Windows only, behind an operating-system check.
+        var clock = new DateTime(2026, 12, 5, 0, 0, 0, DateTimeKind.Utc);
+        void Wait(TimeSpan span) => clock += span;
+
+        // Unsupported, as on any operating system but Windows: nothing is locked or opened, other slots count as in use,
+        // and a starting load fails closed at once, without polling.
+        var refused = new FileStorageSlots(layout, lockingAllowed: false);
+        Assert.False(refused.LockingSupported);
+        Assert.Null(refused.TryTakeSlot());
+        Assert.Null(refused.TryMaintenance());
+        Assert.True(refused.OtherSlotsInUse(0));
+        var before = clock;
+        Assert.Null(StorageSlotUse.Begin(refused, Wait, () => clock, out var refusal));
+        Assert.Equal(StorageSlotUse.Unsupported, refusal);
+        Assert.Equal(before, clock);
+        Assert.False(File.Exists(layout.SlotsPath));
+
+        var real = new FileStorageSlots(layout);
+        var other = new FileStorageSlots(layout);
+        if (!OperatingSystem.IsWindows())
+        {
+            // The same refusal from the public constructor, so this test never passes vacuously elsewhere.
+            Assert.False(real.LockingSupported);
+            Assert.Null(real.TryTakeSlot());
+            Assert.True(real.OtherSlotsInUse(0));
+            return;
+        }
+
+        // Windows: real byte-range locks, one handle per hold.
+        Assert.True(real.LockingSupported);
+        using var first = StorageSlotUse.Begin(real, Wait, () => clock, out refusal);
+        Assert.NotNull(first);
+        Assert.Null(refusal);
+        Assert.Equal(0, first!.Slot);
+        var second = other.TryTakeSlot();
+        Assert.NotNull(second);
+        Assert.Equal(1, second!.Slot);
+        Assert.True(real.OtherSlotsInUse(first.Slot));
+        using (var maintenance = other.TryMaintenance())
+        {
+            Assert.NotNull(maintenance);
+            Assert.Null(real.TryMaintenance());
+        }
+        second.Dispose();
+        Assert.False(real.OtherSlotsInUse(first.Slot));
+        using var again = real.TryMaintenance();
+        Assert.NotNull(again);
+    }
+
+    [Fact]
     public void TheWorkerPausesWhileAnotherSlotIsHeldOrTheMaintenanceByteIsTaken()
     {
         var files = Prepare(2);
@@ -1056,7 +1108,7 @@ public sealed class StorageR6Tests : IDisposable
 
         public int SlotsReleased { get; private set; }
 
-        public StorageSlotHold? TryTakeSlot() => Full ? null : new Slot(this);
+        public StorageSlotHold? TryTakeSlot() => Full ? null : new FakeSlotHold(this);
 
         public StorageLockHold? TryMaintenance()
         {
@@ -1069,7 +1121,8 @@ public sealed class StorageR6Tests : IDisposable
 
         public bool OtherSlotsInUse(int ownSlot) => OthersInUse;
 
-        private sealed class Slot(FakeSlots owner) : StorageSlotHold
+        // r6 r4 (run 47469461065, CS0542): named FakeSlotHold, so it no longer shares its name with the Slot property it overrides.
+        private sealed class FakeSlotHold(FakeSlots owner) : StorageSlotHold
         {
             public override int Slot => 0;
 
