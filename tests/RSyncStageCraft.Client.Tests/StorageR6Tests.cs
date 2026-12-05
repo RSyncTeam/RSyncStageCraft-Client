@@ -361,20 +361,38 @@ public sealed class StorageR6Tests : IDisposable
         Assert.Null(State().Stop);
     }
 
-    [Fact]
-    public void ARecoveryWhoseFileCannotBeOpenedWaitsInsteadOfRetryingAtOnce()
+    [Theory]
+    [InlineData(false, CompressionOpen.Busy)]
+    [InlineData(false, CompressionOpen.Failed)]
+    [InlineData(true, CompressionOpen.Busy)]
+    [InlineData(true, CompressionOpen.Failed)]
+    public void ARecoveryWhoseFileCannotBeOpenedWaitsAndKeepsItsNeedForAHash(bool interrupted, CompressionOpen refused)
     {
         var files = Prepare(1);
         var target = Path.GetFileName(files[0]);
-        var crashing = Worker();
-        crashing.Checkpoint = (point, hash) =>
+        if (interrupted)
         {
-            if (point == "set" && hash == target)
-                throw new Crash();
-        };
-        Assert.Throws<Crash>(() => Drain(crashing));
+            // Row 1: a crash after the change began leaves the entry open (not yet marked as needing a hash).
+            var crashing = Worker();
+            crashing.Checkpoint = (point, hash) =>
+            {
+                if (point == "set" && hash == target)
+                    throw new Crash();
+            };
+            Assert.Throws<Crash>(() => Drain(crashing));
+            Assert.True(State().Entry(target)!.Open);
+        }
+        else
+        {
+            // Row 3a: an orderly end after the change began: the entry needs a hash.
+            compression.SetResult = path => path == files[0] ? CompressionCall.DiskFull : CompressionCall.Done;
+            Drain(Worker());
+            compression.SetResult = _ => CompressionCall.Done;
+            Assert.True(State().Entry(target)!.NeedsHash);
+        }
 
-        // Something else (antivirus, a backup tool) holds the file with no sharing.
+        // Something else (antivirus, a backup tool) keeps the file from being opened.
+        compression.OpenOverride = path => path == files[0] ? refused : null;
         var begun = 0;
         var worker = Worker();
         worker.Checkpoint = (point, hash) =>
@@ -382,14 +400,25 @@ public sealed class StorageR6Tests : IDisposable
             if (point == "begun" && hash == target)
                 begun++;
         };
-        using (new FileStream(files[0], FileMode.Open, FileAccess.Read, FileShare.None))
-        {
-            for (var step = 0; step < 50; step++)
-                worker.Step();
-        }
-        // One attempt, then the busy wait: no loop of record writes, and the count is unchanged.
+        var waits = new List<TimeSpan>();
+        for (var step = 0; step < 50; step++)
+            waits.Add(worker.Step());
+
+        // One attempt, then the busy wait: no loop of record writes, and the round never takes the file meanwhile.
         Assert.Equal(1, begun);
-        Assert.Equal(1, State().Entry(target)!.Interrupted);
+        Assert.Equal(0, waits.Skip(1).Count(wait => wait == TimeSpan.Zero));
+        var entry = State().Entry(target)!;
+        Assert.False(entry.Open);
+        // The file may have changed: it still needs its hash, so it is never treated as complete without one (row 11).
+        Assert.True(entry.NeedsHash);
+
+        // Once it can be opened (a later idle moment, a new worker), it is hashed first, then completed.
+        compression.OpenOverride = _ => null;
+        compression.Log.Clear();
+        Drain(Worker());
+        Assert.Null(State().Entry(target));
+        var read = compression.Log.FindIndex(line => line == "read " + files[0]);
+        Assert.True(read >= 0);
     }
 
     [Fact]
@@ -987,6 +1016,9 @@ public sealed class StorageR6Tests : IDisposable
 
         public Func<string, CompressionCall> SetResult { get; set; } = _ => CompressionCall.Done;
 
+        /// <summary>A forced result for opening a path (null: open it for real).</summary>
+        public Func<string, CompressionOpen?> OpenOverride { get; set; } = _ => null;
+
         public string? VolumeRefusal(string folder) => null;
 
         public bool? IsFolderCompressed(string folder) => Directory.Exists(folder) ? Compressed.Contains(folder) : null;
@@ -1004,6 +1036,8 @@ public sealed class StorageR6Tests : IDisposable
         public CompressionOpen Open(string path, bool write, out ICompressionFile? file)
         {
             file = null;
+            if (OpenOverride(path) is { } forced)
+                return forced;
             FileStream stream;
             try
             {

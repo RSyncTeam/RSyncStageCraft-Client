@@ -73,6 +73,7 @@ public sealed class StorageBackgroundWorker
     private readonly string workerId = StorageFiles.NewId();
     private readonly Dictionary<string, DateTime> busyUntil = new(StringComparer.Ordinal);
     private readonly List<Func<StorageLocationState, StorageLocationState?>> unwritten = [];
+    private volatile string? dropped;
     private Round? round;
     private CheckRound? check;
     private int started;
@@ -81,7 +82,7 @@ public sealed class StorageBackgroundWorker
     public StorageBackgroundWorker(StorageWorkerContext context) => this.context = context ?? throw new ArgumentNullException(nameof(context));
 
     /// <summary>The status line, for Settings, Storage. Names no path.</summary>
-    public string? Progress => progress;
+    public string? Progress => dropped is { } kept && progress != kept ? progress + " " + kept : progress;
 
     /// <summary>Test seam: called with a point name and the file's hash at each step of a file; a throw stops the worker there, as a crash would.</summary>
     internal Action<string, string>? Checkpoint { get; set; }
@@ -237,7 +238,8 @@ public sealed class StorageBackgroundWorker
             {
                 RaiseStop(StorageStopKind.Listing, null, false,
                     $"STOP: the stored files could not be listed ({exception.GetType().Name}). Nothing was changed. Run \"Check stored files\" once the folders are readable.");
-                return TimeSpan.Zero;
+                // Never listed again at once (also when the STOP itself could not be recorded).
+                return BlockedPoll;
             }
             round = new Round(wanted, files);
         }
@@ -395,11 +397,13 @@ public sealed class StorageBackgroundWorker
         StorageFileEntry? begun = null;
         var stopped = false;
         var gone = false;
+        var wasOpen = false;
         var refusal = Change(state =>
         {
             if (state.Stop is not null)
                 return null;
             var entry = state.Entry(hash, store);
+            wasOpen = entry is { Open: true };
             var interrupted = entry is { Open: true } ? entry.Interrupted + 1 : entry?.Interrupted ?? 0;
             var operation = wanted != StorageFileOperation.None ? wanted : entry?.Operation ?? StorageFileOperation.None;
             begun = new StorageFileEntry(hash, operation, true, entry?.NeedsHash ?? false, Math.Min(interrupted, InterruptLimit), store);
@@ -450,7 +454,8 @@ public sealed class StorageBackgroundWorker
         if (state0 != CompressionOpen.Opened || handle is null)
         {
             handle?.Dispose();
-            EndOrderly(hash, store, needsHash: begun.NeedsHash);
+            // An interrupted attempt's file may have changed: it still needs its hash before anything else (row 11), never "complete".
+            EndOrderly(hash, store, needsHash: begun.NeedsHash || wasOpen);
             if (state0 == CompressionOpen.Busy)
                 return Busy(hash, counting);
             // A recovery whose file could not be opened is tried again after the busy wait, never at once (no loop of record writes).
@@ -752,7 +757,7 @@ public sealed class StorageBackgroundWorker
         if (Retryable(failure))
             unwritten.Add(change);
         else
-            progress = "Stored-file work could not record an outcome: " + failure + ".";
+            Dropped(failure);
     }
 
     /// <summary>Writes the outcomes kept by <see cref="Record"/>, oldest first. Null when none remains.</summary>
@@ -765,15 +770,27 @@ public sealed class StorageBackgroundWorker
                 if (Retryable(failure))
                     return failure;
                 // Dropped, as in Record: it would never be written.
-                progress = "Stored-file work could not record an outcome: " + failure + ".";
+                Dropped(failure);
             }
             unwritten.RemoveAt(0);
         }
         return null;
     }
 
-    private static bool Retryable(string failure) =>
-        failure != StorageCompressionStates.TooMany && failure != StorageCompressionStates.Unreadable;
+    /// <summary>
+    /// Only a refusal by the record's bounds is permanent. An unreadable record
+    /// may be a passing sharing violation (antivirus, a backup, the indexer),
+    /// so that outcome is kept and written later; a record that stays
+    /// unreadable pauses all work anyway.
+    /// </summary>
+    private static bool Retryable(string failure) => failure != StorageCompressionStates.TooMany;
+
+    /// <summary>A dropped outcome stays shown with the status line for the rest of this load.</summary>
+    private void Dropped(string failure)
+    {
+        dropped = "An outcome could not be recorded: " + failure + "; the file's entry was left as it was, so its next attempt checks it first.";
+        progress = dropped;
+    }
 
     private string Status(StorageFileOperation wanted, Round current, StorageLocationState location)
     {
