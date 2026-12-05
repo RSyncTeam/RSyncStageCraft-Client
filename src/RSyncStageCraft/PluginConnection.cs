@@ -7,6 +7,7 @@ using RSyncStageCraft.Core.Appearance;
 using RSyncStageCraft.Core.Authentication;
 using RSyncStageCraft.Core.Connection;
 using RSyncStageCraft.Core.Dependencies;
+using RSyncStageCraft.Core.Diagnostics;
 using RSyncStageCraft.Core.Furniture;
 using RSyncStageCraft.Core.Lights;
 using RSyncStageCraft.Core.Location;
@@ -202,10 +203,14 @@ internal sealed class PluginConnection
             if (session is null)
                 log($"RSC appearances are unavailable: {sessionRefusal}.");
             else
+            {
                 // S2: the folder attribute, after the cache's constructor created its folders and before any RSC write.
                 // r1: with the setting on, this also creates the saved-look store's blobs folder before the store is made,
                 // so a fresh install's first saves are compressed at this load.
                 Storage.ApplyFolderCompression(Configuration.CompressNewFiles);
+                // Then, on a managed root, the store is made and its own leftover temporary names removed (as before r6).
+                Storage.PrepareStoreAtLoad(session);
+            }
         }
         else
         {
@@ -598,24 +603,29 @@ internal sealed class PluginConnection
             Gizmo.Cancel("The gizmo hit an error; the move was discarded.");
         }
         PruneUnsupportedReports();
+        // Release logging: each of these checks runs every update, so an error is logged when it first happens, a repeat of it
+        // is not, and each check logs at most RepeatedLogLimit.DefaultCap lines per load (RepeatedLogLimit). The calls stay in
+        // this method itself (the release checks name it as their caller).
         try
         {
             // Per-frame drawing steps and loop checks for RSC's own puppets.
             Objects.Actors?.Tick();
+            actorControlsLog.Clear();
         }
         catch (Exception exception)
         {
-            log($"RSC actor controls error ({exception.GetType().Name}).");
+            Failed(actorControlsLog, "RSC actor controls error", exception);
         }
         ReportAbandonedActors();
         try
         {
             // Protocol 7: the shared human host converges on the desired shared humans (Release: reports each once as not drawn).
             humanHost.Tick(Runtime.HumanActors.Read());
+            sharedHostLog.Clear();
         }
         catch (Exception exception)
         {
-            log($"RSC shared human host error ({exception.GetType().Name}).");
+            Failed(sharedHostLog, "RSC shared human host error", exception);
         }
         try
         {
@@ -626,35 +636,46 @@ internal sealed class PluginConnection
             humanPlaces = places;
             if (freed)
                 Objects.Actors?.OtherActorReleased();
+            placeCheckLog.Clear();
         }
         catch (Exception exception)
         {
-            log($"RSC shared human place check error ({exception.GetType().Name}).");
+            Failed(placeCheckLog, "RSC shared human place check error", exception);
         }
         try
         {
             hv5?.Tick();
+            hv5TickLog.Clear();
         }
         catch (Exception exception)
         {
-            log($"RSC HV-5 tick error ({exception.GetType().Name}).");
+            Failed(hv5TickLog, "RSC HV-5 tick error", exception);
         }
         try
         {
             // Live data root: old sessions that nothing uses or holds any more are disposed.
             Storage.Sweep();
+            sweepLog.Clear();
         }
         catch (Exception exception)
         {
-            // Release logging: this runs every update, so a repeated error is logged once per exception type, never per frame.
-            var type = exception.GetType().Name;
-            if (!string.Equals(Interlocked.Exchange(ref sweepErrorLogged, type), type, StringComparison.Ordinal))
-                log($"RSC storage session check error ({type}); it is not logged again while it repeats.");
+            Failed(sweepLog, "RSC storage session check error", exception);
         }
     }
 
-    // The exception type of the last session check error logged (null: none).
-    private string? sweepErrorLogged;
+    // One limit per per-update check (Release logging).
+    private readonly RepeatedLogLimit actorControlsLog = new();
+    private readonly RepeatedLogLimit sharedHostLog = new();
+    private readonly RepeatedLogLimit placeCheckLog = new();
+    private readonly RepeatedLogLimit hv5TickLog = new();
+    private readonly RepeatedLogLimit sweepLog = new();
+
+    /// <summary>A per-update check failed: logged by type (never its message, which may name a path) within its limit.</summary>
+    private void Failed(RepeatedLogLimit limit, string what, Exception exception)
+    {
+        if (limit.Line($"{what} ({exception.GetType().Name}).") is { } line)
+            log(line);
+    }
 
     /// <summary>The last GPose/cutscene observation (game thread), shown in the Actors window.</summary>
     internal ActorSuppression CurrentSuppression { get; private set; } = ActorSuppression.None;

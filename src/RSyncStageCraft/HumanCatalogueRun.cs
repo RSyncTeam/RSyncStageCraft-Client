@@ -100,6 +100,11 @@ internal sealed class HumanCatalogueRun
     private string? pending;
     // T-1: the UI's save ticket for the pending step (0 when it is not a save the UI started).
     private long pendingTicket;
+    // Live data root (review of 05f9fe1): the pending step is the UI's automatic list after Scan/Refresh or a data root
+    // change; its refusals are neither logged nor reported (it is asked again later), and its run is followed.
+    private bool pendingQuiet;
+    private Task? quietList;
+    private int listsDone;
     private Task? running;
     private volatile bool shutDown;
 
@@ -257,16 +262,19 @@ internal sealed class HumanCatalogueRun
         string? step;
         bool stepRunning;
         long ticket;
+        bool quiet;
         lock (gate)
         {
             step = pending;
             pending = null;
             ticket = pendingTicket;
             pendingTicket = 0;
+            quiet = pendingQuiet;
+            pendingQuiet = false;
             stepRunning = running is { IsCompleted: false };
         }
         if (step is not null)
-            Run(step, stepRunning, ticket);
+            Run(step, stepRunning, ticket, quiet);
 #if RSC_DEVELOPMENT
         // The catalogue's hold on the local saved-look gate ends once no step is queued or running.
         if (admission is not null)
@@ -290,10 +298,13 @@ internal sealed class HumanCatalogueRun
     /// refusal of a save the UI started (<paramref name="ticket"/> not 0) is
     /// also reported as that save's outcome.
     /// </summary>
-    private void Run(string chosen, bool stepRunning, long ticket)
+    private void Run(string chosen, bool stepRunning, long ticket, bool quiet = false)
     {
         void Refused(string line)
         {
+            // The automatic list's refusal is silent: it is asked again later (RequestQuietList).
+            if (quiet)
+                return;
             log(line);
             Debug.SaveEnded(ticket, false, null, line);
         }
@@ -353,12 +364,56 @@ internal sealed class HumanCatalogueRun
 #endif
         var token = stopping.Token;
         var refusable = chosen != "list" && !renaming;
-        var task = chosen == "list" ? Task.Run(() => InSessionAsync(false, Refused, () => { List(); return Task.CompletedTask; }, token), token)
+        var task = chosen == "list" ? Task.Run(() => InSessionAsync(false, Refused, () =>
+            {
+                List();
+                Interlocked.Increment(ref listsDone);
+                return Task.CompletedTask;
+            }, token), token)
             : renaming || HumanCatalogueManageCommand.TryParseDelete(chosen, out _, out _)
                 ? Task.Run(() => InSessionAsync(refusable, Refused, () => ManageAsync(chosen, token), token), token)
             : Task.Run(() => InSessionAsync(true, Refused, () => CaptureAsync(chosen, ticket, token), token), token);
         lock (gate)
+        {
             running = task;
+            if (quiet)
+                quietList = task;
+        }
+    }
+
+    /// <summary>How many list steps have read the saved looks (any list step, the UI's or the automatic one).</summary>
+    internal int ListsDone => Volatile.Read(ref listsDone);
+
+    /// <summary>True while the automatic list is queued or running.</summary>
+    internal bool QuietListOutstanding
+    {
+        get
+        {
+            lock (gate)
+                return pendingQuiet || quietList is { IsCompleted: false };
+        }
+    }
+
+    /// <summary>
+    /// Live data root (design r6, section 3; review of 05f9fe1): the list
+    /// step, queued only when nothing else is queued or running, and refused
+    /// silently (no log line, no reported problem) wherever the list would be
+    /// refused. The caller sees whether it ran through <see cref="ListsDone"/>
+    /// and asks again once <see cref="QuietListOutstanding"/> is false.
+    /// </summary>
+    internal bool RequestQuietList()
+    {
+        if (shutDown)
+            return false;
+        lock (gate)
+        {
+            if (pending is not null || running is { IsCompleted: false })
+                return false;
+            pending = "list";
+            pendingTicket = 0;
+            pendingQuiet = true;
+            return true;
+        }
     }
 
     /// <summary>
@@ -430,7 +485,7 @@ internal sealed class HumanCatalogueRun
             {
                 var left = Remaining();
                 if (!task.IsCompleted && (left <= TimeSpan.Zero || !task.Wait(left)))
-                    log("RSC HV-5 unload did not finish its step within the 5 s bound; a leftover temporary file is removed at the next start.");
+                    log("RSC HV-5 unload did not finish its step within the 5 s bound; a leftover temporary file is removed at the next start on a managed data root, or by \"Remove leftover temporary files\".");
             }
             catch (AggregateException)
             {

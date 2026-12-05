@@ -171,7 +171,8 @@ public sealed class StorageSessionTests : IDisposable
         Assert.Equal(new[] { old }, source.Draining);
 
         // The old session's store, made only now, removes nothing.
-        var leftover = Path.Combine(old.CatalogueRoot, "blobs", "late" + HumanCatalogueStore.TemporaryExtension);
+        var leftover = Path.Combine(old.CatalogueRoot, "blobs",
+            new string('f', 64) + "." + Guid.NewGuid().ToString("N") + HumanCatalogueStore.TemporaryExtension);
         Directory.CreateDirectory(Path.GetDirectoryName(leftover)!);
         await File.WriteAllBytesAsync(leftover, [1]);
         _ = old.Store();

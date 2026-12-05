@@ -1509,9 +1509,43 @@ public sealed class ReleaseDebugSeparationTests
         var calls = Plugin.Sequence(new MethodName(machine, "MoveNext")).ToList();
         var publish = calls.FindIndex(call => call.Type == starts && call.Name == "Publish");
         var handOff = calls.FindIndex(call => call.Type == run && call.Name == "HandOffWorkerAsync");
+        var makeCurrent = calls.FindIndex(call => call.Type == "RSyncStageCraft.Core.Storage.StorageSessionSource" && call.Name == "MakeCurrent");
         Assert.True(publish >= 0, "the switch never publishes its session");
         Assert.True(handOff >= 0, "the switch never hands the worker off");
+        Assert.True(makeCurrent >= 0, "the switch never makes its session current");
         Assert.True(publish < handOff, "the switch publishes its session after its worker handoff");
+        Assert.True(publish < makeCurrent, "the switch publishes its session after making it current");
+        // Under the gate: the nearest monitor call before the publication enters it.
+        var monitor = calls.FindLastIndex(publish, call => call.Type == "System.Threading.Monitor");
+        Assert.True(monitor >= 0 && calls[monitor].Name == "Enter", "the switch publishes its session outside the gate");
+
+        // Review of 05f9fe1: the handoff leaves the current session's worker running when a deferred start admitted it.
+        var handOffMachine = Plugin.TypeNames.Single(name => name.StartsWith(run, StringComparison.Ordinal) &&
+            name.Contains("<HandOffWorkerAsync>", StringComparison.Ordinal));
+        Assert.Contains(Plugin.Sequence(new MethodName(handOffMachine, "MoveNext")), call => call.Type == starts && call.Name == "NeedsHandOff");
+    }
+
+    [Fact]
+    public void TheStoreIsPreparedAtLoadOnlyAfterFolderCompressionAndTheAutomaticListIsQuiet()
+    {
+        // Review of 05f9fe1: the load's store (and its own-name clean-up) comes after folder compression, which creates the
+        // store's blobs folder and decides its owner; ComposeAtLoad no longer makes the store.
+        const string connection = "RSyncStageCraft.PluginConnection";
+        const string run = "RSyncStageCraft.StorageLocationRun";
+        var load = Plugin.Sequence(new MethodName(connection, ".ctor")).ToList();
+        var compression = load.FindIndex(call => call.Type == run && call.Name == "ApplyFolderCompression");
+        var prepare = load.FindIndex(call => call.Type == run && call.Name == "PrepareStoreAtLoad");
+        Assert.True(compression >= 0 && prepare > compression, "the store is prepared before folder compression at load");
+        Assert.DoesNotContain(Plugin.Sequence(new MethodName(run, "ComposeAtLoad")),
+            call => call.Name is "PrepareStoreAtLoad" or "Store");
+
+        // The automatic list after Scan/Refresh or a switch: a quiet request, followed through ListsDone; its refusals log nothing.
+        const string controls = "RSyncStageCraft.Ui.HumanLookControls";
+        var upload = Plugin.Sequence(new MethodName(controls, "DrawUpload")).ToList();
+        Assert.Contains(upload, call => call.Type == Hv5RunType && call.Name == "RequestQuietList");
+        Assert.Contains(upload, call => call.Type == Hv5RunType && call.Name == "get_ListsDone");
+        Assert.DoesNotContain(Plugin.Sequence(new MethodName(Hv5RunType, "RequestQuietList")),
+            call => call.Name is "Invoke" or "SaveEnded");
     }
 
     [Fact]

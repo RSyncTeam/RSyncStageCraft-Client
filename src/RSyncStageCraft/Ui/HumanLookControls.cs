@@ -47,7 +47,11 @@ internal sealed class HumanLookControls
     private string selectedId = string.Empty;
     private string savedSearch = string.Empty;
     // The storage run's list generation last acted on (0: nothing asked yet).
+    // Live data root: the list generation the shown list answers, and the automatic list asked for (its generation and
+    // ListsDone when asked), retried at most once a second while refused.
     private int listSeen;
+    private (int Generation, int Done)? listAsked;
+    private long nextListTry;
     // T-1: the save this UI's popup started (0: none), that save's refusal shown in the popup, the last save's
     // result line (kept visible after the popup closes), and a request to close the popup on this frame.
     private long saveTicket;
@@ -307,11 +311,24 @@ internal sealed class HumanLookControls
             if (ImGui.Button("Load saved looks")) run.RequestStep("list");
         }
         // Live data root (design r6, section 3; Codex's review of 57aab98): after Scan/Refresh or a data root change the list
-        // is read again, once, through the same queued step, as soon as nothing else is pending.
+        // is read again through the same step, as soon as nothing else is queued or running. Review of 05f9fe1: marked as
+        // done only once a list step has actually read the looks; refused (GPose, a loading screen, another step), it is
+        // asked again silently, at most once a second, with nothing logged or shown.
         var listGeneration = connection.Storage.ListGeneration;
-        // Marked as done only once the step was queued: a refused request is asked again on a later frame.
-        if (listGeneration != listSeen && !view.ActionPending && run.RequestStep("list"))
-            listSeen = listGeneration;
+        if (listGeneration != listSeen && !run.QuietListOutstanding)
+        {
+            if (listAsked is { } asked && run.ListsDone != asked.Done)
+            {
+                listSeen = asked.Generation;
+                listAsked = null;
+            }
+            else if (Environment.TickCount64 >= nextListTry)
+            {
+                nextListTry = Environment.TickCount64 + 1_000;
+                var done = run.ListsDone;
+                listAsked = run.RequestQuietList() ? (listGeneration, done) : null;
+            }
+        }
         ImGui.SameLine();
         ImGui.SetNextItemWidth(240);
         ImGui.InputTextWithHint("##saved-search", "Search saved looks by name", ref savedSearch, 64);

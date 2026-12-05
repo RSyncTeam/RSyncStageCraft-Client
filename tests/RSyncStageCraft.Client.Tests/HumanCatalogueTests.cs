@@ -372,14 +372,18 @@ public sealed class HumanCatalogueTests : IDisposable
     {
         Directory.CreateDirectory(Path.Combine(catalogue, "blobs"));
         Directory.CreateDirectory(Path.Combine(catalogue, "entries"));
-        var leftover = Path.Combine(catalogue, "blobs", "x.tmp");
+        // A name the store makes (a blob's hash and a GUID). A foreign .tmp is kept (Codex's review of 30583d4: own names only).
+        var leftover = Path.Combine(catalogue, "blobs", new string('b', 64) + "." + Guid.NewGuid().ToString("N") + ".tmp");
+        var foreign = Path.Combine(catalogue, "blobs", "x.tmp");
         var kept = Path.Combine(catalogue, "blobs", new string('a', 64) + ".blob");
         File.WriteAllBytes(leftover, [1]);
+        File.WriteAllBytes(foreign, [1]);
         File.WriteAllBytes(kept, [1]);
 
         _ = new HumanCatalogueStore(catalogue);
 
         Assert.False(File.Exists(leftover));
+        Assert.True(File.Exists(foreign));
         Assert.True(File.Exists(kept));
     }
 

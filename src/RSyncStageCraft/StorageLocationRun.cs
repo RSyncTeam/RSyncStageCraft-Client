@@ -326,24 +326,33 @@ internal sealed class StorageLocationRun
             HumanCatalogueRetentionMarker.IsSet(process, out var markedCount), markedCount);
         var session = new StorageSession(commit, catalogueRoot, mode, Startup.RootOwned, cache, factory(cache), refusals,
             Interlocked.Exchange(ref loadRootHold, null));
-        if (mode == StorageRootMode.Managed)
-        {
-            // The store is made now, at load, as before r6: its clean-up of leftover temporary files (only RSC's own names) runs
-            // here, never later at an operation's first use of the store.
-            try
-            {
-                _ = session.PrepareStoreAtLoad();
-            }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-            {
-                // Reported at the store's first use, as before.
-                log($"RSC storage: the saved-looks folder could not be prepared at load ({exception.GetType().Name}).");
-            }
-        }
         Sessions.MakeCurrent(session);
         lock (gate)
             starts.Publish(session);
         return session;
+    }
+
+    /// <summary>
+    /// At load, after folder compression was applied (so the store's blobs
+    /// folder is created by that step, with its owner decided, never first by
+    /// the store): a managed session's store is made now, as before r6, and
+    /// its leftover temporary files (RSC's own names only) are removed here,
+    /// never later at an operation's first use of the store.
+    /// </summary>
+    internal void PrepareStoreAtLoad(StorageSession session)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        if (session.Mode != StorageRootMode.Managed)
+            return;
+        try
+        {
+            _ = session.PrepareStoreAtLoad();
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // Reported at the store's first use, as before.
+            log($"RSC storage: the saved-looks folder could not be prepared at load ({exception.GetType().Name}).");
+        }
     }
 
     /// <summary>
@@ -669,7 +678,9 @@ internal sealed class StorageLocationRun
         // own Current is not read: its lock is never taken inside the gate.
         lock (gate)
         {
-            if (shutDown || slot is not { } own || ReferenceEquals(backgroundSession, session) || !starts.MayStart(session))
+            // Also refused while another session's worker still runs (it holds the lease): the handoff that cancelled it
+            // starts this one when it has ended.
+            if (shutDown || slot is not { } own || !starts.MayStart(session, backgroundSession, backgroundTask is null or { IsCompleted: true }))
                 return;
             if (!session.Owned)
             {
@@ -1424,7 +1435,8 @@ internal sealed class StorageLocationRun
                 await current.LeaveProspectiveAsync(CancellationToken.None).ConfigureAwait(false);
                 // Folder compression is applied to the new location, from the committed record.
                 if (settingOn is { } on)
-                    ApplyFolderCompression(on());
+                    // Release logging: its notes are logged only where they differ from the ones logged before.
+                    ApplyFolderCompression(on(), logRepeatedNotes: false);
             }
             catch (Exception exception) when (exception is not OutOfMemoryException)
             {
@@ -1469,6 +1481,13 @@ internal sealed class StorageLocationRun
         CancellationTokenSource? oldCancel;
         lock (gate)
         {
+            // Review of 05f9fe1: a deferred start may have admitted the new session's worker after the publication (the earlier
+            // worker had ended). It is the current worker: not cancelled, not started again.
+            if (!StorageWorkerStarts.NeedsHandOff(current, backgroundSession))
+            {
+                entry.Dispose();
+                return;
+            }
             oldTask = backgroundTask;
             oldCancel = backgroundCancel;
         }

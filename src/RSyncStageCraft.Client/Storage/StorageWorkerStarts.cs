@@ -17,12 +17,16 @@ namespace RSyncStageCraft.Core.Storage;
 /// on the worker task still running (A to B, B's start pending, C refused:
 /// B's worker still starts).</item>
 /// <item>Admission (Codex's review of 30583d4): only the published session's
-/// worker may start (<see cref="MayStart"/>). The caller publishes a session
+/// worker may start, and only once no other session's worker runs
+/// (<see cref="MayStart"/>). The caller publishes a session
 /// (<see cref="Publish"/>) and admits a worker under one lock of its own, the
 /// same lock under which a switch's handoff reads the running worker. So a
 /// start delayed past a later publication is refused, and a worker admitted
 /// before it is the one that handoff cancels. A refused start is an obsolete
-/// session's: the published session's start is armed by its own handoff.</item>
+/// session's, or one made while the earlier worker still runs: the published
+/// session's start is armed by its own handoff. A handoff that finds the
+/// published session's worker already running leaves it
+/// (<see cref="NeedsHandOff"/>).</item>
 /// </list>
 /// The start actions run outside this class's lock, and no caller's lock is
 /// taken inside it. Thread safe.
@@ -72,14 +76,36 @@ public sealed class StorageWorkerStarts
 
     /// <summary>
     /// True when <paramref name="session"/>'s worker may start: it is the
-    /// published session and <see cref="Close"/> has not run. Call it under
-    /// the lock that admits workers, and start the worker under that lock.
+    /// published session, <see cref="Close"/> has not run, its worker is not
+    /// already the running one (<paramref name="runningSession"/>), and no
+    /// other session's worker still runs (<paramref name="runningEnded"/>: the
+    /// worker task last started has ended). A start refused for that last
+    /// reason is never the only one: the handoff that cancelled that worker
+    /// arms the published session's start for when it ends. Call it under the
+    /// lock that admits workers, and start the worker under that lock.
     /// </summary>
-    public bool MayStart(object session)
+    public bool MayStart(object session, object? runningSession, bool runningEnded)
     {
         ArgumentNullException.ThrowIfNull(session);
         lock (sync)
-            return !closed && ReferenceEquals(published, session);
+        {
+            if (closed || !ReferenceEquals(published, session) || ReferenceEquals(runningSession, session))
+                return false;
+            return runningSession is null || runningEnded;
+        }
+    }
+
+    /// <summary>
+    /// A switch's handoff to <paramref name="current"/>: false when the
+    /// running worker is already <paramref name="current"/>'s (a deferred start
+    /// admitted it after the publication, once the earlier worker had ended),
+    /// so it is neither cancelled nor started again. Call it under the lock
+    /// that admits workers.
+    /// </summary>
+    public static bool NeedsHandOff(object current, object? runningSession)
+    {
+        ArgumentNullException.ThrowIfNull(current);
+        return !ReferenceEquals(runningSession, current);
     }
 
     /// <summary>
