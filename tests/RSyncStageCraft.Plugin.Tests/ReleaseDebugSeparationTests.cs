@@ -1542,6 +1542,21 @@ public sealed class ReleaseDebugSeparationTests
             Assert.DoesNotContain(text, Plugin.UserStrings);
     }
 
+    [Fact]
+    public void AnUnloadKeepsTheStorageHoldsUntilStoredFileWorkHasExited()
+    {
+        // r6 r2 (Codex's review): the slot, root hold and in-use hold are released only through the deferred release, after the
+        // background worker and any setting change have wholly exited (also after the unload wait timed out).
+        const string run = "RSyncStageCraft.StorageLocationRun";
+        Assert.Equal(new[] { new MethodName(run, "ReleaseInUse") }, Plugin.ReferenceCallers(target =>
+            target.Type == "RSyncStageCraft.Core.Storage.StorageDeferredRelease" && target.Name == "After").Distinct().ToArray());
+        Assert.Equal(new[] { new MethodName(run, "ReleaseInUse") }, Plugin.ReferenceCallers(target =>
+            target.Type == run && target.Name == "ReleaseHolds").Distinct().ToArray());
+        // Setting changes run only through the latest-choice runner (its own tests cover the ordering): ApplyCompressionNow starts no task itself.
+        Assert.DoesNotContain(Plugin.CalledBy(caller => caller.Type.StartsWith(run, StringComparison.Ordinal) && caller.Name.Contains("ApplyCompressionNow", StringComparison.Ordinal)),
+            target => target.Type == "System.Threading.Tasks.Task" && target.Name == "Run");
+    }
+
     [Theory]
     [InlineData("CustomizePlus.Profile.DeleteTemporaryProfileOnCharacter")]
     [InlineData("CustomizePlus.Profile.AddPlayerCharacter")]

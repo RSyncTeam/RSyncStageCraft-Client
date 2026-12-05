@@ -632,6 +632,74 @@ public sealed class StorageR6Tests : IDisposable
         Assert.True(File.Exists(Path.Combine(layout.DefaultCatalogue, StorageLayout.CatalogueIdFile)));
     }
 
+    [Fact]
+    public async Task ARedirectThenAMigrationCopiesFromTheRedirectedRootHoldingItUntilTheMoveEnds()
+    {
+        Prepare(0);
+        var roots = new StorageRootContext(Path.Combine(root, "default-root"), Locks()) { Wait = _ => { }, SharedRetry = TimeSpan.Zero };
+        Load(roots);
+        Assert.Equal(StorageReadStatus.Read, StorageIdentity.Read(layout, out var identity));
+        var installId = identity!.Id;
+        var redirected = Path.Combine(root, "redirected-root");
+        Assert.Null(StorageRedirect.Choose(layout, installId, redirected, Commit().Root, [], () => null, _ => true));
+        Load(roots);
+        var atRedirect = Commit();
+        Assert.True(StorageLayout.SameRoot(redirected, atRedirect.Root));
+
+        // "Copy my saved looks here" from the redirected root to a third root.
+        var target = Path.Combine(root, "migrated-root");
+        Assert.Null(StoragePending.Choose(layout, target, atRedirect.Root, [], () => null, _ => true));
+        var startup = StorageStartupResolver.Resolve(Context(GameA) with { Roots = roots, Slots = slots });
+        Assert.Equal(StorageStartupKind.MoveStarting, startup.Kind);
+        // r6 r2: the source root's hold is handed to the move, not released at the load.
+        Assert.NotNull(startup.RootHold);
+        Assert.Null(roots.Locks.TryRoot(redirected, exclusive: true));
+        var worker = StorageMoveWorker.Begin(layout, startup.Plan!, lease, GameA, "load", out var refusal);
+        Assert.Null(refusal);
+        worker!.Own(startup.Hold!);
+        worker.OwnSourceRoot(startup.RootHold!);
+        worker.Claims = (roots, installId);
+        var (outcome, _) = await worker.RunAsync(CancellationToken.None);
+        Assert.Equal(StorageMoveOutcome.Finished, outcome);
+        // Released when the move has wholly exited.
+        using (var free = roots.Locks.TryRoot(redirected, exclusive: true))
+            Assert.NotNull(free);
+
+        Load(roots);
+        var migrated = Commit();
+        Assert.True(StorageLayout.SameRoot(target, migrated.Root));
+        Assert.Equal(atRedirect.CatalogueId, migrated.CatalogueId);
+        Assert.Equal(StorageReadStatus.Read, StorageRootAccess.ReadOwner(target, out var owner));
+        Assert.Equal(installId, owner);
+        Assert.True(File.Exists(Path.Combine(layout.Catalogue(redirected), StorageLayout.TombstoneFile)));
+    }
+
+    [Fact]
+    public void AnUnusableDataRootCanBeLeftByARedirectChosenWhileTheLoadIsUnavailable()
+    {
+        Prepare(0);
+        var roots = new StorageRootContext(Path.Combine(root, "default-root"), Locks()) { Wait = _ => { }, SharedRetry = TimeSpan.Zero };
+        Load(roots);
+        Assert.Equal(StorageReadStatus.Read, StorageIdentity.Read(layout, out var identity));
+        var lost = Path.Combine(root, "lost-root");
+        Assert.Null(StorageRedirect.Choose(layout, identity!.Id, lost, Commit().Root, [], () => null, _ => true));
+        Load(roots);
+        // Another installation takes the root over.
+        Assert.True(StorageRootAccess.TryReplaceOwner(lost, StorageFiles.NewId()));
+
+        var refused = StorageStartupResolver.Resolve(Context(GameA) with { Roots = roots, Slots = slots });
+        Assert.Equal(StorageStartupKind.Unavailable, refused.Kind);
+        Assert.Equal(StorageRootOffer.TakeOver, refused.RootIssue!.Offer);
+        Assert.Equal(identity.Id, refused.InstallId);
+
+        // "Choose a data root" while unavailable: recorded against the recorded location, committed at the next load before that root is opened.
+        var next = Path.Combine(root, "next-root");
+        Assert.Null(StorageRedirect.Choose(layout, refused.InstallId, next, Commit().Root, [], () => null, _ => true));
+        Load(roots);
+        Assert.True(StorageLayout.SameRoot(next, Commit().Root));
+        Assert.False(File.Exists(Path.Combine(lost, StorageLayout.CatalogueFolder, StorageLayout.TombstoneFile)));
+    }
+
     // ---------- 256 MiB (r6) ----------
 
     [Fact]
