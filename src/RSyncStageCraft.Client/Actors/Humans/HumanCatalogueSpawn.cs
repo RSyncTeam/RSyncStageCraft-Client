@@ -443,6 +443,9 @@ public sealed class HumanCatalogueHoldSet
     /// <summary>C20 r1, under the coordinator's lock: the pipeline left the host (<see cref="HumanRetentionCoordinator.Retire"/>); no later take.</summary>
     internal bool RetiredUnsafe { get; set; }
 
+    /// <summary>Live data root, under the coordinator's lock: the storage session whose files this set takes (<see cref="HumanRetentionCoordinator.Tag"/>).</summary>
+    internal object? TagUnsafe { get; set; }
+
     /// <summary>Test seam: detaches one handle so that disposal no longer closes it (production: <see cref="DetachHandle"/>).</summary>
     internal Func<FileStream, bool> Detacher { get; set; } = DetachHandle;
 

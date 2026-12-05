@@ -99,6 +99,35 @@ public sealed class HumanRetentionCoordinator
         }
     }
 
+    /// <summary>
+    /// Live data root (design r6, section 4): tags <paramref name="set"/> with
+    /// the storage session whose files it takes next (the session its
+    /// preparation captured). Called before the take, so the set is never
+    /// counted under another session while it holds files.
+    /// </summary>
+    public void Tag(HumanCatalogueHoldSet set, object? session)
+    {
+        ArgumentNullException.ThrowIfNull(set);
+        lock (Gate)
+            set.TagUnsafe = session;
+    }
+
+    /// <summary>Live data root: true while any set tagged with <paramref name="session"/> holds a file (active or retained).</summary>
+    public bool Holding(object session)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        lock (Gate)
+            return sets.Any(set => ReferenceEquals(set.TagUnsafe, session) && set.ActiveUnsafe.Count + set.RetainedUnsafe.Count > 0);
+    }
+
+    /// <summary>Live data root: true while any set tagged with <paramref name="session"/> keeps retained holds (until the game exits).</summary>
+    public bool Retaining(object session)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        lock (Gate)
+            return sets.Any(set => ReferenceEquals(set.TagUnsafe, session) && set.RetainedUnsafe.Count > 0);
+    }
+
     /// <summary>C20 r1: the sets registered now (live pipelines and sets that still hold something).</summary>
     public int Registered
     {

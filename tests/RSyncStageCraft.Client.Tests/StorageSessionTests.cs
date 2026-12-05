@@ -1,0 +1,218 @@
+using RSyncStageCraft.Core.Actors.Humans;
+using RSyncStageCraft.Core.Appearance;
+using RSyncStageCraft.Core.Storage;
+
+namespace RSyncStageCraft.Tests;
+
+/// <summary>
+/// Live data root (design r6, sections 4, 5 and 7): sessions, their uses and
+/// refusals, the source's current and draining sessions, and the hold sets
+/// tagged with the session whose files they take.
+/// </summary>
+public sealed class StorageSessionTests : IDisposable
+{
+    private static readonly HumanCatalogueProcess Game = new(4700, 638_000_000_000_000_041);
+    private static readonly HumanCatalogueProcess Other = new(4701, 638_000_000_000_000_042);
+
+    private readonly string root = Path.Combine(Path.GetTempPath(), "rsc-sessions", Guid.NewGuid().ToString("N"));
+    private readonly List<string> folders = [];
+
+    public void Dispose()
+    {
+        foreach (var folder in folders.Append(root))
+        {
+            try
+            {
+                Directory.Delete(folder, recursive: true);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                // A handle detached on purpose keeps its file open until the test process exits.
+            }
+        }
+    }
+
+    [Fact]
+    public async Task AProspectiveSessionTakesNoUseAndLeavesItOnlyAtItsCommitStep()
+    {
+        var hold = new Hold();
+        var session = Session("prospective", AppearanceCacheMode.Prospective, StorageRootMode.Managed, hold);
+        var leftover = Path.Combine(session.CatalogueRoot, "blobs", "left" + HumanCatalogueStore.TemporaryExtension);
+        Directory.CreateDirectory(Path.GetDirectoryName(leftover)!);
+        await File.WriteAllBytesAsync(leftover, [1, 2, 3]);
+
+        Assert.True(session.Prospective);
+        Assert.Null(session.TryUse());
+
+        // A managed root: the clean-up a load runs at construction runs now, the store's leftover temporary files included.
+        await session.LeaveProspectiveAsync();
+        Assert.False(session.Prospective);
+        Assert.Equal(AppearanceCacheMode.Managed, session.Cache.Mode);
+        Assert.False(File.Exists(leftover));
+        using (var use = session.TryUse())
+        {
+            Assert.NotNull(use);
+            Assert.Equal(1, session.Uses);
+        }
+        Assert.Equal(0, session.Uses);
+
+        session.Dispose();
+        Assert.True(hold.Released);
+        Assert.Null(session.TryUse());
+    }
+
+    [Fact]
+    public async Task AHandsOffSessionNeverRemovesTheStoresLeftovers()
+    {
+        var session = Session("hands-off", AppearanceCacheMode.Prospective, StorageRootMode.HandsOff, new Hold());
+        var leftover = Path.Combine(session.CatalogueRoot, "blobs", "left" + HumanCatalogueStore.TemporaryExtension);
+        Directory.CreateDirectory(Path.GetDirectoryName(leftover)!);
+        await File.WriteAllBytesAsync(leftover, [1, 2, 3]);
+
+        await session.LeaveProspectiveAsync();
+        Assert.Equal(AppearanceCacheMode.HandsOff, session.Cache.Mode);
+        _ = session.Store();
+        Assert.True(File.Exists(leftover));
+        session.Dispose();
+    }
+
+    [Fact]
+    public async Task TheOldSessionDrainsUntilNothingUsesOrHoldsItAndItsStoreIsMadeHandsOff()
+    {
+        var source = new StorageSessionSource();
+        Assert.Null(source.Capture());
+        var oldHold = new Hold();
+        var old = Session("old", AppearanceCacheMode.Managed, StorageRootMode.Managed, oldHold);
+        Assert.Null(source.MakeCurrent(old));
+        var changed = new List<StorageSession>();
+        source.Changed += changed.Add;
+
+        var inFlight = source.Capture();
+        Assert.Same(old, inFlight!.Session);
+        var next = Session("next", AppearanceCacheMode.Managed, StorageRootMode.Managed, new Hold());
+        Assert.Same(old, source.MakeCurrent(next));
+        await old.MakeHandsOffAsync();
+        Assert.Equal(new[] { next }, changed);
+        Assert.Same(next, source.Current);
+        Assert.Equal(new[] { old }, source.Draining);
+
+        // The old session's store, made only now, removes nothing.
+        var leftover = Path.Combine(old.CatalogueRoot, "blobs", "late" + HumanCatalogueStore.TemporaryExtension);
+        Directory.CreateDirectory(Path.GetDirectoryName(leftover)!);
+        await File.WriteAllBytesAsync(leftover, [1]);
+        _ = old.Store();
+        Assert.True(File.Exists(leftover));
+
+        // A use, then a tagged hold set, keep it; once both are gone it is disposed and its root hold released.
+        var holding = true;
+        Assert.Equal(0, source.Sweep(_ => false));
+        inFlight.Dispose();
+        Assert.Equal(0, source.Sweep(session => holding && ReferenceEquals(session, old)));
+        Assert.False(oldHold.Released);
+        holding = false;
+        Assert.Equal(1, source.Sweep(session => holding));
+        Assert.True(oldHold.Released);
+        Assert.True(old.Disposed);
+        Assert.Empty(source.Draining);
+        Assert.False(next.Disposed);
+
+        // Unload: every session is handed back, and none is current.
+        Assert.Equal(new[] { next }, source.Close());
+        Assert.Null(source.Current);
+        Assert.Throws<ObjectDisposedException>(() => source.MakeCurrent(next));
+        next.Dispose();
+    }
+
+    [Fact]
+    public void ARootHoldTakenForRetentionIsLeftOpenByDisposal()
+    {
+        var hold = new Hold();
+        var session = Session("retained", AppearanceCacheMode.Managed, StorageRootMode.Managed, hold);
+        Assert.Same(hold, session.TakeRootHold());
+        session.Dispose();
+        Assert.False(hold.Released);
+        hold.Dispose();
+    }
+
+    [Fact]
+    public void ASwitchProbesARetentionRecordAndNeverClearsItAManagedLoadClearsAStaleOne()
+    {
+        var catalogue = Path.Combine(root, "probe", StorageLayout.CatalogueFolder);
+        Directory.CreateDirectory(catalogue);
+        Assert.True(HumanCatalogueJournal.TryWrite(catalogue, Other, [new string('e', 64)]));
+        var absent = new JournalCleanupFakes(_ => ProcessPresence.Absent);
+
+        // Probed only: refused, and the clear is offered.
+        var probed = StorageSessionRefusals.Probe(catalogue, Game, absent.Cleanup, mayClear: false, marked: false, 0);
+        Assert.True(probed.StaleRetention);
+        Assert.Contains("Clear the stale retention record", probed.Journal);
+        Assert.Equal(0, absent.Deletes);
+        Assert.True(File.Exists(Path.Combine(catalogue, HumanCatalogueJournal.FileName)));
+
+        // Another process still present: refused, no offer.
+        var present = StorageSessionRefusals.Probe(catalogue, Game, new JournalCleanupFakes(_ => ProcessPresence.Present).Cleanup, mayClear: true,
+            marked: false, 0);
+        Assert.False(present.StaleRetention);
+        Assert.Contains(StorageStartupResolver.ForeignJournalNote, present.Journal);
+
+        // A managed load clears a stale record, as it always has.
+        var cleared = StorageSessionRefusals.Probe(catalogue, Game, absent.Cleanup, mayClear: true, marked: false, 0);
+        Assert.Null(cleared.Journal);
+        Assert.Equal(1, absent.Deletes);
+
+        // The process marker refuses on its own.
+        Assert.Contains("same-process marker", StorageSessionRefusals.Probe(catalogue, Game, absent.Cleanup, mayClear: false, marked: true, 2).Journal);
+    }
+
+    [Fact]
+    public void AHoldSetIsCountedUnderTheSessionItsFilesWereTakenFrom()
+    {
+        var fixture = HumanCatalogueFixture.Create();
+        folders.Add(fixture.Folder);
+        var coordinator = new HumanRetentionCoordinator(fixture.Root, Game, _ => { }, "RSC HV-6 ")
+        {
+            MarkerWriter = (_, _) => true,
+            JournalWriter = (_, _, _) => true,
+            Detacher = _ => true,
+        };
+        var oldSession = new object();
+        var newSession = new object();
+        var set = coordinator.Open("RSC HV-6 a: ");
+        coordinator.Tag(set, oldSession);
+        // Tagged, but holding nothing yet (an admitted human waiting for a slot belongs to no session).
+        Assert.False(coordinator.Holding(oldSession));
+
+        var (ready, refusal) = HumanCatalogueSpawnPreparation.PrepareAsync(HumanCatalogueFixture.Label, false, new HumanCatalogueStore(fixture.Root),
+            fixture.Current(), default).GetAwaiter().GetResult();
+        Assert.True(ready is not null, refusal);
+        Assert.True(set.Take(ready!.Holds));
+        Assert.True(coordinator.Holding(oldSession));
+        Assert.False(coordinator.Holding(newSession));
+        Assert.False(coordinator.Retaining(oldSession));
+
+        // Retained until the game exits: the session is kept.
+        set.Retain("test");
+        Assert.True(coordinator.Holding(oldSession));
+        Assert.True(coordinator.Retaining(oldSession));
+        coordinator.DetachAll();
+    }
+
+    private StorageSession Session(string name, AppearanceCacheMode cacheMode, StorageRootMode mode, StorageLockHold hold)
+    {
+        var data = Path.Combine(root, name);
+        var cache = new AppearanceBlobCache(Path.Combine(data, StorageLayout.CacheFolder), AppearanceBlobCache.DefaultLimitBytes, cacheMode);
+        var transfer = new AppearanceTransferClient(() => throw new InvalidOperationException("no server in this test"), cache);
+        var commit = new StorageCommitRecord(StorageCommitRecord.CurrentFormat, 1, data, StorageFiles.NewId());
+        return new StorageSession(commit, Path.Combine(data, StorageLayout.CatalogueFolder), mode, owned: true, cache, transfer,
+            StorageSessionRefusals.None, hold);
+    }
+
+    private sealed class Hold : StorageLockHold
+    {
+        public bool Released { get; private set; }
+
+        public override bool Exclusive => false;
+
+        protected override void Release() => Released = true;
+    }
+}
