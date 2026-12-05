@@ -67,9 +67,9 @@ public sealed class HumanCatalogueStore
     /// <summary>Owner decision D6: 2 GiB, no eviction.</summary>
     public const long DefaultLimitBytes = 2L * 1024 * 1024 * 1024;
 
-    private const string BlobExtension = ".blob";
-    private const string EntryExtension = ".json";
-    private const string TemporaryExtension = ".tmp";
+    internal const string BlobExtension = ".blob";
+    internal const string EntryExtension = ".json";
+    internal const string TemporaryExtension = ".tmp";
     private const int BufferBytes = 81920;
 
     private readonly string blobs;

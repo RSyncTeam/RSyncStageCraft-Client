@@ -257,6 +257,26 @@ public static class HumanCatalogueJournal
             if (info.LinkTarget is not null || (info.Attributes & FileAttributes.ReparsePoint) != 0 || info.Length is 0 or > MaximumBytes)
                 return HumanCatalogueJournalState.Unreadable;
             var read = File.ReadAllBytes(file);
+            return Inspect(read, process, out listed, out ownerId, out bytes);
+        }
+        catch (Exception exception) when (exception is JsonException or IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return HumanCatalogueJournalState.Unreadable;
+        }
+    }
+
+    /// <summary>
+    /// Live data root (design r6, section 2): what <see cref="Probe"/> decides,
+    /// from bytes a caller already read (the scanner reads with full sharing).
+    /// </summary>
+    public static HumanCatalogueJournalState Inspect(byte[] read, HumanCatalogueProcess process, out int listed, out int ownerId, out byte[]? bytes)
+    {
+        ArgumentNullException.ThrowIfNull(read);
+        listed = 0;
+        ownerId = 0;
+        bytes = null;
+        try
+        {
             if (read.Length is 0 or > MaximumBytes)
                 return HumanCatalogueJournalState.Unreadable;
             var journal = JsonSerializer.Deserialize<JournalFile>(read, Options);
@@ -270,11 +290,14 @@ public static class HumanCatalogueJournal
             bytes = read;
             return HumanCatalogueJournalState.Foreign;
         }
-        catch (Exception exception) when (exception is JsonException or IOException or UnauthorizedAccessException or NotSupportedException)
+        catch (Exception exception) when (exception is JsonException or NotSupportedException)
         {
             return HumanCatalogueJournalState.Unreadable;
         }
     }
+
+    /// <summary>The largest journal read.</summary>
+    public const int MaximumJournalBytes = MaximumBytes;
 
     /// <summary>
     /// At load: as <see cref="Probe"/>, and S2's rule for a journal of another
