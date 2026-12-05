@@ -291,17 +291,25 @@ public sealed class StorageR6Tests : IDisposable
         Assert.Equal(StorageStopKind.Interrupt, state.Stop!.Kind);
         Assert.Equal(target, state.Stop.Hash);
         Assert.Equal(3, state.Entry(target)!.Interrupted);
-        // The file was never opened: every crash came before the open, and the fourth start stopped instead.
-        Assert.DoesNotContain(compression.Log, line => line.EndsWith(files[0], StringComparison.Ordinal));
+        // Never opened for writing and never changed: every crash came before the write open, and the fourth start stopped instead.
+        // Only the round's one read-only probe (step 1, before the attempt was recorded) touched it.
+        AssertOnlyTheProbe(files[0]);
         // A check does not clear an interrupt STOP, and skips its file.
         Assert.Null(StorageWork.RequestCheck(layout, Locks(), Commit()));
         Drain(Worker());
         Assert.Equal(StorageStopKind.Interrupt, State().Stop!.Kind);
-        Assert.DoesNotContain(compression.Log, line => line.EndsWith(files[0], StringComparison.Ordinal));
+        AssertOnlyTheProbe(files[0]);
         // The owner's reset removes the entry and the STOP.
         Assert.Null(StorageWork.ResetInterrupt(layout, Locks(), Commit()));
         Assert.Null(State().Stop);
         Assert.Null(State().Entry(target));
+    }
+
+    /// <summary>The file's only log line is the single read-only probe: no write open, no compression change, no read.</summary>
+    private void AssertOnlyTheProbe(string path)
+    {
+        Assert.Equal(["open-read " + path], compression.Log.Where(line => line.EndsWith(" " + path, StringComparison.Ordinal)).ToList());
+        Assert.DoesNotContain(path, compression.Compressed);
     }
 
     [Fact]
@@ -310,10 +318,14 @@ public sealed class StorageR6Tests : IDisposable
         var files = Prepare(1);
         var target = Path.GetFileName(files[0]);
         var full = true;
-        compression.SetResult = _ => full ? CompressionCall.DiskFull : CompressionCall.Done;
+        // Only the selected cache file meets the full disk; the saved looks' stored files listed before it complete normally.
+        compression.SetResult = path => full && Path.GetFileName(path) == target ? CompressionCall.DiskFull : CompressionCall.Done;
 
+        // Step until the selected file's change has been attempted (one file per step), then read its recovery entry.
         var worker = Worker();
-        worker.Step();
+        for (var step = 0; step < 400 && !compression.Log.Contains("set-on " + files[0]); step++)
+            worker.Step();
+        Assert.Contains("set-on " + files[0], compression.Log);
         var entry = State().Entry(target);
         Assert.NotNull(entry);
         Assert.False(entry!.Open);
@@ -654,29 +666,34 @@ public sealed class StorageR6Tests : IDisposable
         var before = Commit();
         Assert.Null(before.Root);
         string? NoModFolder() => null;
+        string? RelativeModFolder() => "mods";
 
         // The refusals of 5.1, when chosen.
-        Assert.NotNull(StorageRedirect.Choose(layout, installId, null, before.Root, [], NoModFolder, _ => true));
+        Assert.NotNull(StorageRedirect.Choose(layout, installId, null, before.Root, [], PenumbraModFolder, _ => true));
         var target = Path.Combine(root, "new-root");
-        Assert.Contains("local fixed drive", StorageRedirect.Choose(layout, installId, target, before.Root, [], NoModFolder, _ => false));
+        Assert.Contains("local fixed drive", StorageRedirect.Choose(layout, installId, target, before.Root, [], PenumbraModFolder, _ => false));
+        // Penumbra's mod folder unread (none reported, or not a full path): refused, nothing recorded.
+        Assert.Contains(PenumbraUnread, StorageRedirect.Choose(layout, installId, target, before.Root, [], NoModFolder, _ => true));
+        Assert.Contains(PenumbraUnread, StorageRedirect.Choose(layout, installId, target, before.Root, [], RelativeModFolder, _ => true));
+        Assert.Equal(StorageReadStatus.Absent, StorageRedirect.Read(layout, out _));
         // A non-empty root this installation never used, with no owner file, needs the take-over (2.1) before any other check.
         var stranger = Path.Combine(root, "stranger-root");
         Directory.CreateDirectory(Path.Combine(stranger, "something"));
-        Assert.Contains("take over", StorageRedirect.Choose(layout, installId, stranger, before.Root, [], NoModFolder, _ => true),
+        Assert.Contains("take over", StorageRedirect.Choose(layout, installId, stranger, before.Root, [], PenumbraModFolder, _ => true),
             StringComparison.OrdinalIgnoreCase);
         // Roots this installation used before (listed) reach the remaining checks.
         var staged = Path.Combine(root, "staged-root");
         Directory.CreateDirectory(Path.Combine(staged, ".rsc-move-0001"));
         Assert.True(StorageKnownLocations.Touch(layout, StorageFiles.NewId(), staged, DateTime.UtcNow));
-        Assert.Contains("unfinished", StorageRedirect.Choose(layout, installId, staged, before.Root, [], NoModFolder, _ => true));
+        Assert.Contains("unfinished", StorageRedirect.Choose(layout, installId, staged, before.Root, [], PenumbraModFolder, _ => true));
         var copy = Path.Combine(root, "copy-root");
         CopyFolder(layout.DefaultCatalogue, layout.Catalogue(copy));
         Assert.True(StorageKnownLocations.Touch(layout, StorageFiles.NewId(), copy, DateTime.UtcNow));
-        Assert.Contains("same catalogue id", StorageRedirect.Choose(layout, installId, copy, before.Root, [], NoModFolder, _ => true));
+        Assert.Contains("same catalogue id", StorageRedirect.Choose(layout, installId, copy, before.Root, [], PenumbraModFolder, _ => true));
         Assert.Equal(StorageReadStatus.Absent, StorageRedirect.Read(layout, out _));
 
         // Accepted: recorded only; the active location is unchanged until the next load (D-C).
-        Assert.Null(StorageRedirect.Choose(layout, installId, target, before.Root, [], NoModFolder, _ => true));
+        Assert.Null(StorageRedirect.Choose(layout, installId, target, before.Root, [], PenumbraModFolder, _ => true));
         Assert.Equal(StorageReadStatus.Read, StorageRedirect.Read(layout, out var choice));
         Assert.True(StorageLayout.SameRoot(target, choice!.Root));
         Assert.Equal(before, Commit());
@@ -704,7 +721,7 @@ public sealed class StorageR6Tests : IDisposable
         Assert.Equal(StorageReadStatus.Read, StorageIdentity.Read(layout, out var identity));
         var old = Commit();
         var target = Path.Combine(root, "new-root");
-        Assert.Null(StorageRedirect.Choose(layout, identity!.Id, target, old.Root, [], () => null, _ => true));
+        Assert.Null(StorageRedirect.Choose(layout, identity!.Id, target, old.Root, [], PenumbraModFolder, _ => true));
         Load(roots);
         var active = Commit();
         Assert.True(StorageLayout.SameRoot(target, active.Root));
@@ -782,14 +799,17 @@ public sealed class StorageR6Tests : IDisposable
         Assert.Equal(StorageReadStatus.Read, StorageIdentity.Read(layout, out var identity));
         var installId = identity!.Id;
         var redirected = Path.Combine(root, "redirected-root");
-        Assert.Null(StorageRedirect.Choose(layout, installId, redirected, Commit().Root, [], () => null, _ => true));
+        Assert.Null(StorageRedirect.Choose(layout, installId, redirected, Commit().Root, [], PenumbraModFolder, _ => true));
         Load(roots);
         var atRedirect = Commit();
         Assert.True(StorageLayout.SameRoot(redirected, atRedirect.Root));
 
         // "Copy my saved looks here" from the redirected root to a third root.
         var target = Path.Combine(root, "migrated-root");
-        Assert.Null(StoragePending.Choose(layout, target, atRedirect.Root, [], () => null, _ => true));
+        // Penumbra's mod folder unread: refused, nothing recorded.
+        Assert.Contains(PenumbraUnread, StoragePending.Choose(layout, target, atRedirect.Root, [], () => null, _ => true));
+        Assert.Equal(StorageReadStatus.Absent, StoragePending.Read(layout, out _));
+        Assert.Null(StoragePending.Choose(layout, target, atRedirect.Root, [], PenumbraModFolder, _ => true));
         var startup = StorageStartupResolver.Resolve(Context(GameA) with { Roots = roots, Slots = slots });
         Assert.Equal(StorageStartupKind.MoveStarting, startup.Kind);
         // r6 r2: the source root's hold is handed to the move, not released at the load.
@@ -823,7 +843,7 @@ public sealed class StorageR6Tests : IDisposable
         Load(roots);
         Assert.Equal(StorageReadStatus.Read, StorageIdentity.Read(layout, out var identity));
         var lost = Path.Combine(root, "lost-root");
-        Assert.Null(StorageRedirect.Choose(layout, identity!.Id, lost, Commit().Root, [], () => null, _ => true));
+        Assert.Null(StorageRedirect.Choose(layout, identity!.Id, lost, Commit().Root, [], PenumbraModFolder, _ => true));
         Load(roots);
         // Another installation takes the root over.
         Assert.True(StorageRootAccess.TryReplaceOwner(lost, StorageFiles.NewId()));
@@ -835,7 +855,7 @@ public sealed class StorageR6Tests : IDisposable
 
         // "Choose a data root" while unavailable: recorded against the recorded location, committed at the next load before that root is opened.
         var next = Path.Combine(root, "next-root");
-        Assert.Null(StorageRedirect.Choose(layout, refused.InstallId, next, Commit().Root, [], () => null, _ => true));
+        Assert.Null(StorageRedirect.Choose(layout, refused.InstallId, next, Commit().Root, [], PenumbraModFolder, _ => true));
         Load(roots);
         Assert.True(StorageLayout.SameRoot(next, Commit().Root));
         Assert.False(File.Exists(Path.Combine(lost, StorageLayout.CatalogueFolder, StorageLayout.TombstoneFile)));
@@ -1042,8 +1062,13 @@ public sealed class StorageR6Tests : IDisposable
             worker.Step();
     }
 
+    /// <summary>The fixture's Penumbra mod folder: fully qualified, beside (never inside or holding) every data root the tests choose.</summary>
+    private string? PenumbraModFolder() => Path.Combine(root, "mods");
+
+    private const string PenumbraUnread = "Penumbra's mod folder could not be read";
+
     private StorageStartupContext Context(HumanCatalogueProcess process) =>
-        new(layout, process, lease, [], () => Path.Combine(root, "mods"), "hv6-shared", () => false, _ => true, _ => long.MaxValue / 4)
+        new(layout, process, lease, [], PenumbraModFolder, "hv6-shared", () => false, _ => true, _ => long.MaxValue / 4)
         {
             Locks = Locks(),
             Compression = compression,
