@@ -48,11 +48,17 @@ namespace RSyncStageCraft;
 /// </list>
 /// Capture writes nothing to the game; nothing is uploaded, exported or
 /// synchronized by it. The reads run on the framework thread, one framework
-/// call each; hashing and copying run off it. At load the retention journal is
-/// read, with the same-process marker: either, for this game process, refuses
-/// capture and shared drawing until the game restarts; a journal of an earlier
-/// process is cleared. Unload, the capture's step included, stays within one
-/// 5-second bound.
+/// call each; hashing and copying run off it. Each storage session's
+/// retention journal is read when the session is composed, with the
+/// same-process marker: either, for this game process, refuses capture and
+/// shared drawing in that session (<see cref="StorageSession.JournalRefusal"/>).
+/// Unload, the capture's step included, stays within one 5-second bound.
+/// <para>Live data root (design r6, section 4): the run is composed at every
+/// load and kept for the whole load. It works in the current storage
+/// session: a capture, rename, delete or list is one top-level storage
+/// operation, which waits while a switch holds the latch, and uses the
+/// session current once it is let through. With no session (storage
+/// unavailable) it refuses and Settings offers "choose a data root".</para>
 /// </summary>
 internal sealed class HumanCatalogueRun
 {
@@ -71,7 +77,8 @@ internal sealed class HumanCatalogueRun
     private readonly ICondition condition;
     private readonly IObjectTable objects;
     private readonly Action<string> log;
-    private readonly string catalogueRoot;
+    private readonly StorageSessionSource sessions;
+    private readonly StorageOperations operations;
     private readonly DalamudAppearanceIpc appearance;
     private readonly DalamudAppearancePlayerLocator locator;
     private readonly HumanActorPenumbraIpc penumbra;
@@ -88,20 +95,28 @@ internal sealed class HumanCatalogueRun
     // Its gate with the catalogue's capture, rename and delete (probe brief r2): null when the probe is not composed.
     private readonly WeaponProbeAdmission? admission;
 #endif
-    private readonly string? journalRefusal;
     private readonly object gate = new();
     private readonly CancellationTokenSource stopping = new();
     private string? pending;
     // T-1: the UI's save ticket for the pending step (0 when it is not a save the UI started).
     private long pendingTicket;
     private Task? running;
-    private HumanCatalogueStore? store;
     private volatile bool shutDown;
 
     internal AppearanceDebugState Debug { get; } = new();
 
-    /// <summary>T-1: the saved looks' folder on this PC, for Settings, Storage (shown only; nothing is read here). S1: the location this load resolved.</summary>
-    internal string CatalogueRoot => catalogueRoot;
+    /// <summary>
+    /// T-1: the saved looks' folder on this PC, for Settings, Storage (shown
+    /// only; nothing is read here). Live data root: the current session's;
+    /// null while storage is unavailable.
+    /// </summary>
+    internal string? CatalogueRoot => sessions.Current?.CatalogueRoot;
+
+    /// <summary>Why saved looks and stored files cannot be used while no storage session is current.</summary>
+    internal const string StorageUnavailable = "saved looks and downloads are unavailable; choose a data root in Settings, Storage";
+
+    /// <summary>Live data root: the current session's refusal of spawn and capture, or why there is no session.</summary>
+    private string? CurrentRefusal() => sessions.Current is { } session ? session.JournalRefusal : StorageUnavailable;
 
     internal HumanCatalogueRun(
         IDalamudPluginInterface pluginInterface,
@@ -112,7 +127,8 @@ internal sealed class HumanCatalogueRun
         IDataManager data,
         IPlayerState playerState,
         string configDirectory,
-        string catalogueRoot,
+        StorageSessionSource sessions,
+        StorageOperations operations,
         Func<int> creaturePlaces,
         Action<string> log,
         HumanSharedServices? sharedServices = null
@@ -130,27 +146,13 @@ internal sealed class HumanCatalogueRun
         ArgumentNullException.ThrowIfNull(log);
         this.log = line => { Debug.Record(line); log(line); };
         ArgumentException.ThrowIfNullOrWhiteSpace(configDirectory);
-        // S1: the saved looks' folder this load resolved; the shared humans' journal stays in the settings folder.
-        ArgumentException.ThrowIfNullOrWhiteSpace(catalogueRoot);
-        this.catalogueRoot = Path.GetFullPath(catalogueRoot);
+        // Live data root: the saved looks' folder, store and refusal are the current session's; the shared humans' journal stays in
+        // the settings folder. A session's data-root journal (retained.json) and the same-process marker are read when the session
+        // is composed (StorageSessionRefusals.Probe), by the rules this constructor applied before.
+        this.sessions = sessions ?? throw new ArgumentNullException(nameof(sessions));
+        this.operations = operations ?? throw new ArgumentNullException(nameof(operations));
         var process = CurrentProcess();
-        // Amendment 1 §3: holds kept by an earlier load of this game process refuse spawn and capture until the game restarts.
-        // Item 7: the same-process marker refuses on its own, so a reload is refused even when both journal writes failed.
-        var marked = HumanCatalogueRetentionMarker.IsSet(process, out var markedCount);
-        // S2: a journal of another game process is cleared only when its process id is positively absent; otherwise it is kept and refuses.
-        journalRefusal = HumanCatalogueJournal.AtLoad(catalogueRoot, process, StorageNative.JournalCleanup, out var listed) switch
-        {
-            HumanCatalogueJournalState.Foreign =>
-                "stored files may still be held by another game process; spawn and capture are refused (" + StorageStartupResolver.ForeignJournalNote + ")",
-            HumanCatalogueJournalState.SameProcess =>
-                $"an earlier load of this game process kept {listed} stored file(s) held after an unconfirmed cleanup; spawn and capture are refused until the game restarts",
-            HumanCatalogueJournalState.Unreadable =>
-                "the retention journal could not be read or cleared; spawn and capture are refused (remove it by hand only after the game has restarted)",
-            _ when marked =>
-                $"an earlier load of this game process recorded {markedCount} stored file(s) held after an unconfirmed cleanup (same-process marker); " +
-                "spawn and capture are refused until the game restarts",
-            _ => null,
-        };
+        var journalRefusal = CurrentRefusal();
         appearance = new DalamudAppearanceIpc(pluginInterface);
         locator = new DalamudAppearancePlayerLocator(objects);
         penumbra = new HumanActorPenumbraIpc(pluginInterface);
@@ -173,10 +175,11 @@ internal sealed class HumanCatalogueRun
                 _ => null,
             };
             shared = new HumanSharedActorRun(pluginInterface, framework, data, playerState, SharedSceneExit, Store, CurrentVersions, sharedRoot, process,
-                sharedServices, this.log, sharedRefusal ?? journalRefusal, creaturePlaces);
+                sharedServices, this.log, () => sharedRefusal ?? CurrentRefusal(), creaturePlaces);
         }
 #if RSC_DEVELOPMENT
-        // The probe's holds and journal are in its own folder in the settings folder; the load refusal above refuses it too.
+        // The probe's holds and journal are in its own folder in the settings folder; the load refusal above refuses it too
+        // (Debug only: the refusal current when the probe is composed; a data root change is refused while the probe holds files).
         if (weaponProbeCommands is not null)
         {
             admission = new WeaponProbeAdmission();
@@ -188,6 +191,12 @@ internal sealed class HumanCatalogueRun
             (shared is null ? " Shared humans are unavailable." : string.Empty));
         if (journalRefusal is not null)
             log("RSC HV-5: " + journalRefusal + ".");
+        // A switch's new session's refusal is logged when it becomes current.
+        sessions.Changed += session =>
+        {
+            if (!shutDown && session.JournalRefusal is { } refusal)
+                log("RSC HV-5: " + refusal + ".");
+        };
 #if RSC_DEVELOPMENT
         try
         {
@@ -220,6 +229,19 @@ internal sealed class HumanCatalogueRun
         HumanCatalogueCaptureCommand.TryParse(step, out _, out HumanCatalogueProfileMode _) ||
         HumanCatalogueManageCommand.TryParseRename(step, out _, out _) || HumanCatalogueManageCommand.TryParseDelete(step, out _, out _);
 #endif
+
+    /// <summary>Live data root (design r6, section 5): true while the Debug weapon probe holds saved-look files (a switch is then refused).</summary>
+    internal bool ProbeHolding
+    {
+        get
+        {
+#if RSC_DEVELOPMENT
+            return probe?.Busy == true;
+#else
+            return false;
+#endif
+        }
+    }
 
     /// <summary>HV-6's shared human host, ticked by the connection with the desired shared humans; null when HV-6 is not composed.</summary>
     internal IHumanActorHostPort? SharedHost => shared;
@@ -296,7 +318,12 @@ internal sealed class HumanCatalogueRun
         }
         // Candidate S: a rename touches one entry file only, so it is allowed while files are held, even from an earlier load.
         var renaming = HumanCatalogueManageCommand.TryParseRename(chosen, out _, out _);
-        if (journalRefusal is not null && chosen != "list" && !renaming)
+        if (sessions.Current is null)
+        {
+            Refused($"RSC HV-5 refused: {StorageUnavailable}.");
+            return;
+        }
+        if (CurrentRefusal() is { } journalRefusal && chosen != "list" && !renaming)
         {
             Refused($"RSC HV-5 refused: {journalRefusal}.");
             return;
@@ -325,11 +352,50 @@ internal sealed class HumanCatalogueRun
         }
 #endif
         var token = stopping.Token;
-        var task = chosen == "list" ? Task.Run(() => { List(); }, token)
-            : renaming || HumanCatalogueManageCommand.TryParseDelete(chosen, out _, out _) ? Task.Run(() => ManageAsync(chosen, token), token)
-            : Task.Run(() => CaptureAsync(chosen, ticket, token), token);
+        var refusable = chosen != "list" && !renaming;
+        var task = chosen == "list" ? Task.Run(() => InSessionAsync(false, Refused, () => { List(); return Task.CompletedTask; }, token), token)
+            : renaming || HumanCatalogueManageCommand.TryParseDelete(chosen, out _, out _)
+                ? Task.Run(() => InSessionAsync(refusable, Refused, () => ManageAsync(chosen, token), token), token)
+            : Task.Run(() => InSessionAsync(true, Refused, () => CaptureAsync(chosen, ticket, token), token), token);
         lock (gate)
             running = task;
+    }
+
+    /// <summary>
+    /// Live data root (design r6, section 4): one top-level storage operation
+    /// (it waits while a switch holds the latch; off the framework thread),
+    /// then one use of the session current once it is let through, kept until
+    /// <paramref name="work"/> ends. A switch cannot commit while it runs, so
+    /// every store read inside it is that session's. The session's refusal is
+    /// checked again here when <paramref name="refusable"/>.
+    /// </summary>
+    private async Task InSessionAsync(bool refusable, Action<string> refused, Func<Task> work, CancellationToken cancellationToken)
+    {
+        StorageOperations.StorageOperation operation;
+        try
+        {
+            operation = await operations.EnterAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            refused("RSC HV-5 step cancelled; nothing was changed.");
+            return;
+        }
+        using (operation)
+        {
+            using var use = sessions.Capture();
+            if (use is null)
+            {
+                refused($"RSC HV-5 refused: {StorageUnavailable}.");
+                return;
+            }
+            if (refusable && use.Session.JournalRefusal is { } refusal)
+            {
+                refused($"RSC HV-5 refused: {refusal}.");
+                return;
+            }
+            await work().ConfigureAwait(false);
+        }
     }
 
     /// <summary>
@@ -444,25 +510,24 @@ internal sealed class HumanCatalogueRun
         ArgumentNullException.ThrowIfNull(looks);
         if (shutDown)
             return ["Nothing was removed: the plugin is unloading."];
-        if (journalRefusal is not null)
-            return [$"Nothing was removed: {journalRefusal}."];
         var lines = new List<string>();
-        foreach (var (label, shortId) in looks)
+        await InSessionAsync(true, line => lines.Add("Nothing was removed: " + line.Replace("RSC HV-5 refused: ", string.Empty, StringComparison.Ordinal)), async () =>
         {
-            var result = await Store().DeleteAsync(shortId, label, cancellationToken).ConfigureAwait(false);
-            lines.Add(result.Deleted
-                ? HumanCatalogueManageCommand.Deleted(label, shortId, result)
-                : $"saved look \"{label}\" ({shortId}) was not removed: {result.Refusal}.");
-        }
-        List();
+            foreach (var (label, shortId) in looks)
+            {
+                var result = await Store().DeleteAsync(shortId, label, cancellationToken).ConfigureAwait(false);
+                lines.Add(result.Deleted
+                    ? HumanCatalogueManageCommand.Deleted(label, shortId, result)
+                    : $"saved look \"{label}\" ({shortId}) was not removed: {result.Refusal}.");
+            }
+            List();
+        }, cancellationToken).ConfigureAwait(false);
         return lines;
     }
 
-    private HumanCatalogueStore Store()
-    {
-        lock (gate)
-            return store ??= new HumanCatalogueStore(catalogueRoot);
-    }
+    /// <summary>The current session's store (inside an operation, the session it captured); refused while storage is unavailable.</summary>
+    private HumanCatalogueStore Store() =>
+        sessions.Current?.Store() ?? throw new InvalidOperationException("No storage session is current.");
 
     /// <summary>Logs a line unless unloading has begun.</summary>
     private void Say(string line)

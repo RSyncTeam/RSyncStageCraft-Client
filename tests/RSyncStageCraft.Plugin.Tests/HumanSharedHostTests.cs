@@ -7,6 +7,7 @@ using RSyncStageCraft.Core.Furniture;
 using RSyncStageCraft.Core.Location;
 using RSyncStageCraft.Core.Protocol;
 using RSyncStageCraft.Core.Receiver;
+using RSyncStageCraft.Core.Storage;
 
 namespace RSyncStageCraft.Tests;
 
@@ -107,8 +108,8 @@ public sealed class HumanSharedHostTests : IDisposable
             sent.Add((request, reply));
             return reply.Task;
         });
-        // The host test never reaches the transfer client or the blob cache: the bundle download is the ports'.
-        var services = new HumanSharedServices(null!, null!, editor, () => Me, () => Place);
+        // The host test never reaches the transfer client or the blob cache: the bundle download is the ports' (no session source).
+        var services = new HumanSharedServices(null, editor, () => Me, () => Place);
         host = new HumanSharedActorRun(ports, () => exit, () => new HumanCatalogueStore(root.Root), () => HumanCatalogueFixture.Versions, retention,
             services, lines.Add, creaturePlaces: () => creaturesUnreadable ? throw new InvalidOperationException("the count is unreadable") : creatures);
     }
@@ -1201,8 +1202,8 @@ public sealed class HumanSharedHostTests : IDisposable
 
         public HumanCatalogueSpawnRead? ReadNow() => test.bundles.Values.First().Current();
 
-        public Task<(HumanCatalogueSpawnReady? Ready, string? Refusal)> PrepareAsync(HumanActorState target, HumanCatalogueSpawnRead read,
-            Action<string> say, Action<AppearanceDownloadProgress> progress, CancellationToken cancellationToken)
+        public Task<(HumanCatalogueSpawnReady? Ready, string? Refusal)> PrepareAsync(HumanActorState target, StorageSession? session,
+            HumanCatalogueSpawnRead read, Action<string> say, Action<AppearanceDownloadProgress> progress, CancellationToken cancellationToken)
         {
             var pending = new PendingPreparation(target.ObjectId, target.AppearanceBundleId, cancellationToken) { Progress = progress };
             Pending.Add(pending);

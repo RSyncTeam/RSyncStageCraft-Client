@@ -78,6 +78,14 @@ public sealed record StorageStartup(
     /// <summary>r6: this installation's id; null without root coordination or when it could not be read.</summary>
     public string? InstallId { get; init; }
 
+    /// <summary>
+    /// Live data root (design r6, section 4, step 5): the location record a
+    /// Ready load resolved, as its session's identity (root, catalogue id and
+    /// generation). A starting load compares it with the record on disk after
+    /// it took its slot.
+    /// </summary>
+    public StorageCommitRecord? Commit { get; init; }
+
     /// <summary>r6: the data root this load could not use, with what Settings, Storage offers.</summary>
     public StorageRootIssue? RootIssue { get; init; }
 }
@@ -514,6 +522,7 @@ public static class StorageStartupResolver
             RootHold = rootUse?.Hold,
             RootOwned = roots is null || commit!.Root is null || rootUse?.Owned == true,
             InstallId = installId,
+            Commit = commit,
         };
     }
 

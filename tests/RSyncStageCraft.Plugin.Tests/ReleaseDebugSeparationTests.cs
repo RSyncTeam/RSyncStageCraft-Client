@@ -1490,14 +1490,24 @@ public sealed class ReleaseDebugSeparationTests
         Assert.Contains("Choose", fromStorage);
         // r6 (a changed expectation): the compression pass record is no longer chosen in Settings, Storage; compression
         // applies at once and runs in the background. Settings, Storage records the owner's choices through
-        // StorageLocationRun only: a move or redirect, a take-over, a setup-folder removal, the stored-file actions
+        // StorageLocationRun only: a move, a take-over, a setup-folder removal, the stored-file actions
         // (4.3 to 4.7) and a "Clear old downloads" request, which is carried out only at a load.
         Assert.DoesNotContain("ChooseCompression", fromStorage);
         Assert.DoesNotContain("WithdrawCompression", fromStorage);
-        Assert.All(fromStorage, name => Assert.True(name is "Choose" or "Withdraw" or "ChooseRoot" or "WithdrawRoot" or "TakeOver" or
-            "TryFirstLoadAgain" or "RemoveSetupFolder" or "KnownLocations" or "SetupFolders" or "Redirect" or "ConfirmExistingFiles" or
+        // Live data root (a changed expectation, design r6 sections 2 to 4 and 7): the next-reload redirect (ChooseRoot,
+        // WithdrawRoot, Redirect) is gone. A data root is changed at once through the checked, scanned and confirmed switch
+        // (HasLocationRecord, CheckRoot, ScanRoot, SwitchAsync), a new installation's first root is only recorded
+        // (ChooseFirstRoot), a test build's leftover redirect is shown and dismissed, never applied, and Scan/Refresh and the
+        // confirmed explicit actions run as storage operations through StorageLocationRun. No other method is allowed.
+        Assert.DoesNotContain("ChooseRoot", fromStorage);
+        Assert.DoesNotContain("WithdrawRoot", fromStorage);
+        Assert.All(fromStorage, name => Assert.True(name is "Choose" or "Withdraw" or "TakeOver" or
+            "TryFirstLoadAgain" or "RemoveSetupFolder" or "KnownLocations" or "SetupFolders" or "ConfirmExistingFiles" or
             "NeedsUpgradeConfirmation" or "RequestCheck" or "ResetInterrupt" or "StopDecompression" or "WorkState" or "WorkText" or
-            "OldDownloads" or "RequestClearDownloads" or "ClearDownloadsPending" or "WithdrawClearDownloads" or "WithdrawFirstLoadChoice" ||
+            "OldDownloads" or "RequestClearDownloads" or "ClearDownloadsPending" or "WithdrawClearDownloads" or "WithdrawFirstLoadChoice" or
+            "HasLocationRecord" or "ChooseFirstRoot" or "CheckRoot" or "ScanRoot" or "SwitchAsync" or "LeftoverRedirect" or "DismissRedirect" or
+            "RefreshAsync" or "ClearUnusedDownloadsAsync" or "RemoveDamagedDownloadsAsync" or "RemoveLeftoverTemporaryFilesAsync" or
+            "ManageRootAsync" or "ClearStaleRetentionAsync" ||
             name.StartsWith("get_", StringComparison.Ordinal), name));
         // D-E: "Remove these saved looks" goes through the connection's one method, which uses the store's own removal,
         // and only Settings, Storage calls it.
@@ -1523,12 +1533,15 @@ public sealed class ReleaseDebugSeparationTests
             target.Type == "RSyncStageCraft.Core.Storage.StorageCompressionFolders" && target.Name == "Apply").Distinct().ToArray());
         // r6 (a changed expectation): the folder attribute is also applied at once when the setting changes, from
         // StorageLocationRun's ApplySettingAsync (run one change at a time by ApplyCompressionNow), which PluginConnection's setter calls.
+        // Live data root (a changed expectation, design r6 section 4 step 6): a switch applies it to the new data root once the
+        // switch has committed, from StorageLocationRun's SwitchCoreAsync. No other caller is allowed.
         var appliers = Plugin.ReferenceCallers(target =>
             target.Type == "RSyncStageCraft.StorageLocationRun" && target.Name == "ApplyFolderCompression").Distinct().ToArray();
         Assert.Contains(new MethodName("RSyncStageCraft.PluginConnection", ".ctor"), appliers);
         Assert.All(appliers, caller => Assert.True(caller == new MethodName("RSyncStageCraft.PluginConnection", ".ctor") ||
             caller.Type.StartsWith("RSyncStageCraft.StorageLocationRun", StringComparison.Ordinal) &&
-            (caller.Type.Contains("ApplySettingAsync", StringComparison.Ordinal) || caller.Name.Contains("ApplySettingAsync", StringComparison.Ordinal)),
+            new[] { "ApplySettingAsync", "SwitchCoreAsync" }.Any(allowed =>
+                caller.Type.Contains(allowed, StringComparison.Ordinal) || caller.Name.Contains(allowed, StringComparison.Ordinal)),
             caller.ToString()));
         Assert.Equal(new[] { new MethodName("RSyncStageCraft.PluginConnection", "SetCompressNewFiles") }, Plugin.ReferenceCallers(target =>
             target.Type == "RSyncStageCraft.StorageLocationRun" && target.Name == "ApplyCompressionNow").Distinct().ToArray());

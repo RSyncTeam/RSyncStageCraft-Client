@@ -1,3 +1,5 @@
+using RSyncStageCraft.Core.Actors.Humans;
+
 namespace RSyncStageCraft.Core.Storage;
 
 /// <summary>
@@ -175,6 +177,23 @@ public static class StorageInUseRetention
 {
     private static readonly object Gate = new();
     private static readonly List<FileStream> Current = [];
+    private static readonly Dictionary<FileStream, (int Slot, HumanCatalogueProcess Process)> Slots = [];
+
+    /// <summary>
+    /// Live data root: a load's slot handle, registered with its slot number,
+    /// so that keeping it with retained files also records the slot for this
+    /// game process (<see cref="StorageRetainedSlots"/>).
+    /// </summary>
+    public static void RegisterSlot(FileStream stream, int slot, HumanCatalogueProcess process)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        lock (Gate)
+        {
+            if (!Current.Contains(stream))
+                Current.Add(stream);
+            Slots[stream] = (slot, process);
+        }
+    }
 
     public static void Register(FileStream stream)
     {
@@ -189,7 +208,10 @@ public static class StorageInUseRetention
     internal static void Forget(FileStream stream)
     {
         lock (Gate)
+        {
             Current.Remove(stream);
+            Slots.Remove(stream);
+        }
     }
 
     /// <summary>Called by a <c>DetachAll</c> that retained at least one file. Every registered handle is detached (or, failing that, closed).</summary>
@@ -198,10 +220,13 @@ public static class StorageInUseRetention
         ArgumentNullException.ThrowIfNull(detacher);
         ArgumentNullException.ThrowIfNull(log);
         List<FileStream> streams;
+        Dictionary<FileStream, (int Slot, HumanCatalogueProcess Process)> slots;
         lock (Gate)
         {
             streams = [.. Current];
             Current.Clear();
+            slots = new Dictionary<FileStream, (int Slot, HumanCatalogueProcess Process)>(Slots);
+            Slots.Clear();
         }
         if (streams.Count == 0)
             return;
@@ -218,7 +243,12 @@ public static class StorageInUseRetention
                 detached = false;
             }
             if (detached)
+            {
+                // Live data root: a slot kept with retained files is recorded for this process, so a later switch does not count it.
+                if (slots.TryGetValue(stream, out var slot))
+                    StorageRetainedSlots.Record(slot.Process, slot.Slot);
                 continue;
+            }
             failed++;
             try
             {

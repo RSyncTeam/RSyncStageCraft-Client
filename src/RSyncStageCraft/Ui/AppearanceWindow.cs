@@ -621,17 +621,25 @@ internal sealed class AppearanceWindow
         operation = cancel;
         if (!keepMessage)
             message.Set(null);
+        // Live data root (design r6, section 4): the session this draw read; the operation runs only in that same session.
+        var captured = connection.Appearance;
         _ = Task.Run(async () =>
         {
             Action apply;
             try
             {
+                // One top-level storage operation (it waits while a data root switch holds the latch).
+                using var storage = await connection.EnterAppearanceAsync(captured, cancel.Token).ConfigureAwait(false);
                 var result = await action(cancel.Token).ConfigureAwait(false);
                 apply = () => completed(result);
             }
             catch (OperationCanceledException)
             {
                 apply = () => message.Set("Cancelled.");
+            }
+            catch (StorageSessionChangedException)
+            {
+                apply = () => message.Set("The data root changed while this started; nothing was sent. Try again.");
             }
             catch (Exception exception) when (exception is not OutOfMemoryException)
             {

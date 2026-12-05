@@ -1,6 +1,7 @@
 using Dalamud.Plugin;
 using RSyncStageCraft.Adapters;
 using RSyncStageCraft.Core.Actors.Humans;
+using RSyncStageCraft.Core.Appearance;
 using RSyncStageCraft.Core.Storage;
 
 namespace RSyncStageCraft;
@@ -18,6 +19,15 @@ namespace RSyncStageCraft;
 /// record lock and the exclusive in-use lock) and its worker starts here too;
 /// Settings, Storage only records or withdraws a choice. The "Compress new
 /// files" setting is applied to the folders by <see cref="ApplyFolderCompression"/>.
+/// <para>Live data root (design r6, section 4): the load's storage sessions
+/// (<see cref="Sessions"/>) and top-level operations (<see cref="Operations"/>)
+/// live here. A Ready load composes its first session
+/// (<see cref="ComposeAtLoad"/>); a chosen data root is used in the running
+/// load by <see cref="SwitchAsync"/>, which validates, prepares a prospective
+/// session, sets the latch and drains, commits under the maintenance byte and
+/// the record lock, makes the new session current and hands the background
+/// worker off. Each session has its own worker, with its own token; unload
+/// waits for every worker. A <c>storage-redirect.json</c> is never applied.</para>
 /// </summary>
 internal sealed class StorageLocationRun
 {
@@ -36,13 +46,24 @@ internal sealed class StorageLocationRun
     private readonly ProcessStorageMoveLease lease;
     private readonly NativeFileCompression compression = new();
     private StorageSlotHold? slot;
+    // Live data root: the current session's worker, its own token source, the session it works for, and every worker task
+    // of this load (unload waits for all of them, and a session's root hold is released only after its worker ended).
     private StorageBackgroundWorker? background;
     private Task? backgroundTask;
+    private CancellationTokenSource? backgroundCancel;
+    private StorageSession? backgroundSession;
+    private readonly List<Task> workerTasks = [];
+    private Func<bool>? settingOn;
+    // A new worker's start left pending until the old worker's task ends; a new switch cancels it.
+    private CancellationTokenSource? pendingStart;
+    private int switching;
+    private Task? switchTask;
+    private string? switchText;
+    private Func<AppearanceBlobCache, AppearanceTransferClient>? transferFactory;
     // r6: "Compress RSC files" changes, applied one at a time and always to the latest choice.
     private StorageLatestChoice<bool>? setting;
     private int released;
     private string? workMessage;
-    private StorageCommitRecord? commitRead;
     private readonly StorageSnapshot<IReadOnlyList<StorageLocationEntry>> knownLocations = new(TimeSpan.FromSeconds(2));
     private readonly StorageSnapshot<IReadOnlyList<(string Staging, string? Refusal)>> setupFolders = new(TimeSpan.FromSeconds(2));
     private readonly StorageSnapshot<StorageLocationState?> workState = new(TimeSpan.FromSeconds(2));
@@ -50,6 +71,7 @@ internal sealed class StorageLocationRun
     private readonly StorageSnapshot<IReadOnlyList<(StorageLocationEntry Location, long? Bytes)>> oldDownloads = new(TimeSpan.FromMinutes(1));
     private readonly StorageSnapshot<StorageClearDownloadsRequest?> clearPending = new(TimeSpan.FromSeconds(2));
     private readonly StorageSnapshot<string?> firstLoadChoice = new(TimeSpan.FromSeconds(2));
+    private readonly StorageSnapshot<(bool Present, string? Root)> leftoverRedirect = new(TimeSpan.FromSeconds(2));
     private StorageCompressionRecord? passRecord;
     private string? passMessage;
     private IReadOnlyList<string> folderNotes = [];
@@ -58,9 +80,8 @@ internal sealed class StorageLocationRun
     private string? moveText;
     private volatile bool shutDown;
     private StorageLockHold? inUse;
-    private StorageLockHold? rootHold;
-    private string? redirectRoot;
-    private bool hasRedirect;
+    // The Ready load's root hold until its session is composed (the session then owns it).
+    private StorageLockHold? loadRootHold;
 
     internal StorageLocationRun(StorageLayout layout, HumanCatalogueProcess process, IReadOnlyList<string> forbidden, Func<string?> modFolder,
         Action<string> log)
@@ -76,10 +97,18 @@ internal sealed class StorageLocationRun
         // r6: every load coordinates its data root (design section 2.1); the final path from an open handle is the canonical one.
         Roots = new StorageRootContext(StorageLayout.NewInstallationRoot, locks) { CanonicalFolder = StorageNative.FinalFolderPath };
         StorageStartup startup;
-        try
+        // Live data root (design r6, section 4, step 5): after its slot and the maintenance byte, a starting load reads the
+        // location record again; if a switch committed meanwhile (root, catalogue id or generation differ) it lets go of what it
+        // took and resolves once more. A second change fails closed.
+        var attempt = 0;
+        while (true)
         {
-            startup = StorageStartupResolver.Resolve(new StorageStartupContext(layout, process, lease, forbidden, modFolder, HumanSharedActorRun.HoldFolder,
-                () => HumanCatalogueRetentionMarker.IsSet(process, out _), StorageDestination.LocalFixedDrive, StorageDestination.FreeBytes)
+            // Resolved here, in the constructor itself (the release checks name it as the resolver's only caller).
+            try
+            {
+                startup = StorageStartupResolver.Resolve(new StorageStartupContext(layout, process, lease, forbidden, modFolder,
+                    HumanSharedActorRun.HoldFolder, () => HumanCatalogueRetentionMarker.IsSet(process, out _), StorageDestination.LocalFixedDrive,
+                    StorageDestination.FreeBytes)
                 {
                     JournalCleanup = StorageNative.JournalCleanup,
                     Locks = locks,
@@ -87,17 +116,17 @@ internal sealed class StorageLocationRun
                     Roots = Roots,
                     Slots = slots,
                 });
-        }
-        catch (Exception exception) when (exception is not OutOfMemoryException)
-        {
-            // The type only: an exception message may name a path.
-            startup = new StorageStartup(StorageStartupKind.Unavailable, null, null, null, null, null, false,
-                [$"Saved looks and downloads are unavailable for this load: the storage location could not be checked ({exception.GetType().Name})."], []);
-        }
-        // r6 (design section 4.6, D-B): a Ready load takes one slot, then locks and releases the maintenance byte, before any
-        // stored file is touched (the download cache's first read included). No slot within 30 s: the load fails closed.
-        if (startup.Kind == StorageStartupKind.Ready)
-        {
+            }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
+            {
+                // The type only: an exception message may name a path.
+                startup = new StorageStartup(StorageStartupKind.Unavailable, null, null, null, null, null, false,
+                    [$"Saved looks and downloads are unavailable for this load: the storage location could not be checked ({exception.GetType().Name})."], []);
+            }
+            if (startup.Kind != StorageStartupKind.Ready)
+                break;
+            // r6 (design section 4.6, D-B): a Ready load takes one slot, then locks and releases the maintenance byte, before any
+            // stored file is touched (the download cache's first read included). No slot within 30 s: the load fails closed.
             StorageSlotHold? taken;
             string? slotRefusal;
             try
@@ -108,6 +137,20 @@ internal sealed class StorageLocationRun
             {
                 taken = null;
                 slotRefusal = $"storage busy: the storage slots could not be checked ({exception.GetType().Name})";
+            }
+            if (taken is not null && !StillCommitted(layout, startup.Commit))
+            {
+                taken.Dispose();
+                taken = null;
+                slotRefusal = "storage busy: the data root changed twice while this load started; try again";
+                if (attempt++ == 0)
+                {
+                    startup.Hold?.Dispose();
+                    startup.RootHold?.Dispose();
+                    startup.Notes.ToList().ForEach(note => log("RSC storage: " + note));
+                    log("RSC storage: the data root changed while this load started; it is resolved again.");
+                    continue;
+                }
             }
             if (taken is null)
             {
@@ -127,8 +170,9 @@ internal sealed class StorageLocationRun
             {
                 slot = taken;
                 if (FileStorageSlots.StreamOf(taken) is { } slotStream)
-                    StorageInUseRetention.Register(slotStream);
+                    StorageInUseRetention.RegisterSlot(slotStream, taken.Slot, process);
             }
+            break;
         }
         Startup = startup;
         // S2: a Ready load keeps its shared in-use lock for the whole load; it stays with any files retained at unload.
@@ -138,14 +182,14 @@ internal sealed class StorageLocationRun
             if (FileStorageLocks.StreamOf(shared) is { } stream)
                 StorageInUseRetention.Register(stream);
         }
-        // r6: the shared root hold is kept for the whole Ready load too, and stays with any files retained at unload.
+        // r6: the shared root hold is kept for the whole Ready load too, and stays with any files retained at unload. Live data
+        // root: it goes to the load's first session (ComposeAtLoad), which releases it when it is disposed.
         if (startup is { Kind: StorageStartupKind.Ready, RootHold: { } root })
         {
-            rootHold = root;
+            loadRootHold = root;
             if (FileStorageLocks.StreamOf(root) is { } stream)
                 StorageInUseRetention.Register(stream);
         }
-        ReadRedirect();
         pendingRoot = startup.PendingRoot;
         hasPending = startup.HasPending;
         foreach (var note in startup.Notes)
@@ -205,7 +249,104 @@ internal sealed class StorageLocationRun
         ReadPassRecord();
     }
 
+    /// <summary>Step 5's re-read: the record on disk still names the commit this load resolved (root, catalogue id and generation).</summary>
+    private static bool StillCommitted(StorageLayout layout, StorageCommitRecord? resolved)
+    {
+        try
+        {
+            return StorageFiles.Read(layout.CommitPath, out StorageCommitRecord? now) == StorageReadStatus.Read && StorageLiveSwitch.SameCommit(now, resolved);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
     internal StorageLayout Layout { get; }
+
+    /// <summary>Live data root: the load's storage sessions (empty while storage is unavailable).</summary>
+    internal StorageSessionSource Sessions { get; } = new();
+
+    /// <summary>Live data root: the top-level storage operations and the switch's latch.</summary>
+    internal StorageOperations Operations { get; } = new();
+
+    /// <summary>
+    /// Live data root (design r6, section 5): true while any hold set tagged
+    /// with a session holds a file (HV-6's retention coordinator); set by the
+    /// connection. A session is disposed only when this is false for it.
+    /// </summary>
+    internal Func<StorageSession, bool> Holding { get; set; } = _ => false;
+
+    /// <summary>Live data root: true while the Debug weapon probe holds saved-look files (a switch is refused); set by the connection.</summary>
+    internal Func<bool> ProbeHolding { get; set; } = () => false;
+
+    /// <summary>Live data root: what a session's cache and transfer client are composed with (the connection's settings).</summary>
+    internal void UseTransfer(Func<AppearanceBlobCache, AppearanceTransferClient> factory) =>
+        transferFactory = factory ?? throw new ArgumentNullException(nameof(factory));
+
+    /// <summary>
+    /// Live data root: the Ready load's first session, at the location it
+    /// resolved, in the root's recorded mode (a hands-off root's cache and
+    /// store delete nothing on their own). Its refusals are probed by the
+    /// load's rules: a stale <c>retained.json</c> is cleared only at a managed
+    /// root. Null with the reason when the cache folder could not be prepared.
+    /// </summary>
+    internal StorageSession? ComposeAtLoad(out string? refusal)
+    {
+        refusal = null;
+        if (Startup is not { Kind: StorageStartupKind.Ready, CatalogueRoot: { } catalogueRoot, CacheRoot: { } cacheRoot, Commit: { } commit })
+        {
+            refusal = "the storage location is unavailable";
+            return null;
+        }
+        if (transferFactory is not { } factory)
+            throw new InvalidOperationException("The transfer client's factory is not set.");
+        StorageRootMode mode;
+        try
+        {
+            mode = StorageRootModes.ModeOf(Layout, commit.Root);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // Unreadable: nothing is deleted on its own (fail closed, as an unreadable record reads).
+            mode = StorageRootMode.HandsOff;
+        }
+        AppearanceBlobCache cache;
+        try
+        {
+            cache = new AppearanceBlobCache(cacheRoot, AppearanceBlobCache.DefaultLimitBytes,
+                mode == StorageRootMode.Managed ? AppearanceCacheMode.Managed : AppearanceCacheMode.HandsOff);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            refusal = $"the appearance cache folder could not be prepared ({exception.GetType().Name})";
+            return null;
+        }
+        var refusals = StorageSessionRefusals.Probe(catalogueRoot, process, StorageNative.JournalCleanup, mayClear: mode == StorageRootMode.Managed,
+            HumanCatalogueRetentionMarker.IsSet(process, out var markedCount), markedCount);
+        var session = new StorageSession(commit, catalogueRoot, mode, Startup.RootOwned, cache, factory(cache), refusals,
+            Interlocked.Exchange(ref loadRootHold, null));
+        Sessions.MakeCurrent(session);
+        return session;
+    }
+
+    /// <summary>
+    /// Live data root, framework thread, every update: the old sessions that
+    /// nothing uses or holds any more are disposed (their root holds released).
+    /// </summary>
+    internal void Sweep()
+    {
+        if (shutDown)
+            return;
+        Sessions.Sweep(session => Holding(session) || WorkerOf(session));
+    }
+
+    /// <summary>A session whose worker task has not ended keeps its root hold.</summary>
+    private bool WorkerOf(StorageSession session)
+    {
+        lock (gate)
+            return ReferenceEquals(backgroundSession, session) && backgroundTask is { IsCompleted: false };
+    }
 
     /// <summary>r6: this load's root coordination.</summary>
     internal StorageRootContext Roots { get; }
@@ -218,8 +359,11 @@ internal sealed class StorageLocationRun
 
     internal StorageStartup Startup { get; }
 
-    /// <summary>True when this load may compose appearances at <see cref="StorageStartup.CatalogueRoot"/> and <see cref="StorageStartup.CacheRoot"/>.</summary>
-    internal bool Ready => Startup.Kind == StorageStartupKind.Ready;
+    /// <summary>Live data root: true while a storage session is current (from the load's Ready start, or after a switch).</summary>
+    internal bool Ready => Sessions.Current is not null;
+
+    /// <summary>The data root in use now (null: the settings folder's older default, or no session).</summary>
+    internal string? ActiveRoot => Sessions.Current?.Root ?? Startup.ActiveRoot;
 
     internal bool MoveRunning => worker is { IsCompleted: false };
 
@@ -269,13 +413,13 @@ internal sealed class StorageLocationRun
         // S2: a move is never recorded beside a pending compression pass.
         if (StorageCompressionPass.IsActive(Layout))
             return "A compression pass is pending; withdraw it first.";
-        // r6: a copy of saved looks and a data root change are never pending together.
-        if (StorageRedirect.Read(Layout, out _) != StorageReadStatus.Absent)
-            return "A data root change is pending; withdraw it first.";
+        // Live data root (design r6, section 8): no migration while a switch runs.
+        if (Switching)
+            return "A data root change is running; try again when it has finished.";
         string? full = null;
         if (root is not null && (full = StorageDestination.Normalize(root, out var refusal)) is null)
             return refusal;
-        var result = StoragePending.Choose(Layout, full, Startup.ActiveRoot, Forbidden, ModFolder, StorageDestination.LocalFixedDrive);
+        var result = StoragePending.Choose(Layout, full, ActiveRoot, Forbidden, ModFolder, StorageDestination.LocalFixedDrive);
         if (result is null)
         {
             lock (gate)
@@ -304,16 +448,6 @@ internal sealed class StorageLocationRun
         return withdrawn;
     }
 
-    /// <summary>r6 (design section 5.1, D-C): the data root a pending "Use this data root" moves to at the next load.</summary>
-    internal (bool HasRedirect, string? Root) Redirect
-    {
-        get
-        {
-            lock (gate)
-                return (hasRedirect, redirectRoot);
-        }
-    }
-
     /// <summary>r6: the locations used before (Settings lists each with "Use this data root"). Read at most every 2 s (Settings draws every frame).</summary>
     internal IReadOnlyList<StorageLocationEntry> KnownLocations() => knownLocations.Get(() =>
     {
@@ -328,35 +462,26 @@ internal sealed class StorageLocationRun
     });
 
     /// <summary>
-    /// r6 (design section 5.1): "Use this data root" (null: the settings
-    /// folder's older default). Recorded for the next load; nothing is copied.
-    /// Null when recorded, otherwise why not.
+    /// r6 (design section 2.4): before the first load has finished there is
+    /// no location to switch from: a new installation's first data root is
+    /// recorded for its next first load. Null when recorded, otherwise why not.
+    /// Every other choice of a data root is a live switch (<see cref="SwitchAsync"/>).
     /// </summary>
-    internal string? ChooseRoot(string? root)
+    internal string? ChooseFirstRoot(string root)
     {
-        if (!Ready && !CanRecoverRoot)
-            return "A data root can be chosen only while saved looks are available, or when this load could not use its data root.";
         if (Startup.InstallId is null)
             return "This installation's id is not in place yet; reload the plugin first.";
         string? result;
         try
         {
-            // Design section 2.4: before the first load has finished there is no location to redirect from; the next first load uses the choice.
-            var status = StorageFiles.Read(Layout.CommitPath, out StorageCommitRecord? commit);
-            if (status == StorageReadStatus.Absent)
-                result = root is null
-                    ? "A new installation keeps its data in a data root; choose a folder."
-                    : StorageFirstLoad.ChooseRoot(Layout, Startup.InstallId, root, Forbidden, ModFolder, StorageDestination.LocalFixedDrive);
-            else
-                // The recorded location, also when this load could not use it (the redirect commits at the next load, before that root is opened).
-                result = StorageRedirect.Choose(Layout, Startup.InstallId, root, status == StorageReadStatus.Read ? commit!.Root : Startup.ActiveRoot,
-                    Forbidden, ModFolder, StorageDestination.LocalFixedDrive);
+            result = StorageFiles.Read(Layout.CommitPath, out StorageCommitRecord? _) == StorageReadStatus.Absent
+                ? StorageFirstLoad.ChooseRoot(Layout, Startup.InstallId, root, Forbidden, ModFolder, StorageDestination.LocalFixedDrive)
+                : "This installation already has a data root; use Change… to switch to another one.";
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
             result = $"The choice could not be checked ({exception.GetType().Name}).";
         }
-        ReadRedirect();
         firstLoadChoice.Reset();
         return result;
     }
@@ -403,14 +528,6 @@ internal sealed class StorageLocationRun
         {
             return null;
         }
-    }
-
-    /// <summary>r6: withdraws a pending "Use this data root"; true when none remains.</summary>
-    internal bool WithdrawRoot()
-    {
-        var withdrawn = StorageRedirect.Withdraw(Layout);
-        ReadRedirect();
-        return withdrawn;
     }
 
     /// <summary>
@@ -486,44 +603,12 @@ internal sealed class StorageLocationRun
         }
     }
 
-    private void ReadRedirect()
-    {
-        bool has = false;
-        string? root = null;
-        try
-        {
-            if (StorageRedirect.Read(Layout, out var choice) == StorageReadStatus.Read)
-            {
-                has = true;
-                root = choice!.Root;
-            }
-        }
-        catch (Exception exception) when (exception is not OutOfMemoryException)
-        {
-        }
-        lock (gate)
-        {
-            hasRedirect = has;
-            redirectRoot = root;
-        }
-    }
-
-    /// <summary>r6: the committed location this Ready load uses (read once, at its first use); null otherwise.</summary>
-    internal StorageCommitRecord? Commit
-    {
-        get
-        {
-            if (!Ready)
-                return null;
-            lock (gate)
-            {
-                if (commitRead is null && StorageFiles.Read(Layout.CommitPath, out StorageCommitRecord? commit) == StorageReadStatus.Read &&
-                    StorageLayout.SameRoot(commit!.Root, Startup.ActiveRoot))
-                    commitRead = commit;
-                return commitRead;
-            }
-        }
-    }
+    /// <summary>
+    /// Live data root (design r6, section 4): the committed location the
+    /// current session was composed for, as its identity (root, catalogue id
+    /// and generation); null while no session is current.
+    /// </summary>
+    internal StorageCommitRecord? Commit => Sessions.Current?.Commit;
 
     /// <summary>r6: the status line: the background worker's step or result, or the last owner action's outcome.</summary>
     internal string? WorkText => background?.Progress ?? ActionText;
@@ -542,48 +627,70 @@ internal sealed class StorageLocationRun
     internal bool WorkRunning => backgroundTask is { IsCompleted: false };
 
     /// <summary>
-    /// r6 (design sections 4.3 to 4.6): starts this Ready load's background
-    /// worker, after the cache, the store and the runner were composed. It
-    /// runs only while this installation owns the data root, and only when
-    /// NTFS compression is available. <paramref name="settingOn"/> is read
-    /// again before each file.
+    /// r6 (design sections 4.3 to 4.6): starts the current session's
+    /// background worker, after the cache, the store and the runner were
+    /// composed. It runs only while this installation owns the data root, and
+    /// only when NTFS compression is available. <paramref name="settingOn"/>
+    /// is read again before each file. Live data root: each session gets its
+    /// own worker instance, with its own token source linked to the load's
+    /// stopping token, so handing one off cancels nothing else.
     /// </summary>
     internal void StartBackground(Func<bool> settingOn)
     {
         ArgumentNullException.ThrowIfNull(settingOn);
-        if (!Ready || backgroundTask is not null || slot is not { } own || shutDown)
+        this.settingOn = settingOn;
+        if (Sessions.Current is { } session)
+            StartWorker(session);
+    }
+
+    private void StartWorker(StorageSession session)
+    {
+        if (settingOn is not { } on)
             return;
-        if (!Startup.RootOwned)
+        lock (gate)
         {
-            workMessage = "Stored-file work does not run: this installation does not own the data root (it is used for saved looks and downloads only).";
-            return;
-        }
-        if (Commit is not { } commit)
-        {
-            workMessage = NoLocationRecord;
-            return;
-        }
-        var worker = new StorageBackgroundWorker(new StorageWorkerContext(Layout, commit, locks, slots, own, compression, lease, process,
-            HumanSharedActorRun.HoldFolder)
-        {
-            SettingOn = settingOn,
-            FreeBytes = StorageDestination.FreeBytes,
-            RetentionMarkerSet = () => HumanCatalogueRetentionMarker.IsSet(process, out _),
-        });
-        background = worker;
-        backgroundTask = Task.Run(async () =>
-        {
-            try
+            if (shutDown || slot is not { } own || ReferenceEquals(backgroundSession, session) || !ReferenceEquals(Sessions.Current, session))
+                return;
+            if (!session.Owned)
             {
-                await worker.RunAsync(stopping.Token).ConfigureAwait(false);
+                workMessage = "Stored-file work does not run: this installation does not own the data root (it is used for saved looks and downloads only).";
+                return;
             }
-            catch (Exception exception) when (exception is not OutOfMemoryException)
+            var worker = new StorageBackgroundWorker(new StorageWorkerContext(Layout, session.Commit, locks, slots, own, compression, lease, process,
+                HumanSharedActorRun.HoldFolder)
             {
-                // The type only. An open file entry stays open; the next start counts it as interrupted.
-                if (!shutDown)
-                    log($"RSC storage: stored-file work stopped unexpectedly ({exception.GetType().Name}).");
-            }
-        });
+                SettingOn = on,
+                FreeBytes = StorageDestination.FreeBytes,
+                RetentionMarkerSet = () => HumanCatalogueRetentionMarker.IsSet(process, out _),
+            });
+            var cancel = CancellationTokenSource.CreateLinkedTokenSource(stopping.Token);
+            var task = Task.Run(async () =>
+            {
+                try
+                {
+                    await worker.RunAsync(cancel.Token).ConfigureAwait(false);
+                }
+                catch (Exception exception) when (exception is not OutOfMemoryException)
+                {
+                    // The type only. An open file entry stays open; the next start counts it as interrupted.
+                    if (!shutDown)
+                        log($"RSC storage: stored-file work stopped unexpectedly ({exception.GetType().Name}).");
+                }
+            });
+            background = worker;
+            backgroundTask = task;
+            backgroundCancel = cancel;
+            backgroundSession = session;
+            workerTasks.Add(task);
+            workerTasks.RemoveAll(done => done.IsCompleted && done != task);
+        }
+    }
+
+    /// <summary>Every worker task of this load that has not ended (unload waits for them all).</summary>
+    private Task[] RunningWorkers()
+    {
+        lock (gate)
+            return workerTasks.Where(task => !task.IsCompleted).ToArray();
     }
 
     /// <summary>
@@ -725,7 +832,8 @@ internal sealed class StorageLocationRun
     {
         try
         {
-            return KnownLocations().Where(location => !StorageLayout.SameRoot(location.Root, Startup.ActiveRoot))
+            var active = ActiveRoot;
+            return KnownLocations().Where(location => !StorageLayout.SameRoot(location.Root, active))
                 .Select(location => (location, StorageClearDownloads.Size(Layout, location.Root))).ToList();
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
@@ -864,7 +972,12 @@ internal sealed class StorageLocationRun
         // One 5 s bound for every task this load started (r6 r2): the move, the legacy pass, the background worker and a
         // setting change are waited for together. An in-flight native call is never interrupted; a task still running after
         // the bound keeps its lease, and (ReleaseInUse) this load's storage holds, until it has wholly exited.
-        var tasks = new[] { worker, passWorker, backgroundTask, setting?.Running }.Where(task => task is not null).Select(task => task!).ToArray();
+        CancellationTokenSource? starting;
+        lock (gate)
+            starting = pendingStart;
+        starting?.Cancel();
+        var tasks = new[] { worker, passWorker, setting?.Running, switchTask }.Concat(RunningWorkers()).Where(task => task is not null)
+            .Select(task => task!).ToArray();
         try
         {
             if (tasks.Length != 0)
@@ -879,7 +992,7 @@ internal sealed class StorageLocationRun
         if (passWorker is { IsCompleted: false })
             log("RSC storage: the compression pass did not stop within the 5 s bound (a file's native call may still be running); " +
                 "a reload in this game process waits until it has.");
-        if (tasks.Any(task => !task.IsCompleted && task != worker && task != passWorker))
+        if (tasks.Any(task => !task.IsCompleted && task != worker && task != passWorker && task != switchTask))
             log("RSC storage: stored-file work did not stop within the 5 s bound (a file's native call may still be running); " +
                 "this load's storage holds are kept until it has.");
     }
@@ -893,19 +1006,526 @@ internal sealed class StorageLocationRun
     {
         // r6: the slot, the root hold and the in-use hold protect the files the background worker and a setting change
         // may still touch. If either outlived the unload wait, they are released only when it has wholly exited.
-        if (StorageDeferredRelease.After([backgroundTask, setting?.Running], ReleaseHolds))
+        // Live data root: every worker of this load, the setting change and a switch that outlived the bound keep them.
+        if (StorageDeferredRelease.After([.. RunningWorkers(), setting?.Running, switchTask], ReleaseHolds))
             log("RSC storage: this load's storage holds are kept until its stored-file work has stopped.");
     }
 
-    /// <summary>The slot, then the root hold, then the in-use hold; once.</summary>
+    /// <summary>
+    /// The slot, then every session (each releases its root hold), then the
+    /// in-use hold; once. Handles detached with retained files stay open.
+    /// </summary>
     private void ReleaseHolds()
     {
         if (Interlocked.Exchange(ref released, 1) != 0)
             return;
         Interlocked.Exchange(ref slot, null)?.Dispose();
-        Interlocked.Exchange(ref rootHold, null)?.Dispose();
+        Interlocked.Exchange(ref loadRootHold, null)?.Dispose();
+        foreach (var session in Sessions.Close())
+            session.Dispose();
         Interlocked.Exchange(ref inUse, null)?.Dispose();
     }
+
+    // ---------- Live data root (design r6, sections 2 to 4 and 7) ----------
+
+    /// <summary>The drain's bound (design r6, section 4, step 4): operations in flight must finish within it.</summary>
+    internal static readonly TimeSpan DrainBound = TimeSpan.FromSeconds(30);
+
+    /// <summary>How long the old worker's task is awaited at the handoff (step 6).</summary>
+    internal static readonly TimeSpan WorkerHandoff = TimeSpan.FromSeconds(5);
+
+    internal const string OtherGame =
+        "another game is using RSC storage; close it and try again (older builds of RSC take no slot and are not seen: do not run them on this storage at the same time)";
+
+    internal const string StorageBusy = "storage busy; try again";
+
+    /// <summary>True while a switch runs.</summary>
+    internal bool Switching => Volatile.Read(ref switching) != 0;
+
+    /// <summary>The last switch's step or outcome, for Settings.</summary>
+    internal string? SwitchText
+    {
+        get
+        {
+            lock (gate)
+                return switchText;
+        }
+    }
+
+    private void SwitchSays(string text)
+    {
+        lock (gate)
+            switchText = text;
+    }
+
+    /// <summary>
+    /// The location a switch starts from: the current session's commit, or,
+    /// while storage is unavailable, the record on disk (a switch away from a
+    /// missing drive needs no reload). Null when there is none to read.
+    /// </summary>
+    private StorageCommitRecord? SwitchBasis()
+    {
+        if (Sessions.Current is { } session)
+            return session.Commit;
+        try
+        {
+            return StorageFiles.Read(Layout.CommitPath, out StorageCommitRecord? commit) == StorageReadStatus.Read ? commit : null;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Step 2 of the flow (design r6, section 2): the redirect's checks, read
+    /// only. <paramref name="modFolder"/> is Penumbra's mod folder, read once
+    /// on the framework thread by the caller. A hand copy of a known catalogue
+    /// is reported (<paramref name="isHandCopy"/>), and accepted only with
+    /// <paramref name="separateCopy"/> (D-J). Null when the root may be used.
+    /// </summary>
+    internal string? CheckRoot(string root, string? modFolder, bool separateCopy, out bool isHandCopy)
+    {
+        isHandCopy = false;
+        if (Startup.InstallId is not { } id)
+            return "This installation's id is not in place yet; reload the plugin first.";
+        if (SwitchBasis() is not { } active)
+            return "The storage location record could not be read; choose the first data root instead.";
+        if (MoveRunning || PassRunning)
+            return "A copy of saved looks or a compression pass is running; try again when it has finished.";
+        try
+        {
+            return StorageLiveSwitch.Validate(Layout, id, root, active, Forbidden, modFolder, StorageDestination.LocalFixedDrive, separateCopy, out isHandCopy);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            return $"That folder could not be checked ({exception.GetType().Name}).";
+        }
+    }
+
+    /// <summary>
+    /// Step 3 (design r6, section 2): the read-only scan of a validated root
+    /// (off the framework thread). It creates, writes and deletes nothing, and
+    /// takes no lock on the root. Its figures are only shown.
+    /// </summary>
+    internal StorageScanResult ScanRoot(string root, CancellationToken cancellationToken)
+    {
+        var full = StorageLayout.Normalize(root);
+        var claimed = Startup.InstallId is { } id && Directory.Exists(full) && StorageRootAccess.ReadOwner(full, out var owner) == StorageReadStatus.Read &&
+            owner == id;
+        return new StorageRootScanner(Layout, process, StorageNative.JournalCleanup.Presence)
+            .Scan(full, AppearanceBlobCache.DefaultLimitBytes, claimed, StorageRootScanner.DefaultBound, cancellationToken);
+    }
+
+    /// <summary>
+    /// Step 4, "Use this data root" (design r6, section 4), off the framework
+    /// thread: validate again, prepare the target and compose its prospective
+    /// session, check the other game processes, set the latch and drain (30 s),
+    /// take the maintenance byte and check again, commit, then make the new
+    /// session current and hand the worker off. <paramref name="mode"/> is
+    /// the mode the scan found (a mode already recorded is kept). Before the
+    /// commit, a refusal, a cancellation or an unload undoes everything and
+    /// leaves the target's existing files as they were. Null when the new root
+    /// is in use.
+    /// </summary>
+    internal Task<string?> SwitchAsync(string root, StorageRootMode mode, bool separateCopy, string? modFolder, CancellationToken cancellationToken)
+    {
+        if (shutDown)
+            return Task.FromResult<string?>("The plugin is unloading.");
+        if (Interlocked.CompareExchange(ref switching, 1, 0) != 0)
+            return Task.FromResult<string?>("A data root change is already running.");
+        // A new switch cancels any pending start of an earlier switch's worker (A to B to C: B's worker never starts after C).
+        CancellationTokenSource? starting;
+        lock (gate)
+        {
+            starting = pendingStart;
+            pendingStart = null;
+        }
+        starting?.Cancel();
+        var task = Task.Run(async () =>
+        {
+            try
+            {
+                var refusal = await SwitchCoreAsync(root, mode, separateCopy, modFolder, cancellationToken).ConfigureAwait(false);
+                SwitchSays(refusal is null ? "Saved looks and downloads now use the chosen data root. Nothing was moved, copied or deleted."
+                    : $"The data root was not changed: {refusal.TrimEnd('.')}.");
+                return refusal;
+            }
+            catch (OperationCanceledException)
+            {
+                SwitchSays("The data root change was cancelled; nothing changed.");
+                return "The data root change was cancelled.";
+            }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
+            {
+                // The type only: an exception message may name a path.
+                SwitchSays($"The data root change failed ({exception.GetType().Name}).");
+                return $"The data root change failed ({exception.GetType().Name}).";
+            }
+            finally
+            {
+                Volatile.Write(ref switching, 0);
+            }
+        });
+        lock (gate)
+            switchTask = task;
+        return task;
+    }
+
+    private async Task<string?> SwitchCoreAsync(string root, StorageRootMode mode, bool separateCopy, string? modFolder, CancellationToken cancellationToken)
+    {
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(stopping.Token, cancellationToken);
+        var token = cancel.Token;
+        if (transferFactory is not { } factory)
+            return "appearances are unavailable for this load; reload the plugin";
+        if (Startup.InstallId is not { } id)
+            return "this installation's id is not in place yet; reload the plugin first";
+        if (ProbeHolding())
+            return "the weapon visibility probe holds saved-look files; remove its actor first";
+        var notes = new List<string>();
+        // 1. Validate again.
+        SwitchSays("Checking the data root...");
+        if (CheckRoot(root, modFolder, separateCopy, out _) is { } invalid)
+            return invalid;
+        var active = SwitchBasis()!;
+        var old = Sessions.Current;
+        // An unavailable load takes the in-use lock and a slot (with the maintenance byte) first, as a load does.
+        StorageLockHold? takenInUse = null;
+        StorageSlotHold? takenSlot = null;
+        StorageSession? prospective = null;
+        StorageOperations.Latch? latch = null;
+        IDisposable? gateEntry = null;
+        StorageLockHold? maintenance = null;
+        var committed = false;
+        try
+        {
+            if (old is null)
+            {
+                if (Volatile.Read(ref inUse) is null && (takenInUse = locks.TryInUse(exclusive: false)) is null)
+                    return StorageBusy;
+                if (Volatile.Read(ref slot) is null)
+                {
+                    takenSlot = StorageSlotUse.Begin(slots, Roots.Wait, Roots.UtcNow, out var slotRefusal);
+                    if (takenSlot is null)
+                        return slotRefusal;
+                }
+            }
+            token.ThrowIfCancellationRequested();
+            // 1 and 2: the claim (an owned root only gets its shared hold), the mode recorded first, RSC's empty layout and a catalogue id.
+            SwitchSays("Preparing the data root...");
+            var target = StorageLiveSwitch.Prepare(Layout, Roots, id, root, mode, separateCopy, notes, out var refusal);
+            if (target is null)
+                return refusal;
+            var next = new StorageCommitRecord(StorageCommitRecord.CurrentFormat, active.Generation + 1, target.Root, target.CatalogueId);
+            // 2. The prospective session: a complete count, nothing deleted whatever the root's mode; refusals probed, never cleared.
+            try
+            {
+                var cache = new AppearanceBlobCache(Layout.Cache(target.Root), AppearanceBlobCache.DefaultLimitBytes, AppearanceCacheMode.Prospective);
+                var refusals = StorageSessionRefusals.Probe(Layout.Catalogue(target.Root), process, StorageNative.JournalCleanup, mayClear: false,
+                    HumanCatalogueRetentionMarker.IsSet(process, out var markedCount), markedCount);
+                prospective = new StorageSession(next, Layout.Catalogue(target.Root), target.Mode, target.Owned, cache, factory(cache), refusals, target.Hold);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                target.Hold.Dispose();
+                return $"the download cache there could not be counted in full ({exception.GetType().Name})";
+            }
+            // 3. Other game processes (D-I): an early check, saving a pointless drain.
+            var ownSlot = (takenSlot ?? Volatile.Read(ref slot))?.Slot ?? -1;
+            if (slots.OtherSlotsInUse(ownSlot, StorageRetainedSlots.Read(process)))
+                return OtherGame;
+            token.ThrowIfCancellationRequested();
+            // 4. The latch, then one foreground entry in the gate (the worker finishes its current file and pauses), then the drain.
+            SwitchSays("Waiting for storage work in progress to finish...");
+            latch = Operations.TryLatch();
+            if (latch is null)
+                return "a data root change is already running";
+            var deadline = DateTime.UtcNow + DrainBound;
+            TimeSpan Left()
+            {
+                var left = deadline - DateTime.UtcNow;
+                return left > TimeSpan.Zero ? left : TimeSpan.Zero;
+            }
+            using (var bounded = CancellationTokenSource.CreateLinkedTokenSource(token))
+            {
+                bounded.CancelAfter(Left());
+                try
+                {
+                    gateEntry = await StorageActivityGate.Shared.EnterAsync(bounded.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                {
+                    return StorageBusy;
+                }
+            }
+            if (!await latch.WaitDrainedAsync(Left(), token).ConfigureAwait(false))
+                return StorageBusy;
+            // 5. The maintenance byte (polled every 250 ms within the bound), the slots again, then the commit under the record lock.
+            while ((maintenance = slots.TryMaintenance()) is null)
+            {
+                if (Left() <= TimeSpan.Zero)
+                    return StorageBusy;
+                await Task.Delay(StorageSlotUse.Poll, token).ConfigureAwait(false);
+            }
+            if (slots.OtherSlotsInUse(ownSlot, StorageRetainedSlots.Read(process)))
+                return OtherGame;
+            StorageCommitRecord? written;
+            while (true)
+            {
+                using var record = locks.TryRecord();
+                if (record is not null)
+                {
+                    written = StorageLiveSwitch.Commit(Layout, active, target.Root, target.CatalogueId, Roots.UtcNow(), notes, out refusal);
+                    break;
+                }
+                if (Left() <= TimeSpan.Zero)
+                    return StorageBusy;
+                await Task.Delay(StorageSlotUse.Poll, token).ConfigureAwait(false);
+            }
+            if (written is null)
+                return refusal;
+            if (!StorageLiveSwitch.SameCommit(written, next))
+            {
+                // Defensive: the record names another location than the session was composed for; the next load decides.
+                log("RSC storage: the data root change wrote an unexpected location record; reload the plugin.");
+                return "the location record does not match the change; reload the plugin";
+            }
+            committed = true;
+            // 6. The new session becomes current, and the maintenance byte is released at once.
+            if (takenInUse is not null)
+            {
+                Volatile.Write(ref inUse, takenInUse);
+                if (FileStorageLocks.StreamOf(takenInUse) is { } inUseStream)
+                    StorageInUseRetention.Register(inUseStream);
+                takenInUse = null;
+            }
+            if (takenSlot is not null)
+            {
+                Volatile.Write(ref slot, takenSlot);
+                if (FileStorageSlots.StreamOf(takenSlot) is { } slotStream)
+                    StorageInUseRetention.RegisterSlot(slotStream, takenSlot.Slot, process);
+                takenSlot = null;
+            }
+            if (FileStorageLocks.StreamOf(target.Hold) is { } rootStream)
+                StorageInUseRetention.Register(rootStream);
+            var current = prospective;
+            prospective = null;
+            Sessions.MakeCurrent(current);
+            maintenance.Dispose();
+            maintenance = null;
+            foreach (var note in notes)
+                log("RSC storage: " + note);
+            // The old session's cache stops deleting on its own; the new one leaves prospective mode (a managed root's clean-up
+            // runs now, before the latch is cleared, so no operation is in flight while temporary files are removed).
+            if (old is not null)
+                await old.MakeHandsOffAsync(CancellationToken.None).ConfigureAwait(false);
+            await current.LeaveProspectiveAsync(CancellationToken.None).ConfigureAwait(false);
+            // Folder compression is applied to the new location, from the committed record.
+            if (settingOn is { } on)
+                ApplyFolderCompression(on());
+            ResetSnapshots();
+            // The worker handoff: the old worker's own token is cancelled and its task awaited (5 s); the gate entry is kept until
+            // it has ended, so it cannot open a file; then the new session's worker starts.
+            var entry = gateEntry;
+            gateEntry = null;
+            await HandOffWorkerAsync(current, entry!).ConfigureAwait(false);
+            return null;
+        }
+        finally
+        {
+            // Every path: the latch is cleared (the waiting operations continue, in the new session after a commit).
+            latch?.Dispose();
+            maintenance?.Dispose();
+            gateEntry?.Dispose();
+            if (!committed)
+            {
+                prospective?.Dispose();
+                takenSlot?.Dispose();
+                takenInUse?.Dispose();
+            }
+        }
+    }
+
+    private async Task HandOffWorkerAsync(StorageSession current, IDisposable entry)
+    {
+        Task? oldTask;
+        CancellationTokenSource? oldCancel;
+        lock (gate)
+        {
+            oldTask = backgroundTask;
+            oldCancel = backgroundCancel;
+        }
+        oldCancel?.Cancel();
+        if (oldTask is null || oldTask.IsCompleted || await Task.WhenAny(oldTask, Task.Delay(WorkerHandoff)).ConfigureAwait(false) == oldTask)
+        {
+            entry.Dispose();
+            StartWorker(current);
+            return;
+        }
+        // Not ended within 5 s: the latch is cleared by the caller; the entry stays until the old task ends, then the new worker
+        // starts only if its session is still current and no switch runs. A new switch cancels this pending start.
+        lock (gate)
+            workMessage = "Stored-file work will start at the new data root shortly.";
+        var pending = new CancellationTokenSource();
+        lock (gate)
+            pendingStart = pending;
+        _ = oldTask.ContinueWith(_ =>
+        {
+            entry.Dispose();
+            lock (gate)
+            {
+                if (ReferenceEquals(pendingStart, pending))
+                    pendingStart = null;
+            }
+            if (!pending.IsCancellationRequested && !Switching && ReferenceEquals(Sessions.Current, current))
+                StartWorker(current);
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+    }
+
+    private void ResetSnapshots()
+    {
+        workState.Reset();
+        upgradeNotice.Reset();
+        knownLocations.Reset();
+        clearPending.Reset();
+        lock (gate)
+            folderNotes = [];
+    }
+
+    /// <summary>
+    /// A leftover <c>storage-redirect.json</c> (a test or development build's):
+    /// shown, never applied. Its root, if readable. Read at most every 2 s.
+    /// </summary>
+    internal (bool Present, string? Root) LeftoverRedirect() => leftoverRedirect.Get(() =>
+    {
+        try
+        {
+            return StorageLiveSwitch.LeftoverRedirect(Layout, out var root) ? (true, root) : (false, null);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return (false, null);
+        }
+    });
+
+    /// <summary>
+    /// True when a location record exists to switch from (the current
+    /// session's, or the record on disk while storage is unavailable). False:
+    /// only a first data root can be chosen (<see cref="ChooseFirstRoot"/>).
+    /// Reads the record when no session is current; call it on a click only.
+    /// </summary>
+    internal bool HasLocationRecord() => SwitchBasis() is not null;
+
+    /// <summary>"Dismiss" a leftover redirect record (RSC's own configuration, not content). True when none remains.</summary>
+    internal bool DismissRedirect()
+    {
+        try
+        {
+            return StorageLiveSwitch.DismissRedirect(Layout);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+        finally
+        {
+            leftoverRedirect.Reset();
+        }
+    }
+
+    /// <summary>
+    /// One top-level storage operation in the current session, for an
+    /// explicit action off the framework thread: it waits while a switch holds
+    /// the latch, then works in the session current at that moment.
+    /// </summary>
+    private async Task<string> InSessionAsync(Func<StorageSession, Task<string>> work, CancellationToken cancellationToken)
+    {
+        using var operation = await Operations.EnterAsync(cancellationToken).ConfigureAwait(false);
+        using var use = Sessions.Capture();
+        if (use is null)
+            return "Saved looks and downloads are unavailable at this load.";
+        if (MoveRunning || PassRunning)
+            return "A copy of saved looks or a compression pass is running; try again when it has finished.";
+        return await work(use.Session).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Scan/Refresh (design r6, section 3): the download cache's index is
+    /// rebuilt (within its bound; an unfinished rebuild swaps nothing and
+    /// keeps every new reservation refused until a complete recount), then the
+    /// read-only scanner runs. Nothing is deleted. The saved-look list is read
+    /// again by the caller.
+    /// </summary>
+    internal async Task<(AppearanceCacheRebuild? Rebuild, StorageScanResult? Scan, string? Refusal)> RefreshAsync(CancellationToken cancellationToken)
+    {
+        AppearanceCacheRebuild? rebuild = null;
+        StorageScanResult? scan = null;
+        var refusal = await InSessionAsync(async session =>
+        {
+            rebuild = await session.Cache.RebuildIndexAsync(AppearanceBlobCache.RebuildBound, cancellationToken).ConfigureAwait(false);
+            var claimed = session.Owned;
+            var root = session.Root ?? Layout.ConfigDirectory;
+            scan = session.Root is null
+                ? null
+                : new StorageRootScanner(Layout, process, StorageNative.JournalCleanup.Presence)
+                    .Scan(root, AppearanceBlobCache.DefaultLimitBytes, claimed, StorageRootScanner.DefaultBound, cancellationToken);
+            return string.Empty;
+        }, cancellationToken).ConfigureAwait(false);
+        return (rebuild, scan, refusal.Length == 0 ? null : refusal);
+    }
+
+    /// <summary>"Clear unused downloads" (section 7), confirmed: unused cache entries only.</summary>
+    internal Task<string> ClearUnusedDownloadsAsync(CancellationToken cancellationToken) => InSessionAsync(async session =>
+        Removed("unused download(s)", await session.Cache.ClearUnusedAsync(cancellationToken).ConfigureAwait(false)), cancellationToken);
+
+    /// <summary>"Remove damaged downloads" (section 7), confirmed: the entries verification marked unusable here.</summary>
+    internal Task<string> RemoveDamagedDownloadsAsync(CancellationToken cancellationToken) => InSessionAsync(async session =>
+        Removed("damaged download(s)", await session.Cache.RemoveDamagedAsync(cancellationToken).ConfigureAwait(false)), cancellationToken);
+
+    /// <summary>"Remove leftover temporary files" (section 7), confirmed: RSC's own temporary names in the cache's and the store's folders.</summary>
+    internal Task<string> RemoveLeftoverTemporaryFilesAsync(CancellationToken cancellationToken) => InSessionAsync(async session =>
+    {
+        var cache = await session.Cache.RemoveLeftoverTemporaryFilesAsync(cancellationToken).ConfigureAwait(false);
+        var store = session.Store().RemoveLeftoverTemporaryFiles();
+        return $"Removed {cache.Removed + store} leftover temporary file(s); nothing else was touched.";
+    }, cancellationToken);
+
+    /// <summary>What "Let RSC manage this data root" would remove at its first trim, at most (for the confirmation).</summary>
+    internal long BytesAboveLimit => Sessions.Current?.Cache.BytesAboveLimit ?? 0;
+
+    /// <summary>
+    /// "Let RSC manage this data root" (section 7), confirmed: the mode is
+    /// recorded as managed, then the cache trims to its limit and verification
+    /// removes damaged entries again, as on any managed root.
+    /// </summary>
+    internal Task<string> ManageRootAsync(CancellationToken cancellationToken) => InSessionAsync(async session =>
+    {
+        if (session.Root is not { } root)
+            return "The settings folder's default is always managed.";
+        if (!StorageRootModes.Set(Layout, root, StorageRootMode.Managed, Roots.UtcNow()))
+            return "The data root's mode could not be recorded; nothing changed.";
+        return Removed("download(s) above the limit", await session.Cache.ManageAsync(cancellationToken).ConfigureAwait(false)) +
+            " RSC manages this data root from now on.";
+    }, cancellationToken);
+
+    /// <summary>
+    /// "Clear the stale retention record" (section 4, step 2), confirmed: the
+    /// guarded clear a managed load makes (only a record whose process is
+    /// positively absent, only the bytes probed), then the session's refusals
+    /// are probed again.
+    /// </summary>
+    internal Task<string> ClearStaleRetentionAsync(CancellationToken cancellationToken) => InSessionAsync(session =>
+    {
+        var state = HumanCatalogueJournal.ClearStale(session.CatalogueRoot, process, StorageNative.JournalCleanup);
+        session.Refresh(StorageSessionRefusals.Probe(session.CatalogueRoot, process, StorageNative.JournalCleanup, mayClear: false,
+            HumanCatalogueRetentionMarker.IsSet(process, out var markedCount), markedCount));
+        return Task.FromResult(state == HumanCatalogueJournalState.Cleared
+            ? "The stale retention record was cleared."
+            : "The retention record was not cleared: its process may still be running, or it changed.");
+    }, cancellationToken);
+
+    private static string Removed(string what, AppearanceCacheTrim trim) =>
+        $"Removed {trim.Removed} {what} ({trim.RemovedBytes} bytes); {trim.Kept} kept.";
 
     /// <summary>
     /// r1: Penumbra's mod folder through its <c>GetModDirectory</c> read (the

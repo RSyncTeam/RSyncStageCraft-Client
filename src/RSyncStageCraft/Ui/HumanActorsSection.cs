@@ -393,6 +393,8 @@ internal sealed class HumanActorsSection
         {
             try
             {
+                // Live data root: one top-level storage operation, in the session this draw read.
+                using var storage = await connection.EnterAppearanceAsync(authoring, CancellationToken.None).ConfigureAwait(false);
                 var (result, rows) = await HumanLookCatalogue.LoadAsync(authoring.Client, self, CancellationToken.None).ConfigureAwait(false);
                 if (result.Succeeded)
                 {

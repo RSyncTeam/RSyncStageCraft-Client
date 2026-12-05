@@ -1,3 +1,5 @@
+using RSyncStageCraft.Core.Actors.Humans;
+
 namespace RSyncStageCraft.Core.Storage;
 
 /// <summary>r6 (design section 4.6, D-B): one load's slot, held for as long as the load uses the storage.</summary>
@@ -23,6 +25,15 @@ public interface IStorageSlots
 
     /// <summary>True when any slot other than <paramref name="ownSlot"/> is held now, by any handle, this process included. Unreadable counts as true.</summary>
     bool OtherSlotsInUse(int ownSlot);
+
+    /// <summary>
+    /// Live data root (design r6, section 4, step 5): as <see cref="OtherSlotsInUse(int)"/>,
+    /// not counting <paramref name="excluded"/>: the slots that earlier loads
+    /// of this game process keep with retained files (they do no more work).
+    /// <paramref name="ownSlot"/> is -1 when the caller holds none. The default
+    /// implementation excludes none of them, so it never under-counts.
+    /// </summary>
+    bool OtherSlotsInUse(int ownSlot, IReadOnlySet<int> excluded) => OtherSlotsInUse(ownSlot);
 
     /// <summary>
     /// r6 r4: false where byte-range locks are not available (see
@@ -103,8 +114,11 @@ public sealed class FileStorageSlots : IStorageSlots
         return null;
     }
 
-    public bool OtherSlotsInUse(int ownSlot)
+    public bool OtherSlotsInUse(int ownSlot) => OtherSlotsInUse(ownSlot, new HashSet<int>());
+
+    public bool OtherSlotsInUse(int ownSlot, IReadOnlySet<int> excluded)
     {
+        ArgumentNullException.ThrowIfNull(excluded);
         // Unsupported counts as in use, like an unreadable lock file.
         if (!lockingAllowed || !OperatingSystem.IsWindows())
             return true;
@@ -113,7 +127,7 @@ public sealed class FileStorageSlots : IStorageSlots
             return true;
         for (var slot = 0; slot < Slots; slot++)
         {
-            if (slot == ownSlot)
+            if (slot == ownSlot || excluded.Contains(slot))
                 continue;
             if (!TryLock(stream, slot))
                 return true;
@@ -209,6 +223,64 @@ public sealed class FileStorageSlots : IStorageSlots
             {
             }
         }
+    }
+}
+
+/// <summary>
+/// Live data root (design r6, section 4, step 5): the slots that earlier
+/// loads of this game process keep with retained files, recorded process-wide
+/// (an environment variable of this process, as the same-process marker is,
+/// so a reload of the plugin still reads it). A switch does not count them:
+/// such a load has ended and does no more work. A value this format does not
+/// read excludes nothing (the switch is then refused while they are held).
+/// </summary>
+public static class StorageRetainedSlots
+{
+    public const string Variable = "RSC_STORAGE_RETAINED_SLOTS";
+    private const string Format = "rsc-retained-slots-1";
+
+    /// <summary>Adds <paramref name="slot"/> to this process's record; false when it could not be written.</summary>
+    public static bool Record(HumanCatalogueProcess process, int slot)
+    {
+        if (slot is < 0 or >= FileStorageSlots.Slots)
+            return false;
+        try
+        {
+            var slots = new SortedSet<int>(Read(process)) { slot };
+            Environment.SetEnvironmentVariable(Variable, $"{Format} {process.Id} {process.StartTicksUtc} {string.Join(',', slots)}",
+                EnvironmentVariableTarget.Process);
+            return Read(process).Contains(slot);
+        }
+        catch (Exception exception) when (exception is ArgumentException or System.Security.SecurityException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>The slots recorded for <paramref name="process"/>; empty when none, another process's, or unreadable.</summary>
+    public static IReadOnlySet<int> Read(HumanCatalogueProcess process)
+    {
+        var found = new HashSet<int>();
+        string? value;
+        try
+        {
+            value = Environment.GetEnvironmentVariable(Variable, EnvironmentVariableTarget.Process);
+        }
+        catch (System.Security.SecurityException)
+        {
+            return found;
+        }
+        var parts = value?.Split(' ');
+        if (parts is not { Length: 4 } || parts[0] != Format || !int.TryParse(parts[1], out var id) || !long.TryParse(parts[2], out var start) ||
+            id != process.Id || start != process.StartTicksUtc)
+            return found;
+        foreach (var item in parts[3].Split(',', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (!int.TryParse(item, out var slot) || slot is < 0 or >= FileStorageSlots.Slots)
+                return new HashSet<int>();
+            found.Add(slot);
+        }
+        return found;
     }
 }
 

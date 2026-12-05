@@ -192,54 +192,43 @@ internal sealed class PluginConnection
         Storage = new StorageLocationRun(new StorageLayout(paths.ConfigDirectory), HumanCatalogueRun.CurrentProcess(),
             StorageLocationRun.ForbiddenRoots(pluginInterface, paths.ConfigDirectory), StorageLocationRun.PenumbraModFolder(pluginInterface), log);
         var storage = Storage.Startup;
-        AppearanceBlobCache? appearanceCache = null;
-        AppearanceTransferClient? appearanceTransfer = null;
-        if (storage is not { Kind: StorageStartupKind.Ready, CatalogueRoot: not null, CacheRoot: not null })
+        // Live data root (design r6, section 4): a session's cache and transfer client are composed with this connection's
+        // settings; a Ready load composes its first session now, and a switch composes later ones in the running load.
+        Storage.UseTransfer(cache => new AppearanceTransferClient(CurrentSettings, cache));
+        StorageSession? session = null;
+        if (storage.Kind == StorageStartupKind.Ready)
         {
-            Appearance = null;
-            AppearanceCache = null;
-            hv5 = null;
+            session = Storage.ComposeAtLoad(out var sessionRefusal);
+            if (session is null)
+                log($"RSC appearances are unavailable: {sessionRefusal}.");
+            else
+                // S2: the folder attribute, after the cache's constructor created its folders and before any RSC write.
+                // r1: with the setting on, this also creates the saved-look store's blobs folder before the store is made,
+                // so a fresh install's first saves are compressed at this load.
+                Storage.ApplyFolderCompression(Configuration.CompressNewFiles);
+        }
+        else
+        {
             log(storage.Kind switch
             {
                 StorageStartupKind.MoveStarting =>
                     "RSC appearances are unavailable for this load: saved looks are being moved; reload the plugin when the move has finished.",
                 StorageStartupKind.CompressionStarting =>
                     "RSC appearances are unavailable for this load: saved looks and downloads are being compressed; reload the plugin when it has finished.",
-                _ => "RSC appearances are unavailable for this load: the storage location is unavailable (see Settings, Storage).",
+                _ => "RSC appearances are unavailable for this load: the storage location is unavailable (see Settings, Storage, to choose a data root).",
             });
         }
-        else
+        // The human looks: the local catalogue's capture and list, and the shared human host and its steps (HV-6), composed inside
+        // the catalogue's run. Both builds; no dev-plugin condition. Live data root: composed at every load except while a move or
+        // a compression pass owns the storage, with the session source (empty while storage is unavailable, until a switch).
+        if (storage.Kind is not (StorageStartupKind.MoveStarting or StorageStartupKind.CompressionStarting))
         {
             try
             {
-                appearanceCache = new AppearanceBlobCache(storage.CacheRoot!);
-                // S2: the folder attribute, after the cache's constructor created its folders and before any RSC write (no transfer client yet).
-                // r1: with the setting on, this also creates the saved-look store's blobs folder before the store is built below,
-                // so a fresh install's first saves are compressed at this load.
-                Storage.ApplyFolderCompression(Configuration.CompressNewFiles);
-                appearanceTransfer = new AppearanceTransferClient(CurrentSettings, appearanceCache);
-                AppearanceCache = appearanceCache;
-                // Candidate P: the older format-1 capture is retired; the entries are listed and managed through the transfer client.
-                Appearance = new AppearanceAuthoring(appearanceTransfer);
-            }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-            {
-                appearanceCache = null;
-                appearanceTransfer = null;
-                Appearance = null;
-                AppearanceCache = null;
-                log("RSC appearances are unavailable: the appearance cache folder could not be prepared.");
-            }
-            // The human looks: the local catalogue's capture and list, and the shared human host and its steps (HV-6),
-            // composed inside the catalogue's run (it needs the appearance transfer and cache). Both builds; no dev-plugin condition.
-            try
-            {
-                var sharedServices = appearanceCache is not null && appearanceTransfer is not null
-                    ? new HumanSharedServices(appearanceTransfer, appearanceCache, Editor, () => Service.SelfUserId, () => location.Current?.Scene,
-                        () => Service.Status.State, HumanLooks, () => Service.SessionSerial)
-                    : null;
+                var sharedServices = new HumanSharedServices(Storage.Sessions, Editor, () => Service.SelfUserId, () => location.Current?.Scene,
+                    () => Service.Status.State, HumanLooks, () => Service.SessionSerial, Storage.Operations);
                 hv5 = new HumanCatalogueRun(pluginInterface, framework, clientState, condition, objects, data, playerState,
-                    paths.ConfigDirectory, storage.CatalogueRoot!,
+                    paths.ConfigDirectory, Storage.Sessions, Storage.Operations,
                     // Coexistence: the shared human shares the actor limit with creatures, counted exactly as the creature host admits
                     // against it: its owned actors plus its unresolved objects (current and dropped abandoned records; never the
                     // lifetime AbandonedCount).
@@ -255,6 +244,11 @@ internal sealed class PluginConnection
                     humanHost = sharedHost;
                 else
                     log("RSC HV-6 not composed: appearances are unavailable.");
+                // Live data root (design r6, section 5): a session drains while a hold set tagged with it holds a file.
+                var shared = hv5.Shared;
+                var run = hv5;
+                Storage.Holding = drained => shared?.Holding(drained) == true;
+                Storage.ProbeHolding = () => run.ProbeHolding;
                 // I1: the human gizmo sends only through HV-6's run.
                 if (hv5.Shared is { } sharedRun)
                 {
@@ -275,9 +269,9 @@ internal sealed class PluginConnection
                 hv5 = null;
                 log($"RSC HV-5 runner not loaded ({exception.GetType().Name}).");
             }
-            // r6 (design section 4.3): the background worker starts once the cache, the store and the runner are composed.
-            if (appearanceCache is not null)
-                Storage.StartBackground(() => Configuration.CompressNewFiles);
+            // r6 (design section 4.3): the background worker starts once the cache, the store and the runner are composed (live data
+            // root: for the current session, and for each later session at its switch).
+            Storage.StartBackground(() => Configuration.CompressNewFiles);
         }
         framework.Update += OnFrameworkUpdate;
         location.Changed += OnLocationChanged;
@@ -324,14 +318,46 @@ internal sealed class PluginConnection
     internal RSyncStageCraftRuntime Runtime { get; }
     internal ServerConnectionService Service { get; }
 
-    /// <summary>The owner's appearance capture and catalogue.</summary>
-    internal AppearanceAuthoring? Appearance { get; }
+    /// <summary>
+    /// The owner's appearance capture and catalogue. Live data root: the
+    /// current storage session's; null while storage is unavailable.
+    /// </summary>
+    internal AppearanceAuthoring? Appearance => Storage.Sessions.Current?.Authoring;
 
     /// <summary>S1: this load's appearance-data location, its pending choice and any move worker, for Settings, Storage.</summary>
     internal StorageLocationRun Storage { get; }
 
-    /// <summary>T-1: the download cache, for Settings, Storage (its root and in-memory use only); null when it could not be prepared.</summary>
-    internal AppearanceBlobCache? AppearanceCache { get; }
+    /// <summary>T-1: the download cache, for Settings, Storage (its root and in-memory use only). Live data root: the current session's.</summary>
+    internal AppearanceBlobCache? AppearanceCache => Storage.Sessions.Current?.Cache;
+
+    /// <summary>
+    /// Live data root (design r6, section 4): one top-level storage operation
+    /// for an authoring call started from the UI, off the framework thread.
+    /// It waits while a switch holds the latch, then keeps one use of the
+    /// session current at that moment. Refused (an exception) when the
+    /// session changed since <paramref name="captured"/> was read, or there is none.
+    /// </summary>
+    internal async Task<IDisposable> EnterAppearanceAsync(AppearanceAuthoring? captured, CancellationToken cancellationToken)
+    {
+        var operation = await Storage.Operations.EnterAsync(cancellationToken).ConfigureAwait(false);
+        var use = Storage.Sessions.Capture();
+        if (use is null || !ReferenceEquals(use.Session.Authoring, captured))
+        {
+            use?.Dispose();
+            operation.Dispose();
+            throw new StorageSessionChangedException();
+        }
+        return new AppearanceUse(operation, use);
+    }
+
+    private sealed class AppearanceUse(StorageOperations.StorageOperation operation, StorageSessionUse use) : IDisposable
+    {
+        public void Dispose()
+        {
+            use.Dispose();
+            operation.Dispose();
+        }
+    }
 
     internal bool HasStoredKey
     {
@@ -542,7 +568,6 @@ internal sealed class PluginConnection
             catch (AggregateException)
             {
             }
-            Appearance?.Client.Dispose();
         }
         finally
         {
@@ -613,6 +638,15 @@ internal sealed class PluginConnection
         catch (Exception exception)
         {
             log($"RSC HV-5 tick error ({exception.GetType().Name}).");
+        }
+        try
+        {
+            // Live data root: old sessions that nothing uses or holds any more are disposed.
+            Storage.Sweep();
+        }
+        catch (Exception exception)
+        {
+            log($"RSC storage session check error ({exception.GetType().Name}).");
         }
     }
 
@@ -822,5 +856,14 @@ internal sealed class PluginConnection
     {
         lock (gate)
             return new(Configuration.ServerEndpoint, accessKey, Configuration.ConnectEnabled);
+    }
+}
+
+/// <summary>Live data root: the storage session changed (a data root switch) between the UI's read and the operation's start; try again.</summary>
+internal sealed class StorageSessionChangedException : InvalidOperationException
+{
+    public StorageSessionChangedException()
+        : base("The data root changed; try again.")
+    {
     }
 }

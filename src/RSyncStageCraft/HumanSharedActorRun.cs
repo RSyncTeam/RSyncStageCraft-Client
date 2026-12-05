@@ -11,24 +11,29 @@ using RSyncStageCraft.Core.Furniture;
 using RSyncStageCraft.Core.Location;
 using RSyncStageCraft.Core.Protocol;
 using RSyncStageCraft.Core.Receiver;
+using RSyncStageCraft.Core.Storage;
 
 namespace RSyncStageCraft;
 
 /// <summary>
-/// What HV-6 needs from the connection: the appearance transfer and cache, the object sends, the account and the place.
+/// What HV-6 needs from the connection: the storage sessions (each with its appearance transfer, cache and store), the object
+/// sends, the account and the place.
 /// I1: the connection state, for the Upload entry gate (SyncReady); unknown is treated as not SyncReady.
 /// Upload &amp; Publish: the human-look selection Actors reads, and the synced connection's serial
 /// (<c>ServerConnectionService.SessionSerial</c>), which ties the action's completion to the connection it started on.
+/// Live data root (design r6, section 4): each preparation, share, unshare and editor send is one top-level storage operation
+/// (<paramref name="Operations"/>), and works in the one session it captured at its start (<paramref name="Sessions"/>).
+/// Null sessions only under the host test seam, whose ports download nothing.
 /// </summary>
 internal sealed record HumanSharedServices(
-    AppearanceTransferClient Transfer,
-    AppearanceBlobCache Cache,
+    StorageSessionSource? Sessions,
     FurnitureEditor Editor,
     Func<RscUserId?> Self,
     Func<SceneLocation?> Here,
     Func<ServerConnectionState>? State = null,
     HumanLookSelection? Looks = null,
-    Func<long>? Session = null);
+    Func<long>? Session = null,
+    StorageOperations? Operations = null);
 
 /// <summary>
 /// HV-6: the shared human actor's connected host and its steps, in both
@@ -108,7 +113,8 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     private readonly Func<HumanCatalogueVersions> versions;
     private readonly HumanSharedServices services;
     private readonly Action<string> log;
-    private readonly string? loadRefusal;
+    // Live data root: the current session's refusal (with the shared journal's), read when it is needed.
+    private readonly Func<string?> loadRefusal;
     // C20: one retention coordinator for the hold root, one scheduler token for every human pipeline.
     private readonly HumanRetentionCoordinator retention;
     private readonly HumanStepScheduler scheduler = new();
@@ -204,6 +210,18 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
 
         public string? PreparationRefused { get; set; }
 
+        private StorageSessionUse? storageUse;
+
+        /// <summary>
+        /// Live data root: the session the preparation captured, kept with its
+        /// result until the hold set is tagged and has taken the files.
+        /// </summary>
+        public StorageSessionUse? StorageUse => Volatile.Read(ref storageUse);
+
+        public void KeepStorageUse(StorageSessionUse? use) => Interlocked.Exchange(ref storageUse, use)?.Dispose();
+
+        public void DropStorageUse() => Interlocked.Exchange(ref storageUse, null)?.Dispose();
+
         /// <summary>C20 r1 (F1): admitted, waiting for a preparation slot (game thread).</summary>
         public bool AwaitingSlot { get; set; } = true;
 
@@ -249,7 +267,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         HumanCatalogueProcess process,
         HumanSharedServices services,
         Action<string> log,
-        string? loadRefusal = null,
+        Func<string?>? loadRefusal = null,
         Func<int>? creaturePlaces = null)
     {
         ArgumentNullException.ThrowIfNull(framework);
@@ -262,14 +280,14 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         this.versions = versions ?? throw new ArgumentNullException(nameof(versions));
         this.services = services ?? throw new ArgumentNullException(nameof(services));
         this.log = log ?? throw new ArgumentNullException(nameof(log));
-        this.loadRefusal = loadRefusal;
+        this.loadRefusal = loadRefusal ?? (() => null);
         ArgumentException.ThrowIfNullOrWhiteSpace(holdRoot);
         // The native backend, the three adapters and the world data: built here only, shared by every pipeline.
         var backend = new HumanActorNativeBackend();
         var penumbraIpc = new HumanActorPenumbraIpc(pluginInterface);
         var glamourerIpc = new HumanActorGlamourerIpc(pluginInterface, () => Interlocked.Read(ref generation));
         var customizePlusIpc = new HumanActorCustomizePlusIpc(pluginInterface, () => Interlocked.Read(ref generation));
-        ports = new NativePorts(framework, backend, penumbraIpc, glamourerIpc, customizePlusIpc, new HumanActorWorldData(data, playerState), services, versions);
+        ports = new NativePorts(framework, backend, penumbraIpc, glamourerIpc, customizePlusIpc, new HumanActorWorldData(data, playerState), versions);
         retention = new HumanRetentionCoordinator(holdRoot, process, log, LogPrefix);
     }
 
@@ -289,7 +307,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         HumanRetentionCoordinator retention,
         HumanSharedServices services,
         Action<string> log,
-        string? loadRefusal = null,
+        Func<string?>? loadRefusal = null,
         Func<int>? creaturePlaces = null)
     {
         this.ports = ports ?? throw new ArgumentNullException(nameof(ports));
@@ -300,7 +318,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         this.retention = retention ?? throw new ArgumentNullException(nameof(retention));
         this.services = services ?? throw new ArgumentNullException(nameof(services));
         this.log = log ?? throw new ArgumentNullException(nameof(log));
-        this.loadRefusal = loadRefusal;
+        this.loadRefusal = loadRefusal ?? (() => null);
     }
 
     /// <summary>
@@ -418,7 +436,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     /// load-time journal refusal, a latched STOP or retained holds), from the
     /// load refusal and the last published snapshot only; null when none holds.
     /// </summary>
-    internal string? PlaceBlock => HumanPlaceGuard.Block(loadRefusal, HostStatus);
+    internal string? PlaceBlock => HumanPlaceGuard.Block(loadRefusal(), HostStatus);
 
     /// <summary>I1 r1 (any thread): counts each Upload entry that ended (any outcome), so Appearances refreshes once after it.</summary>
     internal int UploadsEnded => Volatile.Read(ref uploadsEnded);
@@ -429,6 +447,13 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     /// <summary>TP (any thread): the running Upload entry's stage (null when none runs) and the last outcome, read as one record.</summary>
     internal HumanUploadState Upload => uploadView.Current;
     internal bool CommandRunning { get { lock (gate) return command is { IsCompleted: false }; } }
+
+    /// <summary>
+    /// Live data root (design r6, section 5), any thread: true while a hold set
+    /// tagged with <paramref name="session"/> holds a file (active, or retained
+    /// until the game exits). That session is then not disposed.
+    /// </summary>
+    internal bool Holding(StorageSession session) => retention.Holding(session);
 
     /// <summary>True while a shared human is followed, prepared or drawn, or any hold is active or retained (a capture or an HV-5 spawn is then refused).</summary>
     internal bool Busy
@@ -518,12 +543,14 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             if (pipeline.Leaving is not null)
             {
                 ready?.Abandon();
+                pipeline.DropStorageUse();
                 Leave(pipeline);
                 continue;
             }
             if (refusal is not null && !pipeline.Started)
             {
                 ready?.Abandon();
+                pipeline.DropStorageUse();
                 End(pipeline, refusal, "no longer prepared");
                 continue;
             }
@@ -531,13 +558,17 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             {
                 // Never set apart from its payload; refused rather than left waiting.
                 ready.Abandon();
+                pipeline.DropStorageUse();
                 End(pipeline, "its weapon setting could not be applied", "no longer prepared");
                 continue;
             }
             if (ready is not null)
             {
                 if (pipeline.Started)
+                {
                     ready.Abandon();
+                    pipeline.DropStorageUse();
+                }
                 else if (scheduler.Request(pipeline.ObjectId.Value, HumanStepClass.Progress))
                 {
                     Start(pipeline, ready, glamourer!, target!);
@@ -636,8 +667,8 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     /// </summary>
     private string? AdmissionBlock()
     {
-        if (loadRefusal is not null)
-            return loadRefusal;
+        if (loadRefusal() is { } refusal)
+            return refusal;
         if (StopReason is not null)
             return "an earlier step stopped; nothing is retried until unload";
         return retention.Retained is var held and > 0
@@ -677,7 +708,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             here.Select(human => human.ObjectId).ToArray(), exit, null, null, false,
             HumanActorPhase.None, refused, removed, StopReason,
             retention.Active > 0 || LiveCount != 0,
-            loadRefusal, retention.Retained, here.Select(human => human.AppearanceBundleId).ToArray(), states, waiting, queues));
+            loadRefusal(), retention.Retained, here.Select(human => human.AppearanceBundleId).ToArray(), states, waiting, queues));
         if (!built.Same(Volatile.Read(ref hostStatus)))
             Volatile.Write(ref hostStatus, built);
     }
@@ -773,7 +804,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
                 }
                 if (step == HumanSharedStep.Remove)
                 {
-                    task = Report("remove", services.Editor.DeleteAsync(own, token), own.ObjectId);
+                    task = Report("remove", CountedAsync(() => services.Editor.DeleteAsync(own, token)), own.ObjectId);
                     break;
                 }
                 if (OwnPlacementNow(out _, out var refusal) is not { } placement)
@@ -781,7 +812,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
                     log(LogPrefix + $"move refused: {refusal}.");
                     return;
                 }
-                task = Report("move", services.Editor.SetHumanTransformAsync(own, placement.Position, placement.Rotation, token), own.ObjectId);
+                task = Report("move", CountedAsync(() => services.Editor.SetHumanTransformAsync(own, placement.Position, placement.Rotation, token)), own.ObjectId);
                 break;
             }
         }
@@ -817,6 +848,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
                 pipeline.Prepared?.Abandon();
                 pipeline.Prepared = null;
                 pipeline.PreparedGlamourer = null;
+                pipeline.DropStorageUse();
                 pipeline.Cancel.Cancel();
             }
         }
@@ -997,12 +1029,19 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         string? refusal = null;
         HumanCatalogueSpawnReady? ready = null;
         HumanGlamourerPayload? glamourer = null;
+        // Live data root (design r6, section 4): one top-level storage operation from the download to the hold, in the one
+        // session captured once the switch's latch let it through; the session's use stays with a stored result.
+        StorageWork? storage = null;
         try
         {
             try
             {
-                // TP: the sink holds this pipeline instance, never the object id.
-                (ready, refusal) = await ports.PrepareAsync(target, read, Say, pipeline.Report, cancellationToken).ConfigureAwait(false);
+                storage = await EnterStorageAsync(cancellationToken).ConfigureAwait(false);
+                if (storage is null)
+                    refusal = StorageUnavailable;
+                else
+                    // TP: the sink holds this pipeline instance, never the object id.
+                    (ready, refusal) = await ports.PrepareAsync(target, storage.Session, read, Say, pipeline.Report, cancellationToken).ConfigureAwait(false);
                 if (ready is not null)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -1040,6 +1079,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
                     {
                         pipeline.Prepared = ready;
                         pipeline.PreparedGlamourer = glamourer;
+                        pipeline.KeepStorageUse(storage?.TakeUse());
                     }
                     else
                     {
@@ -1053,8 +1093,56 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         }
         finally
         {
+            storage?.Dispose();
             lock (gate)
                 preparing--;
+        }
+    }
+
+    internal const string StorageUnavailable = "saved looks and downloads are unavailable (see Settings, Storage)";
+
+    /// <summary>
+    /// Live data root (design r6, section 4): one top-level storage operation,
+    /// counted where it starts (it waits, asynchronously, while a switch holds
+    /// the latch), then one use of the session current at that moment. Null
+    /// when no session is current. Under the host test seam (no session
+    /// source) only the operation is counted.
+    /// </summary>
+    private async Task<StorageWork?> EnterStorageAsync(CancellationToken cancellationToken)
+    {
+        var operation = services.Operations is { } operations ? await operations.EnterAsync(cancellationToken).ConfigureAwait(false) : null;
+        if (services.Sessions is not { } sessions)
+            return new StorageWork(operation, null);
+        if (sessions.Capture() is { } use)
+            return new StorageWork(operation, use);
+        operation?.Dispose();
+        return null;
+    }
+
+    /// <summary>An editor send: one top-level operation around it (no session: it writes no stored file).</summary>
+    private async Task<T> CountedAsync<T>(Func<Task<T>> send)
+    {
+        using var storage = await EnterStorageAsync(stopping.Token).ConfigureAwait(false);
+        return await send().ConfigureAwait(false);
+    }
+
+    /// <summary>The store a step reads: the captured session's (the test seam's own store otherwise).</summary>
+    private HumanCatalogueStore StoreOf(StorageWork storage) => storage.Session?.Store() ?? store();
+
+    /// <summary>A counted operation and the session use it captured; disposing ends both (a use taken out stays).</summary>
+    private sealed class StorageWork(StorageOperations.StorageOperation? operation, StorageSessionUse? use) : IDisposable
+    {
+        private StorageSessionUse? use = use;
+
+        public StorageSession? Session { get; } = use?.Session;
+
+        /// <summary>The use, handed to a stored preparation result; it is no longer ended here.</summary>
+        public StorageSessionUse? TakeUse() => Interlocked.Exchange(ref use, null);
+
+        public void Dispose()
+        {
+            Interlocked.Exchange(ref use, null)?.Dispose();
+            operation?.Dispose();
         }
     }
 
@@ -1071,6 +1159,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         if (AdmissionBlock() is { } blocked)
         {
             ready.Abandon();
+            pipeline.DropStorageUse();
             End(pipeline, blocked, "no longer prepared");
             return;
         }
@@ -1079,6 +1168,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         if (profileRefusal is not null)
         {
             ready.Abandon();
+            pipeline.DropStorageUse();
             End(pipeline, profileRefusal, "no longer prepared");
             return;
         }
@@ -1093,7 +1183,12 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             $"weapon {Weapon(pipeline.Visibility)}.");
         pipeline.State = target;
         pipeline.Started = true;
-        if (!pipeline.Session.Start(ready, plan) && baseline.LiveCount == 0)
+        // Live data root (design r6, section 5): the hold set is tagged with the session its files come from before it
+        // takes them, so that session drains until they are released; the preparation's use then ends.
+        retention.Tag(pipeline.Holds, pipeline.StorageUse?.Session);
+        var started = pipeline.Session.Start(ready, plan);
+        pipeline.DropStorageUse();
+        if (!started && baseline.LiveCount == 0)
             EndedByItself(pipeline);
     }
 
@@ -1192,6 +1287,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             pipeline.Prepared = null;
             pipeline.PreparedGlamourer = null;
         }
+        pipeline.DropStorageUse();
         // C20 r1 (F3): its hold set refuses every later take; an empty one is unregistered, one still holding stays.
         retention.Retire(pipeline.Holds);
     }
@@ -1289,14 +1385,15 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     }
 
     /// <summary>Off the framework thread: the local entry (read only) and its format-3 package, by label.</summary>
-    private HumanSharedPackage? Package(string labelText, bool withProfile, RscUserId self, HumanCatalogueVersions running, out string? refusal)
+    private static HumanSharedPackage? Package(HumanCatalogueStore store, string labelText, bool withProfile, RscUserId self, HumanCatalogueVersions running,
+        out string? refusal)
     {
         if (HumanCatalogueLabel.Normalize(labelText, out var labelRefusal) is not { } label)
         {
             refusal = labelRefusal;
             return null;
         }
-        if (store().FindEntry(label, out var unknown) is not { } entry)
+        if (store.FindEntry(label, out var unknown) is not { } entry)
         {
             refusal = "the label is unknown: " + unknown;
             return null;
@@ -1308,14 +1405,21 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     {
         try
         {
+            using var storage = await EnterStorageAsync(cancellationToken).ConfigureAwait(false);
+            if (storage?.Session is not { } session)
+            {
+                Say($"share refused: {StorageUnavailable}. Nothing was uploaded.");
+                return;
+            }
+            var looks = session.Store();
             // Candidate S: one use of the local store from the package build until its holds are released, so a saved-look delete waits or is refused.
-            using var use = await store().UseAsync(cancellationToken).ConfigureAwait(false);
-            if (Package(label, withProfile, self, running, out var refusal) is not { } package)
+            using var use = await looks.UseAsync(cancellationToken).ConfigureAwait(false);
+            if (Package(looks, label, withProfile, self, running, out var refusal) is not { } package)
             {
                 Say($"share refused: {refusal}. Nothing was uploaded.");
                 return;
             }
-            Say((await HumanSharedPublisher.ShareAsync(package, store(), services.Cache, services.Transfer, cancellationToken).ConfigureAwait(false)).Line);
+            Say((await HumanSharedPublisher.ShareAsync(package, looks, session.Cache, session.Transfer, cancellationToken).ConfigureAwait(false)).Line);
         }
         catch (OperationCanceledException)
         {
@@ -1332,16 +1436,23 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     {
         try
         {
-            // Candidate S: one use of the local store from the package build until its holds are released, so a saved-look delete waits or is refused.
             var progress = uploadView.Begin();
-            using var use = await store().UseAsync(cancellationToken).ConfigureAwait(false);
-            if (Package(label, withProfile, self, running, out var refusal) is not { } package)
+            using var storage = await EnterStorageAsync(cancellationToken).ConfigureAwait(false);
+            if (storage?.Session is not { } session)
+            {
+                Uploaded($"upload refused: {StorageUnavailable}. Nothing was uploaded.");
+                return;
+            }
+            var looks = session.Store();
+            // Candidate S: one use of the local store from the package build until its holds are released, so a saved-look delete waits or is refused.
+            using var use = await looks.UseAsync(cancellationToken).ConfigureAwait(false);
+            if (Package(looks, label, withProfile, self, running, out var refusal) is not { } package)
             {
                 Uploaded($"upload refused: {refusal}. Nothing was uploaded.");
                 return;
             }
             var name = HumanCatalogueLabel.Normalize(label, out _) ?? label.Trim();
-            Uploaded((await HumanLookCatalogue.UploadAsync(package, name, self, store(), services.Cache, services.Transfer, cancellationToken, progress)
+            Uploaded((await HumanLookCatalogue.UploadAsync(package, name, self, looks, session.Cache, session.Transfer, cancellationToken, progress)
                 .ConfigureAwait(false)).Line);
         }
         catch (OperationCanceledException)
@@ -1368,18 +1479,25 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     {
         try
         {
-            // Candidate S: one use of the local store from the package build until its holds are released, so a saved-look delete waits or is refused.
             var progress = uploadView.Begin();
-            using var use = await store().UseAsync(cancellationToken).ConfigureAwait(false);
-            if (Package(label, withProfile, self, running, out var refusal) is not { } package)
+            using var storage = await EnterStorageAsync(cancellationToken).ConfigureAwait(false);
+            if (storage?.Session is not { } session)
+            {
+                Uploaded($"upload refused: {StorageUnavailable}. Nothing was uploaded or published.");
+                return;
+            }
+            var saved = session.Store();
+            // Candidate S: one use of the local store from the package build until its holds are released, so a saved-look delete waits or is refused.
+            using var use = await saved.UseAsync(cancellationToken).ConfigureAwait(false);
+            if (Package(saved, label, withProfile, self, running, out var refusal) is not { } package)
             {
                 Uploaded($"upload refused: {refusal}. Nothing was uploaded or published.");
                 return;
             }
             var name = HumanCatalogueLabel.Normalize(label, out _) ?? label.Trim();
             Uploaded((await HumanLookUploadPublish.RunAsync(
-                    token => HumanLookCatalogue.UploadAsync(package, name, self, store(), services.Cache, services.Transfer, token, progress),
-                    self, services.Transfer, looks, current, cancellationToken, progress)
+                    token => HumanLookCatalogue.UploadAsync(package, name, self, saved, session.Cache, session.Transfer, token, progress),
+                    self, session.Transfer, looks, current, cancellationToken, progress)
                 .ConfigureAwait(false)).Line);
         }
         catch (OperationCanceledException)
@@ -1414,7 +1532,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             return new ServerCommandResult(ServerCommandStatus.Invalid, Detail: "The plugin is unloading.");
         // I1 r1: no create is sent while the host could not draw any human here (load refusal, latched STOP, retained holds).
         var block = PlaceBlock;
-        var result = await HumanPlaceGuard.PlaceAsync(block, () => services.Editor.PlaceHumanAsync(here, bundleId, position, yaw, stopping.Token))
+        var result = await HumanPlaceGuard.PlaceAsync(block, () => CountedAsync(() => services.Editor.PlaceHumanAsync(here, bundleId, position, yaw, stopping.Token)))
             .ConfigureAwait(false);
         if (block is not null)
         {
@@ -1432,7 +1550,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         ArgumentNullException.ThrowIfNull(basis);
         if (shutDown)
             return new ServerCommandResult(ServerCommandStatus.Invalid, Detail: "The plugin is unloading.");
-        var result = await services.Editor.SetHumanTransformAsync(basis, position, yaw, stopping.Token).ConfigureAwait(false);
+        var result = await CountedAsync(() => services.Editor.SetHumanTransformAsync(basis, position, yaw, stopping.Token)).ConfigureAwait(false);
         Say(result.Completed ? $"move (Actors): shared human {ShortId(basis.ObjectId)} done." : $"move (Actors) refused: {Describe(result)}.");
         return result;
     }
@@ -1447,7 +1565,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         ArgumentNullException.ThrowIfNull(basis);
         if (shutDown)
             return new ServerCommandResult(ServerCommandStatus.Invalid, Detail: "The plugin is unloading.");
-        var result = await services.Editor.SetHumanDisplayAsync(basis, visibility, stopping.Token).ConfigureAwait(false);
+        var result = await CountedAsync(() => services.Editor.SetHumanDisplayAsync(basis, visibility, stopping.Token)).ConfigureAwait(false);
         Say(result.Completed
             ? $"weapon (Actors): shared human {ShortId(basis.ObjectId)} set to {Weapon(visibility)}."
             : $"weapon (Actors) refused: {Describe(result)}.");
@@ -1460,7 +1578,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         ArgumentNullException.ThrowIfNull(human);
         if (shutDown)
             return new ServerCommandResult(ServerCommandStatus.Invalid, Detail: "The plugin is unloading.");
-        var result = await services.Editor.DeleteAsync(human, stopping.Token).ConfigureAwait(false);
+        var result = await CountedAsync(() => services.Editor.DeleteAsync(human, stopping.Token)).ConfigureAwait(false);
         Say(result.Completed ? $"remove (Actors): shared human {ShortId(human.ObjectId)} done." : $"remove (Actors) refused: {Describe(result)}.");
         return result;
     }
@@ -1469,12 +1587,18 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     {
         try
         {
-            if (Package(label, withProfile, self, running, out var refusal) is not { } package)
+            using var storage = await EnterStorageAsync(cancellationToken).ConfigureAwait(false);
+            if (storage?.Session is not { } session)
+            {
+                Say($"unshare refused: {StorageUnavailable}.");
+                return;
+            }
+            if (Package(session.Store(), label, withProfile, self, running, out var refusal) is not { } package)
             {
                 Say($"unshare refused: {refusal}.");
                 return;
             }
-            Say((await HumanSharedPublisher.UnshareAsync(package.Manifest.BundleId, services.Transfer, cancellationToken).ConfigureAwait(false)).Line);
+            Say((await HumanSharedPublisher.UnshareAsync(package.Manifest.BundleId, session.Transfer, cancellationToken).ConfigureAwait(false)).Line);
         }
         catch (OperationCanceledException)
         {
@@ -1491,7 +1615,13 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     {
         try
         {
-            if (Package(label, withProfile, self, running, out var refusal) is not { } package)
+            using var storage = await EnterStorageAsync(cancellationToken).ConfigureAwait(false);
+            if (storage is null)
+            {
+                Say($"place refused: {StorageUnavailable}.");
+                return;
+            }
+            if (Package(StoreOf(storage), label, withProfile, self, running, out var refusal) is not { } package)
             {
                 Say($"place refused: {refusal}.");
                 return;
@@ -1607,7 +1737,6 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         HumanActorGlamourerIpc glamourer,
         HumanActorCustomizePlusIpc customizePlus,
         HumanActorWorldData world,
-        HumanSharedServices services,
         Func<HumanCatalogueVersions> versions) : IHumanSharedHostPorts
     {
         public IHumanActorBackend Backend => backend;
@@ -1628,12 +1757,14 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             return new HumanCatalogueSpawnRead(versions(), index < 0 ? null : penumbra.ModDirectory(), index < 0 ? null : penumbra.ResourcePaths(index));
         }
 
-        public async Task<(HumanCatalogueSpawnReady? Ready, string? Refusal)> PrepareAsync(HumanActorState target, HumanCatalogueSpawnRead read,
-            Action<string> say, Action<AppearanceDownloadProgress> progress, CancellationToken cancellationToken)
+        public async Task<(HumanCatalogueSpawnReady? Ready, string? Refusal)> PrepareAsync(HumanActorState target, StorageSession? session,
+            HumanCatalogueSpawnRead read, Action<string> say, Action<AppearanceDownloadProgress> progress, CancellationToken cancellationToken)
         {
             if (!ContentHash.TryParse(target.AppearanceBundleId, out var bundleId))
                 return (null, "its bundle id is not valid");
-            var download = await services.Transfer.DownloadBundleAsync(bundleId, cancellationToken, AppearanceManifestReadOptions.AllowHumanPackages, progress)
+            if (session is null)
+                return (null, StorageUnavailable);
+            var download = await session.Transfer.DownloadBundleAsync(bundleId, cancellationToken, AppearanceManifestReadOptions.AllowHumanPackages, progress)
                 .ConfigureAwait(false);
             if (download.Manifest is not { } manifest)
                 return (null, $"the bundle could not be fetched ({download.Result.Status})");
@@ -1641,7 +1772,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
                 return (null, "the bundle's owner is not the shared human's owner");
             say($"shared human {ShortId(target.ObjectId)}: bundle verified, {download.DownloadedBlobs} of {manifest.Blobs.Count} blob(s) downloaded " +
                 "(the rest were already verified in the cache).");
-            return await HumanSharedSpawnPreparation.PrepareAsync(manifest, services.Cache, read, cancellationToken).ConfigureAwait(false);
+            return await HumanSharedSpawnPreparation.PrepareAsync(manifest, session.Cache, read, cancellationToken).ConfigureAwait(false);
         }
 
         public HumanActorSpawnPlan Plan(HumanCatalogueSpawnReady ready, HumanGlamourerPayload glamourer, HumanActorPlacement placement,
@@ -1693,10 +1824,15 @@ internal interface IHumanSharedHostPorts
     /// <summary>Game thread: the versions, the mod root and the player's resolved resources now; null when they could not be read.</summary>
     HumanCatalogueSpawnRead? ReadNow();
 
-    /// <summary>Off the framework thread: the bundle's download and verification, then the spawn preparation.</summary>
+    /// <summary>
+    /// Off the framework thread: the bundle's download and verification, then
+    /// the spawn preparation, in <paramref name="session"/>'s download cache
+    /// (live data root: the session the preparation captured; null only under
+    /// the host test seam, or refused).
+    /// </summary>
     /// <remarks>TP: <paramref name="progress"/> is told the download's progress (display only; it never changes the preparation).</remarks>
-    Task<(HumanCatalogueSpawnReady? Ready, string? Refusal)> PrepareAsync(HumanActorState target, HumanCatalogueSpawnRead read, Action<string> say,
-        Action<AppearanceDownloadProgress> progress, CancellationToken cancellationToken);
+    Task<(HumanCatalogueSpawnReady? Ready, string? Refusal)> PrepareAsync(HumanActorState target, StorageSession? session, HumanCatalogueSpawnRead read,
+        Action<string> say, Action<AppearanceDownloadProgress> progress, CancellationToken cancellationToken);
 
     /// <summary>
     /// Game thread: the spawn plan of a prepared entry at
