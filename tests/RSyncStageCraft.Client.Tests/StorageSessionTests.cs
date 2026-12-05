@@ -199,7 +199,7 @@ public sealed class StorageSessionTests : IDisposable
     }
 
     [Fact]
-    public void TheSweepAsksWhetherASessionHoldsOutsideTheSourcesLock()
+    public async Task TheSweepAsksWhetherASessionHoldsOutsideTheSourcesLock()
     {
         // Review of 6a6fe00: the caller's predicate takes its own lock, and another thread holding that lock may read Current.
         // With the predicate called inside the source's lock, the two would wait for each other.
@@ -208,19 +208,28 @@ public sealed class StorageSessionTests : IDisposable
         Assert.Null(source.MakeCurrent(old));
         var next = Session("swept-next", AppearanceCacheMode.Managed, StorageRootMode.Managed, new Hold());
         Assert.Same(old, source.MakeCurrent(next));
+        // The read runs on another thread and signals an event (no blocking wait on a task: xUnit1031). The event lives for the
+        // whole test and the reader is awaited after the sweep, so a reader held up by the lock regression this test looks for
+        // still ends (once the sweep releases the lock) and sets a live event: the test then fails on its assertion, never with
+        // an exception from a thread-pool callback.
+        using var read = new ManualResetEventSlim();
+        Task? reader = null;
         var readOnAnotherThread = false;
-        Assert.Equal(1, source.Sweep(session =>
+        var swept = source.Sweep(session =>
         {
-            // A thread-pool read signalled through an event (not a blocking wait on a task: xUnit1031).
-            using var read = new ManualResetEventSlim();
-            ThreadPool.QueueUserWorkItem(_ =>
+            reader ??= Task.Run(() =>
             {
                 _ = source.Current;
                 read.Set();
             });
             readOnAnotherThread = read.Wait(TimeSpan.FromSeconds(10));
             return false;
-        }));
+        });
+        // The reader is awaited before the other assertions. On a path that skips the await (the sweep throws, or the await
+        // times out), a late Set() on the disposed event stays inside the reader's task.
+        Assert.NotNull(reader);
+        await reader.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.Equal(1, swept);
         Assert.True(readOnAnotherThread);
         Assert.True(old.Disposed);
 
