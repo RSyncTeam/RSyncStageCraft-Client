@@ -419,17 +419,25 @@ public enum HumanCatalogueProfileMode
 /// <c>capture &lt;label&gt; current-customize+</c> reads it when there is one
 /// (<see cref="HumanCatalogueProfileMode.Current"/>). A label never holds
 /// <c>+</c>, so a flag cannot be part of one. The label is checked by the capture.
+/// BC7 brief r4: <c>capture &lt;label&gt; bc7+ current-customize+</c> (the Save
+/// popup's option, for that one save) also converts the eligible textures.
 /// </summary>
 public static class HumanCatalogueCaptureCommand
 {
     public const string Capture = "capture ";
     public const string WithProfile = " with-customize+";
     public const string CurrentProfile = " current-customize+";
+    public const string Bc7 = " bc7+";
 
-    public static bool TryParse(string? step, out string label, out HumanCatalogueProfileMode mode)
+    /// <summary>The step without BC7; a step that asks for BC7 is not parsed here (it needs <see cref="TryParse(string?, out string, out HumanCatalogueProfileMode, out bool)"/>).</summary>
+    public static bool TryParse(string? step, out string label, out HumanCatalogueProfileMode mode) =>
+        TryParse(step, out label, out mode, out var bc7) && !bc7;
+
+    public static bool TryParse(string? step, out string label, out HumanCatalogueProfileMode mode, out bool bc7)
     {
         label = string.Empty;
         mode = HumanCatalogueProfileMode.None;
+        bc7 = false;
         if (step is null || !step.StartsWith(Capture, StringComparison.Ordinal))
             return false;
         var rest = step[Capture.Length..];
@@ -442,6 +450,11 @@ public static class HumanCatalogueCaptureCommand
         {
             mode = HumanCatalogueProfileMode.Current;
             rest = rest[..^CurrentProfile.Length];
+        }
+        if (rest.EndsWith(Bc7, StringComparison.Ordinal))
+        {
+            bc7 = true;
+            rest = rest[..^Bc7.Length];
         }
         label = rest;
         return rest.Trim().Length > 0;
@@ -485,7 +498,8 @@ public static class HumanCatalogueCapture
         Func<DateTimeOffset> now,
         CancellationToken cancellationToken,
         bool withProfile = false,
-        bool currentProfile = false)
+        bool currentProfile = false,
+        HumanBc7Context? bc7 = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(read);
@@ -535,98 +549,125 @@ public static class HumanCatalogueCapture
         if (!fits)
             return Refuse($"the catalogue is full: {missing} new byte(s) do not fit within {store.LimitBytes} bytes, and nothing is evicted");
 
-        int stored = 0, already = 0;
-        foreach (var (blob, source) in plan.Files)
+        // BC7 brief r4 (E1, P1): with the option, the eligible textures are converted into the lease's workspace and every
+        // converted original is re-hashed before anything is imported. The consumer's hold on the lease is released only
+        // after the last read of the workspace: the entry write, or a refusal and its unwind (the finally below).
+        HumanBc7Lease? lease = null;
+        try
         {
-            var status = await store.ImportAsync(source, blob, cancellationToken).ConfigureAwait(false);
-            switch (status)
+            if (bc7 is not null)
             {
-                case HumanCatalogueImportStatus.Stored:
-                    stored++;
-                    break;
-                case HumanCatalogueImportStatus.AlreadyStored:
-                    already++;
-                    break;
-                case HumanCatalogueImportStatus.Full:
-                    return Refuse($"the catalogue is full ({store.LimitBytes} bytes, nothing is evicted)");
-                case HumanCatalogueImportStatus.SourceChanged:
-                    return Refuse("a mod file changed during the capture");
-                case HumanCatalogueImportStatus.StoredFileDamaged:
-                    return Refuse($"a stored file does not verify ({blob.Hash.Value[..8]}); it was kept, not replaced");
-                default:
-                    return Refuse($"a file could not be stored ({status})");
+                var conversion = await HumanBc7Conversion.ConvertAsync(plan, bc7, cancellationToken).ConfigureAwait(false);
+                if (conversion.Plan is not { } convertedPlan)
+                    return Refuse($"BC7 conversion: {conversion.Refusal}");
+                lease = conversion.Lease;
+                plan = convertedPlan;
+                lines.Add($"BC7: {conversion.Converted} texture(s) converted, {conversion.Kept} file(s) kept as they are " +
+                    "(already compressed, or not eligible)");
+                // The real sizes: checked again before any copy.
+                (fits, missing) = store.Room(plan.Files.Select(file => file.Blob), entryEstimate);
+                if (!fits)
+                    return Refuse($"the catalogue is full: {missing} new byte(s) do not fit within {store.LimitBytes} bytes, and nothing is evicted");
             }
+
+            int stored = 0, already = 0;
+            foreach (var (blob, source) in plan.Files)
+            {
+                var status = await store.ImportAsync(source, blob, cancellationToken).ConfigureAwait(false);
+                switch (status)
+                {
+                    case HumanCatalogueImportStatus.Stored:
+                        stored++;
+                        break;
+                    case HumanCatalogueImportStatus.AlreadyStored:
+                        already++;
+                        break;
+                    case HumanCatalogueImportStatus.Full:
+                        return Refuse($"the catalogue is full ({store.LimitBytes} bytes, nothing is evicted)");
+                    case HumanCatalogueImportStatus.SourceChanged:
+                        return Refuse("a mod file changed during the capture");
+                    case HumanCatalogueImportStatus.StoredFileDamaged:
+                        return Refuse($"a stored file does not verify ({blob.Hash.Value[..8]}); it was kept, not replaced");
+                    default:
+                        return Refuse($"a file could not be stored ({status})");
+                }
+            }
+
+            // The re-check: everything read must be unchanged after the copies.
+            var second = await read(cancellationToken).ConfigureAwait(false);
+            if (second.Read is not { } again)
+                return Refuse(second.Refusal ?? "the character could not be read again");
+            if (ProfileRefusal(again, withProfile, currentProfile) is { } againRefusal)
+                return Refuse(againRefusal);
+            // Candidate S: a profile found in one read and confirmed absent in the other (the fingerprint also differs).
+            if ((again.Profile is null) != (snapshot.Profile is null))
+                return Refuse("your Customize+ profile changed during the capture");
+            if (!string.Equals(HumanCataloguePlanner.Fingerprint(again), HumanCataloguePlanner.Fingerprint(snapshot), StringComparison.Ordinal))
+                return Refuse("the appearance changed during the capture");
+
+            var profile = withProfile || currentProfile ? snapshot.Profile : null;
+            var entry = new HumanCatalogueEntry(
+                profile is null ? HumanCatalogueEntry.CurrentFormat : HumanCatalogueEntry.ProfileFormat,
+                Guid.NewGuid(),
+                label,
+                now().ToUniversalTime(),
+                snapshot.Versions.Bounded(),
+                identity.Race.Race,
+                identity.Race.Tribe,
+                identity.Race.Sex,
+                identity.BodyType,
+                snapshot.GlamourerState,
+                HumanCatalogueEntry.HashOf(snapshot.GlamourerState),
+                snapshot.GlamourerReference,
+                HumanCatalogueEntry.HashOf(snapshot.GlamourerReference),
+                snapshot.Manipulations,
+                HumanCatalogueEntry.HashOf(snapshot.Manipulations),
+                plan.Paths,
+                plan.Files.Select(file => new HumanCatalogueBlob(file.Blob.Hash.Value, file.Blob.Size)).ToList(),
+                plan.Skeleton,
+                snapshot.SkeletonSummary.ToList(),
+                plan.Counts,
+                profile is null ? HumanCatalogueEntry.NoProfile : HumanCatalogueEntry.OwnerApproved,
+                profile?.Profile,
+                profile?.ProfileHash,
+                profile?.Counts);
+            if (HumanCatalogueEntryCodec.Problem(entry) is { } problem)
+                return Refuse($"the entry is not valid ({problem})");
+            var locals = snapshot.Resources.Select(resource => resource.ActualPath).Where(AppearanceCapturePlanner.IsLocalFile).ToList();
+            if (!string.IsNullOrEmpty(snapshot.ModDirectory))
+                locals.Add(snapshot.ModDirectory);
+            if (HoldsLocalText(HumanCatalogueEntryCodec.Serialize(entry), locals))
+                return Refuse("the entry would hold a local path");
+
+            var (written, writeRefusal) = await store.WriteEntryAsync(entry, cancellationToken).ConfigureAwait(false);
+            if (!written)
+                return Refuse(writeRefusal!);
+            var counts = entry.Counts;
+            lines.Add($"captured \"{entry.Label}\" as entry {entry.ShortId}: {entry.Paths.Count} game path(s) ({counts.Redirects} stored, {counts.Swaps} swapped), " +
+                $"{counts.Vanilla} vanilla, {counts.Outside} outside the mod folder left out");
+            lines.Add($"files {counts.Files} ({stored} new, {already} already stored), {counts.Bytes} byte(s); by role: skeleton {counts.Skeleton}, " +
+                $"physics {counts.Physics}, deformer {counts.Deformer}, other {counts.Other}");
+            lines.Add(entry.Skeleton is { } group
+                ? $"skeleton group for race c{group.RaceCode:D4}: {group.Members.Count} member(s), deformer {(group.Deformer ? "included" : "not redirected")}"
+                : "no skeleton group (no skeleton file is redirected)");
+            lines.Add($"customize {entry.Race}/{entry.Tribe}/{entry.Sex}, body {entry.BodyType} (from {HumanCataloguePlanner.GlamourerSource}); skeleton summary {entry.SkeletonSummary.Count} line(s); " +
+                $"manipulations {entry.Manipulations.Length} character(s); Glamourer state {entry.GlamourerState.Length} character(s), " +
+                $"reference keys {ReferenceKeys(entry.GlamourerReference)}");
+            lines.Add($"versions: game {entry.Versions.Game ?? "unknown"}, Penumbra {entry.Versions.Penumbra ?? "unknown"}, " +
+                $"Glamourer {entry.Versions.Glamourer ?? "unknown"}, Customize+ {entry.Versions.CustomizePlus ?? "not installed"}; profile source {entry.ProfileSource}");
+            if (profile is not null)
+                lines.Add($"profile: owner-approved (active), id {profile.IdTag}, {profile.Counts.Describe()}; stored, no name " +
+                    "(temporary profiles, the editor and the global default profile cannot be read)");
+            else if (currentProfile)
+                lines.Add($"profile: none stored ({snapshot.ProfileAbsent}, in both reads); " +
+                    "temporary profiles, the editor and the global default profile cannot be read");
+            return new HumanCatalogueCaptureResult(entry, null, lines);
         }
-
-        // The re-check: everything read must be unchanged after the copies.
-        var second = await read(cancellationToken).ConfigureAwait(false);
-        if (second.Read is not { } again)
-            return Refuse(second.Refusal ?? "the character could not be read again");
-        if (ProfileRefusal(again, withProfile, currentProfile) is { } againRefusal)
-            return Refuse(againRefusal);
-        // Candidate S: a profile found in one read and confirmed absent in the other (the fingerprint also differs).
-        if ((again.Profile is null) != (snapshot.Profile is null))
-            return Refuse("your Customize+ profile changed during the capture");
-        if (!string.Equals(HumanCataloguePlanner.Fingerprint(again), HumanCataloguePlanner.Fingerprint(snapshot), StringComparison.Ordinal))
-            return Refuse("the appearance changed during the capture");
-
-        var profile = withProfile || currentProfile ? snapshot.Profile : null;
-        var entry = new HumanCatalogueEntry(
-            profile is null ? HumanCatalogueEntry.CurrentFormat : HumanCatalogueEntry.ProfileFormat,
-            Guid.NewGuid(),
-            label,
-            now().ToUniversalTime(),
-            snapshot.Versions.Bounded(),
-            identity.Race.Race,
-            identity.Race.Tribe,
-            identity.Race.Sex,
-            identity.BodyType,
-            snapshot.GlamourerState,
-            HumanCatalogueEntry.HashOf(snapshot.GlamourerState),
-            snapshot.GlamourerReference,
-            HumanCatalogueEntry.HashOf(snapshot.GlamourerReference),
-            snapshot.Manipulations,
-            HumanCatalogueEntry.HashOf(snapshot.Manipulations),
-            plan.Paths,
-            plan.Files.Select(file => new HumanCatalogueBlob(file.Blob.Hash.Value, file.Blob.Size)).ToList(),
-            plan.Skeleton,
-            snapshot.SkeletonSummary.ToList(),
-            plan.Counts,
-            profile is null ? HumanCatalogueEntry.NoProfile : HumanCatalogueEntry.OwnerApproved,
-            profile?.Profile,
-            profile?.ProfileHash,
-            profile?.Counts);
-        if (HumanCatalogueEntryCodec.Problem(entry) is { } problem)
-            return Refuse($"the entry is not valid ({problem})");
-        var locals = snapshot.Resources.Select(resource => resource.ActualPath).Where(AppearanceCapturePlanner.IsLocalFile).ToList();
-        if (!string.IsNullOrEmpty(snapshot.ModDirectory))
-            locals.Add(snapshot.ModDirectory);
-        if (HoldsLocalText(HumanCatalogueEntryCodec.Serialize(entry), locals))
-            return Refuse("the entry would hold a local path");
-
-        var (written, writeRefusal) = await store.WriteEntryAsync(entry, cancellationToken).ConfigureAwait(false);
-        if (!written)
-            return Refuse(writeRefusal!);
-        var counts = entry.Counts;
-        lines.Add($"captured \"{entry.Label}\" as entry {entry.ShortId}: {entry.Paths.Count} game path(s) ({counts.Redirects} stored, {counts.Swaps} swapped), " +
-            $"{counts.Vanilla} vanilla, {counts.Outside} outside the mod folder left out");
-        lines.Add($"files {counts.Files} ({stored} new, {already} already stored), {counts.Bytes} byte(s); by role: skeleton {counts.Skeleton}, " +
-            $"physics {counts.Physics}, deformer {counts.Deformer}, other {counts.Other}");
-        lines.Add(entry.Skeleton is { } group
-            ? $"skeleton group for race c{group.RaceCode:D4}: {group.Members.Count} member(s), deformer {(group.Deformer ? "included" : "not redirected")}"
-            : "no skeleton group (no skeleton file is redirected)");
-        lines.Add($"customize {entry.Race}/{entry.Tribe}/{entry.Sex}, body {entry.BodyType} (from {HumanCataloguePlanner.GlamourerSource}); skeleton summary {entry.SkeletonSummary.Count} line(s); " +
-            $"manipulations {entry.Manipulations.Length} character(s); Glamourer state {entry.GlamourerState.Length} character(s), " +
-            $"reference keys {ReferenceKeys(entry.GlamourerReference)}");
-        lines.Add($"versions: game {entry.Versions.Game ?? "unknown"}, Penumbra {entry.Versions.Penumbra ?? "unknown"}, " +
-            $"Glamourer {entry.Versions.Glamourer ?? "unknown"}, Customize+ {entry.Versions.CustomizePlus ?? "not installed"}; profile source {entry.ProfileSource}");
-        if (profile is not null)
-            lines.Add($"profile: owner-approved (active), id {profile.IdTag}, {profile.Counts.Describe()}; stored, no name " +
-                "(temporary profiles, the editor and the global default profile cannot be read)");
-        else if (currentProfile)
-            lines.Add($"profile: none stored ({snapshot.ProfileAbsent}, in both reads); " +
-                "temporary profiles, the editor and the global default profile cannot be read");
-        return new HumanCatalogueCaptureResult(entry, null, lines);
+        finally
+        {
+            // Nothing reads the workspace after this: imports, their unwind and the entry write are done (or never started).
+            lease?.Consumer.Dispose();
+        }
     }
 
     /// <summary>

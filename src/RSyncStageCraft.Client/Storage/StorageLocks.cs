@@ -106,6 +106,71 @@ public sealed class FileStorageLocks : IStorageLocks, IStorageRootLocks
         }
     }
 
+    /// <summary>
+    /// BC7 brief r4: a new save's lease lock, created and held in one call
+    /// (<see cref="FileMode.CreateNew"/>), shared (read and write access,
+    /// sharing read and write, never delete). Null when the folder is reached
+    /// through a link, the name already exists, or the open fails. Never opens
+    /// an existing file.
+    /// </summary>
+    public static StorageLockHold? TryCreateNewShared(string path)
+    {
+        try
+        {
+            var folder = Path.GetDirectoryName(Path.GetFullPath(path));
+            if (folder is null || StorageFiles.LinkInPath(folder) || !StorageFiles.IsPlainFolder(folder))
+                return null;
+            return Checked(path, new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite), exclusive: false);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or
+            System.Security.SecurityException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// BC7 brief r4: cleanup's exclusive open of an <b>existing</b> lease lock
+    /// (<see cref="FileMode.Open"/>, sharing nothing); it never creates one.
+    /// Null when the file is missing, a link, a reparse point or a folder, or
+    /// any handle on it is still open (in any process, this one included).
+    /// </summary>
+    public static StorageLockHold? TryOpenExistingExclusive(string path)
+    {
+        try
+        {
+            var before = new FileInfo(path);
+            if (!before.Exists || Directory.Exists(path) || StorageFiles.IsLink(before))
+                return null;
+            return Checked(path, new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None), exclusive: true);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or
+            System.Security.SecurityException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The opened path checked again (not a link, a reparse point or a folder); the stream is closed when it fails.</summary>
+    private static StorageLockHold? Checked(string path, FileStream stream, bool exclusive)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (info.LinkTarget is not null || (info.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
+            {
+                stream.Dispose();
+                return null;
+            }
+        }
+        catch
+        {
+            stream.Dispose();
+            throw;
+        }
+        return new FileHold(stream, exclusive);
+    }
+
     /// <summary>Opens one lock file shared or exclusive; null when it is a link, a reparse point or a folder, or held elsewhere.</summary>
     private static StorageLockHold? OpenFile(string path, bool exclusive)
     {
