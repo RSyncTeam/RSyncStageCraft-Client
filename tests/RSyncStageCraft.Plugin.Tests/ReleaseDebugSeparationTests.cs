@@ -1547,6 +1547,10 @@ public sealed class ReleaseDebugSeparationTests
         First(Plugin.Sequence(new MethodName(ui, "Dispose")), picker, "Dispose");
         // The section keeps the picker open only while it is drawn.
         First(Plugin.Sequence(new MethodName(section, "TakePicked")), picker, "KeepOpen");
+        // Review of 4fdba9d, finding 2: a frame the section missed drops a pending scan result before any result is acted on.
+        var sectionDraw = Plugin.Sequence(new MethodName(section, "Draw"));
+        Assert.True(First(sectionDraw, "RSyncStageCraft.Ui.StorageRootDraft", "MissedFrames") < First(sectionDraw, section, "TakeFinished"));
+        Assert.True(First(sectionDraw, section, "DropPendingScan") < First(sectionDraw, section, "DrawLocation"));
 
         foreach (var text in new[] { "Root directory##storage-root", "Use folder##storage-use", "Open folder##storage-open", "Scan/Refresh##storage-refresh",
                      "Restore default##storage-default", "Choose Storage Directory", "Advanced##storage-advanced", "Details##storage-compression",

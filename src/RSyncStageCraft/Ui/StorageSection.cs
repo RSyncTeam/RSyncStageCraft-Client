@@ -64,7 +64,6 @@ internal sealed class StorageSection
         "Those saved looks are a copy of a data root RSC already knows. \"Use as a separate copy\" gives the copy its own new " +
         "catalogue id, so the two are kept apart from then on; nothing else in the folder is changed.";
 
-    private static readonly TimeSpan ScanAge = TimeSpan.FromMinutes(2);
     internal const string CopyNote =
         "\"Copy my saved looks here\" copies your saved looks into the empty or new folder in Root directory when the plugin next loads, " +
         "verifies them, then switches over; the old folder is kept, marked as moved, and never used again. Appearances are unavailable " +
@@ -102,6 +101,10 @@ internal sealed class StorageSection
     private CancellationTokenSource? busyCancel;
     private string? finished;
     private ScannedRoot? scanned;
+    // The scan whose result may still be shown; a drop increases it, so a dropped scan's late result is ignored.
+    private int scanSerial;
+    private bool scanning;
+    private int lastDrawnFrame;
     private string? handCopyRoot;
 
     internal StorageSection(StorageFolderPicker picker)
@@ -114,6 +117,12 @@ internal sealed class StorageSection
         using var id = ImRaii.PushId("storage");
         ImGui.PushTextWrapPos(0f);
         var storage = connection.Storage;
+        // Review of 4fdba9d, finding 2: a scan result never outlives the section's being shown, so opening Settings later
+        // never starts a switch (a scan still running is cancelled; a switch already running is left to finish).
+        var frame = ImGui.GetFrameCount();
+        if (StorageRootDraft.MissedFrames(lastDrawnFrame, frame))
+            DropPendingScan();
+        lastDrawnFrame = frame;
         TakeFinished();
         TakePicked();
 
@@ -340,7 +349,9 @@ internal sealed class StorageSection
     private void OpenPicker()
     {
         pickerOpen = picker.Open(draft.Text);
-        locationMessage = pickerOpen == 0 ? picker.Error : null;
+        // Only a failure replaces the status line; a refusal or result shown now stays.
+        if (pickerOpen == 0)
+            locationMessage = picker.Error;
     }
 
     /// <summary>Use folder, Enter or Restore default: a ready draft goes through the full check, the scan and the switch.</summary>
@@ -383,14 +394,25 @@ internal sealed class StorageSection
             locationMessage = Sentence(refusal);
             return;
         }
-        Background(storage, again ? "The scan was older than 2 minutes; scanning " + root + " again (read only)..." : "Scanning " + root + " (read only)...",
+        var serial = Interlocked.Increment(ref scanSerial);
+        scanning = Background(storage, again ? "The scan was older than 2 minutes; scanning " + root + " again (read only)..." : "Scanning " + root + " (read only)...",
             token =>
             {
                 var scan = storage.ScanRoot(root, token);
-                // A cancelled scan is shown as incomplete (it says so); the owner may scan again.
-                Volatile.Write(ref scanned, new ScannedRoot(root, separateCopy, scan));
+                // A cancelled scan is shown as incomplete (it says so); the owner may scan again. A dropped scan is not shown.
+                if (Volatile.Read(ref scanSerial) == serial)
+                    Volatile.Write(ref scanned, new ScannedRoot(root, separateCopy, scan));
                 return Task.FromResult(string.Empty);
             });
+    }
+
+    /// <summary>Drops a scan result not acted on yet, and cancels a scan still running (never a switch).</summary>
+    private void DropPendingScan()
+    {
+        Interlocked.Increment(ref scanSerial);
+        Volatile.Write(ref scanned, null);
+        if (scanning && Busy && busyCancel is { IsCancellationRequested: false } running)
+            running.Cancel();
     }
 
     /// <summary>
@@ -402,7 +424,7 @@ internal sealed class StorageSection
     {
         if (Busy || Volatile.Read(ref scanned) is not { } found)
             return;
-        if (StorageRootDraft.SwitchesWithoutAsking(found.Scan))
+        if (StorageRootDraft.SwitchesWithoutAsking(found.Scan, DateTime.UtcNow))
         {
             Switch(storage, found);
             return;
@@ -415,7 +437,7 @@ internal sealed class StorageSection
             ImGui.TextDisabled(SeparateCopyNote);
         if (ImGui.Button("Use this folder##storage-confirm-switch"))
         {
-            if (DateTime.UtcNow - found.Scan.FinishedUtc > ScanAge)
+            if (DateTime.UtcNow - found.Scan.FinishedUtc > StorageRootDraft.ScanAge)
                 CheckAndScan(storage, found.Root, found.SeparateCopy, again: true);
             else
                 Switch(storage, found);
@@ -535,13 +557,15 @@ internal sealed class StorageSection
     /// unload cancel it: a scan stops and says it is incomplete, an action or
     /// a change still waiting is refused, and a change past its commit finishes.
     /// </summary>
-    private void Background(StorageLocationRun storage, string label, Func<CancellationToken, Task<string>> work)
+    /// <returns>Whether the step started.</returns>
+    private bool Background(StorageLocationRun storage, string label, Func<CancellationToken, Task<string>> work)
     {
         if (Busy)
         {
             locationMessage = "Wait until the current storage step has finished.";
-            return;
+            return false;
         }
+        scanning = false;
         locationMessage = label;
         busyCancel?.Dispose();
         var cancel = busyCancel = CancellationTokenSource.CreateLinkedTokenSource(storage.Stopping);
@@ -563,6 +587,7 @@ internal sealed class StorageSection
             }
             Volatile.Write(ref finished, said);
         });
+        return true;
     }
 
     /// <summary>On the framework thread: the ended step's line replaces its waiting line (an empty line clears it).</summary>
@@ -571,6 +596,7 @@ internal sealed class StorageSection
         if (busy is not { IsCompleted: true })
             return;
         busy = null;
+        scanning = false;
         busyCancel?.Dispose();
         busyCancel = null;
         var said = Interlocked.Exchange(ref finished, null);
@@ -702,6 +728,9 @@ internal sealed class StorageSection
             if (ImGui.Button("Compress existing files"))
                 compressionMessage = storage.ConfirmExistingFiles() ?? "Existing files are compressed in the background when RSC is idle.";
         }
+        // Review of 4fdba9d, finding 5: the folder notes (a folder attribute not applied, and why) stay visible.
+        foreach (var note in storage.FolderNotes)
+            ImGui.TextDisabled(note);
         if (storage.WorkText is { } status)
             ImGui.TextColored(Waiting, status);
         var state = storage.WorkState;
@@ -716,8 +745,6 @@ internal sealed class StorageSection
             return;
         try
         {
-            foreach (var note in storage.FolderNotes)
-                ImGui.TextDisabled(note);
             if (state?.LastResult is { } result)
             {
                 ImGui.TextDisabled(result.Text);

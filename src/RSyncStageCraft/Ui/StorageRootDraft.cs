@@ -72,7 +72,7 @@ internal sealed class StorageRootDraft
             return new(StorageDraftState.Invalid, null, refusal);
         var active = activeRoot is null ? null : StorageDestination.Normalize(activeRoot, out _);
         if (active is not null && string.Equals(full, active, StringComparison.OrdinalIgnoreCase))
-            return new(StorageDraftState.Unchanged, full, null);
+            return new(StorageDraftState.Unchanged, active, null);
         if (StorageDestination.Normalize(configDirectory, out _) is { } settings && StorageDestination.Overlaps(full, settings))
             return new(StorageDraftState.Invalid, null, OverlapsSettings);
         if (active is not null && StorageDestination.Overlaps(full, active))
@@ -85,13 +85,28 @@ internal sealed class StorageRootDraft
         canChoose && !(activeRoot is not null && StorageDestination.Normalize(activeRoot, out _) is { } active &&
             string.Equals(active, StorageDestination.Normalize(DefaultRoot, out _), StringComparison.OrdinalIgnoreCase));
 
+    /// <summary>The age after which a scan is not used for a switch without scanning again (design r6, section 2).</summary>
+    internal static readonly TimeSpan ScanAge = TimeSpan.FromMinutes(2);
+
     /// <summary>
     /// After the read-only scan: a switch that needs no further question
-    /// (a complete scan, no retention record, a readable catalogue id) starts
-    /// at once; any other result is shown and confirmed first.
+    /// starts at once. That is a complete scan younger than
+    /// <see cref="ScanAge"/> with no retention record, a readable catalogue
+    /// id, no link and no foreign file, of a folder RSC would manage (no
+    /// files of the owner's: a hands-off folder is confirmed with its note).
+    /// Any other result is shown and confirmed first.
     /// </summary>
-    internal static bool SwitchesWithoutAsking(StorageScanResult scan) =>
-        scan.Complete && scan.Retention == StorageScanRetention.None && !scan.CatalogueIdUnreadable;
+    internal static bool SwitchesWithoutAsking(StorageScanResult scan, DateTime utcNow) =>
+        scan.Complete && scan.Retention == StorageScanRetention.None && !scan.CatalogueIdUnreadable &&
+        scan.LinkEntries == 0 && scan.ForeignFiles == 0 && scan.WillBeMode == StorageRootMode.Managed &&
+        utcNow - scan.FinishedUtc <= ScanAge;
+
+    /// <summary>
+    /// Whether the section missed a frame since it was last drawn (another
+    /// tab, the header collapsed, the window closed): a pending scan result
+    /// is then dropped, so opening Settings later never starts a switch.
+    /// </summary>
+    internal static bool MissedFrames(int lastDrawnFrame, int frame) => lastDrawnFrame != 0 && frame - lastDrawnFrame > 1;
 
     private static bool SameText(string? left, string? right) => string.Equals(left, right, StringComparison.Ordinal);
 }

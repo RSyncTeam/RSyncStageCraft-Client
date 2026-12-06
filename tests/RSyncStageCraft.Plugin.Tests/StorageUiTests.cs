@@ -320,10 +320,31 @@ public sealed class StorageUiTests
     [InlineData(StorageScanRetention.Unreadable, false)]
     public void OnlyAPlainCompleteScanSwitchesWithoutASecondQuestion(StorageScanRetention retention, bool atOnce)
     {
-        Assert.Equal(atOnce, StorageRootDraft.SwitchesWithoutAsking(new StorageScanResult { Complete = true, Retention = retention }));
-        Assert.False(StorageRootDraft.SwitchesWithoutAsking(new StorageScanResult { Complete = false, Retention = retention }));
-        Assert.False(StorageRootDraft.SwitchesWithoutAsking(new StorageScanResult { Complete = true, Retention = retention, CatalogueIdUnreadable = true }));
+        var now = new DateTime(2026, 12, 6, 12, 0, 0, DateTimeKind.Utc);
+        StorageScanResult Scan(bool complete = true) => new() { Complete = complete, Retention = retention, FinishedUtc = now };
+        Assert.Equal(atOnce, StorageRootDraft.SwitchesWithoutAsking(Scan(), now));
+        Assert.False(StorageRootDraft.SwitchesWithoutAsking(Scan(complete: false), now));
+        Assert.False(StorageRootDraft.SwitchesWithoutAsking(Scan() with { CatalogueIdUnreadable = true }, now));
+        // Review of 4fdba9d, finding 3: the owner's own files (a hands-off folder), links and foreign files are confirmed.
+        Assert.False(StorageRootDraft.SwitchesWithoutAsking(Scan() with { HoldsOwnerContent = true }, now));
+        Assert.False(StorageRootDraft.SwitchesWithoutAsking(Scan() with { RecordedMode = StorageRootMode.HandsOff }, now));
+        Assert.False(StorageRootDraft.SwitchesWithoutAsking(Scan() with { LinkEntries = 1 }, now));
+        Assert.False(StorageRootDraft.SwitchesWithoutAsking(Scan() with { ForeignFiles = 1 }, now));
+        // Finding 2: a scan older than 2 minutes is never used for a switch without a question.
+        Assert.Equal(atOnce, StorageRootDraft.SwitchesWithoutAsking(Scan(), now + StorageRootDraft.ScanAge));
+        Assert.False(StorageRootDraft.SwitchesWithoutAsking(Scan(), now + StorageRootDraft.ScanAge + TimeSpan.FromSeconds(1)));
     }
+
+    [Theory]
+    [InlineData(0, 1, false)]
+    [InlineData(10, 11, false)]
+    [InlineData(10, 10, false)]
+    [InlineData(10, 12, true)]
+    [InlineData(10, 500, true)]
+    public void AScanResultIsDroppedWhenTheSectionMissedAFrame(int lastDrawn, int frame, bool missed) =>
+        // Review of 4fdba9d, finding 2: another tab, the Storage header collapsed or the main window closed drops the result,
+        // so opening Settings later never starts a switch.
+        Assert.Equal(missed, StorageRootDraft.MissedFrames(lastDrawn, frame));
 
     [Fact]
     public void TheSavedLookUseIsShownOnlyAtTheRootCatalogueAndGenerationItWasListedAt()
