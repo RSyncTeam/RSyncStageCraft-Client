@@ -477,43 +477,50 @@ internal sealed class HumanCatalogueRun
             return;
         shutDown = true;
         stopping.Cancel();
-        // One bound for the whole unload: the shared run's cleanup first (it changes the game), then the capture's step with what is left.
-        var clock = Stopwatch.StartNew();
-        TimeSpan Remaining() => UnloadWait - clock.Elapsed;
-#if RSC_DEVELOPMENT
-        // The probe first: its command, then its actor's cleanup, within the same bound.
-        probe?.Shutdown(Remaining);
-#endif
-        shared?.Shutdown(Remaining);
-        Task? task;
-        lock (gate)
-            task = running;
-        CancelBc7();
-        if (task is not null && !framework.IsInFrameworkUpdateThread)
+        try
         {
-            try
+            // One bound for the whole unload: the shared run's cleanup first (it changes the game), then the capture's step with what is left.
+            var clock = Stopwatch.StartNew();
+            TimeSpan Remaining() => UnloadWait - clock.Elapsed;
+#if RSC_DEVELOPMENT
+            // The probe first: its command, then its actor's cleanup, within the same bound.
+            probe?.Shutdown(Remaining);
+#endif
+            shared?.Shutdown(Remaining);
+            Task? task;
+            lock (gate)
+                task = running;
+            CancelBc7();
+            if (task is not null && !framework.IsInFrameworkUpdateThread)
             {
-                var left = Remaining();
-                if (!task.IsCompleted && (left <= TimeSpan.Zero || !task.Wait(left)))
-                    log("RSC HV-5 unload did not finish its step within the 5 s bound; a leftover temporary file is removed at the next start on a managed data root, or by \"Remove leftover temporary files\".");
-            }
-            catch (AggregateException)
-            {
-                // Cancelled or failed: reported by the step itself where it could be.
+                try
+                {
+                    var left = Remaining();
+                    if (!task.IsCompleted && (left <= TimeSpan.Zero || !task.Wait(left)))
+                        log("RSC HV-5 unload did not finish its step within the 5 s bound; a leftover temporary file is removed at the next start on a managed data root, or by \"Remove leftover temporary files\".");
+                }
+                catch (AggregateException)
+                {
+                    // Cancelled or failed: reported by the step itself where it could be.
+                }
             }
         }
-        // BC7 brief r4, unload: a lease still held (a Penumbra conversion still running, or a save still reading) is detached:
-        // its lock and root hold stay open until the game exits, nothing is imported late, and BC7 is refused in this game
-        // process until it restarts. Nothing is detached when no lease is held. A settlement already claimed is not detached:
-        // the storage run's deferred release waits for it (HumanBc7Gate.UnloadKeeper) before it closes any root hold.
-        switch (HumanBc7Gate.DetachAtUnload())
+        finally
         {
-            case HumanBc7DetachResult.DetachedNotKept:
-                log("RSC HV-5 unload: a texture conversion's files could not be kept protected until the game exits; restart the game before saving with BC7.");
-                break;
-            case HumanBc7DetachResult.Settling:
-                log("RSC HV-5 unload: a texture conversion's cleanup is finishing; the storage holds are kept until it has.");
-                break;
+            // Always, even if a step above threw: otherwise the storage run's final release could close a root hold under a lease.
+            // BC7 brief r4, unload: a lease still held (a Penumbra conversion still running, or a save still reading) is detached:
+            // its lock and root hold stay open until the game exits, nothing is imported late, and BC7 is refused in this game
+            // process until it restarts. Nothing is detached when no lease is held. A settlement already claimed is not detached:
+            // the storage run's deferred release waits for it (HumanBc7Gate.UnloadKeeper) before it closes any root hold.
+            switch (HumanBc7Gate.DetachAtUnload())
+            {
+                case HumanBc7DetachResult.DetachedNotKept:
+                    log("RSC HV-5 unload: a texture conversion's files could not be kept protected until the game exits; restart the game before saving with BC7.");
+                    break;
+                case HumanBc7DetachResult.Settling:
+                    log("RSC HV-5 unload: a texture conversion's cleanup is finishing; the storage holds are kept until it has.");
+                    break;
+            }
         }
     }
 

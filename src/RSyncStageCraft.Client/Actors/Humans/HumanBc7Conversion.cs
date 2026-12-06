@@ -61,8 +61,9 @@ public sealed record HumanBc7Context(
 /// <param name="Swept">The save's sweep of <c>convert/</c>, once it ran: what it removed and what it kept (reported by the capture, on a refusal too).</param>
 /// <param name="Cleanup">A refused save's own workspace: its cleanup's outcome once settled; null when there was none, or it is still held.</param>
 /// <param name="StillHeld">A refused save's own workspace is still held (a Penumbra conversion still running): kept, cleaned when it ends.</param>
+/// <param name="KeptUntilExit">A refused save's own lease was detached at unload: its files are kept until the game exits.</param>
 public sealed record HumanBc7Result(HumanCataloguePlan? Plan, string? Refusal, int Converted, int Kept, HumanBc7Lease? Lease,
-    HumanBc7SweepResult? Swept = null, HumanBc7CleanupOutcome? Cleanup = null, bool StillHeld = false)
+    HumanBc7SweepResult? Swept = null, HumanBc7CleanupOutcome? Cleanup = null, bool StillHeld = false, bool KeptUntilExit = false)
 {
     public override string ToString() => Refusal is null ? $"BC7: {Converted} converted, {Kept} kept" : "BC7 refused";
 }
@@ -118,11 +119,25 @@ public static class HumanBc7Conversion
         if (result.Swept is { } swept && (swept.Held + swept.Unproven + swept.Failed > 0 || !swept.Measured))
             yield return $"BC7 workspace: {swept.Held} still in use, {swept.Unproven} not proven RSC's own, {swept.Failed} not fully removed; " +
                 $"{(swept.Measured ? "" : "at least ")}{swept.KeptBytes} byte(s) kept in the saved looks folder's convert folder";
-        if (result.StillHeld)
+        if (result.KeptUntilExit)
+            yield return "BC7 workspace: this save's own files are kept until the game exits (RSC was unloaded during the conversion)";
+        else if (result.StillHeld)
             yield return "BC7 workspace: this save's own files are kept until Penumbra's running conversion ends, then removed";
-        else if (result.Cleanup is { } cleanup and not HumanBc7CleanupOutcome.Deleted)
-            yield return $"BC7 workspace: this save's own files were not removed ({cleanup}); they are kept and counted, and the next BC7 save tries again";
+        else if (result.Cleanup is { } cleanup && OwnCleanupLine(cleanup) is { } line)
+            yield return line;
     }
+
+    /// <summary>
+    /// A save's own cleanup, when it did not remove everything; null when it did. Only a held or failed cleanup is tried
+    /// again; an unproven workspace is never deleted automatically (Codex's review of 1b2fe49, handoff notes).
+    /// </summary>
+    public static string? OwnCleanupLine(HumanBc7CleanupOutcome outcome) => outcome switch
+    {
+        HumanBc7CleanupOutcome.Held => "BC7 workspace: this save's own files are still in use; they are kept and counted, and a later BC7 save removes them once released",
+        HumanBc7CleanupOutcome.Failed => "BC7 workspace: this save's own files could not all be removed; they are kept and counted, and the next BC7 save tries again",
+        HumanBc7CleanupOutcome.Unproven => "BC7 workspace: this save's own files could not be proven RSC's own; they are kept and counted, and never deleted automatically",
+        _ => null,
+    };
 
     /// <summary>
     /// Converts <paramref name="plan"/>'s eligible textures. With nothing
@@ -139,7 +154,9 @@ public static class HumanBc7Conversion
         // Codex's review of 1b2fe49 (handoff notes): a refused save reports what happened to its own workspace, now that its
         // consumer hold has been released (settled at once, or still held by a running Penumbra conversion).
         if (result.Refusal is not null && attempt.Lease is { } lease)
-            result = lease.IsSettled ? result with { Cleanup = lease.Outcome } : result with { StillHeld = true };
+            result = lease.IsSettled ? result with { Cleanup = lease.Outcome }
+                : lease.IsDetached ? result with { KeptUntilExit = true }
+                : result with { StillHeld = true };
         return result;
     }
 

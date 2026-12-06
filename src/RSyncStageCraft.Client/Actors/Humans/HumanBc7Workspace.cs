@@ -291,7 +291,7 @@ public static class HumanBc7Workspaces
         if (!Directory.Exists(convertFolder))
             return HumanBc7SweepResult.Empty;
         if (StorageFiles.LinkInPath(convertFolder) || !StorageFiles.IsPlainFolder(convertFolder))
-            return new HumanBc7SweepResult(0, 0, 1, 0, 0, false);
+            return new HumanBc7SweepResult(0, 0, 1, 0, 0, false, Measured: false);
         var ids = new SortedSet<string>(StringComparer.Ordinal);
         int deleted = 0, held = 0, unproven = 0, failed = 0;
         var heldHere = false;
@@ -314,6 +314,10 @@ public static class HumanBc7Workspaces
         }
         foreach (var id in ids)
         {
+            // Removed meanwhile (a settlement finished it after the listing): not this sweep's removal, and not counted.
+            if (!File.Exists(LockPath(convertFolder, id)) && !Directory.Exists(WorkspacePath(convertFolder, id)) &&
+                !File.Exists(WorkspacePath(convertFolder, id)))
+                continue;
             HumanBc7CleanupOutcome outcome;
             try
             {

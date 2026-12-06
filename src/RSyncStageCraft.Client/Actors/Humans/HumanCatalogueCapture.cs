@@ -670,8 +670,8 @@ public static class HumanCatalogueCapture
             // Nothing reads the workspace after this: imports, their unwind and the entry write are done (or never started).
             lease?.Consumer.Dispose();
             // The save's own cleanup, when it did not remove everything (the lines list is the result's).
-            if (lease is { IsSettled: true, Outcome: { } outcome } && outcome != HumanBc7CleanupOutcome.Deleted)
-                lines.Add($"BC7 workspace: this save's own files were not removed ({outcome}); they are kept and counted, and the next BC7 save tries again");
+            if (lease is { IsSettled: true, Outcome: { } outcome } && HumanBc7Conversion.OwnCleanupLine(outcome) is { } own)
+                lines.Add(own);
         }
     }
 

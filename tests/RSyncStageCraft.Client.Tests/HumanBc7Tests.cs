@@ -825,6 +825,46 @@ public sealed class HumanBc7Tests : IDisposable
         Assert.Contains(HumanBc7Conversion.Report(result), line => line.Contains("1 not proven RSC's own", StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData(HumanBc7CleanupOutcome.Deleted, null)]
+    [InlineData(HumanBc7CleanupOutcome.Held, "a later BC7 save removes them once released")]
+    [InlineData(HumanBc7CleanupOutcome.Failed, "the next BC7 save tries again")]
+    [InlineData(HumanBc7CleanupOutcome.Unproven, "never deleted automatically")]
+    public void AnUnprovenWorkspaceIsNeverSaidToClearItself(HumanBc7CleanupOutcome outcome, string? promise)
+    {
+        // Codex's review of 1b2fe49 (handoff notes): only a held or failed cleanup is tried again.
+        var line = HumanBc7Conversion.OwnCleanupLine(outcome);
+        if (promise is null)
+        {
+            Assert.Null(line);
+            return;
+        }
+        Assert.EndsWith(promise, line, StringComparison.Ordinal);
+        if (outcome == HumanBc7CleanupOutcome.Unproven)
+            Assert.DoesNotContain("again", line, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ASaveUnloadedBeforeItsFirstConversionIsRefusedAndReportsItsFilesKeptUntilExit()
+    {
+        var plan = await Plan(Local(Write("base.tex", Tex(HumanTexFile.FormatB8G8R8A8, 64, 64, 1)), Base));
+        var converter = new FakeConverter();
+        // Unload arrives while the save reports its first file, before the native hold is taken.
+        var progress = new Inline(report =>
+        {
+            if (report.Completed == 0)
+                Assert.Equal(HumanBc7DetachResult.Detached, HumanBc7Gate.DetachAtUnload());
+        });
+
+        var result = await HumanBc7Conversion.ConvertAsync(plan, Context(converter, progress) with { Detacher = Keep }, CancellationToken.None);
+
+        Assert.Equal("the conversion was stopped", result.Refusal);
+        Assert.Equal(0, converter.Started);
+        Assert.True(result.KeptUntilExit);
+        Assert.False(result.StillHeld);
+        Assert.Contains(HumanBc7Conversion.Report(result), line => line.Contains("kept until the game exits", StringComparison.Ordinal));
+    }
+
     // ---------- real storage sessions (Codex's review of 1b2fe49, finding 2 and required coverage 3) ----------
 
     [Fact]

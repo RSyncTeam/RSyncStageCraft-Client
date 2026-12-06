@@ -1792,6 +1792,18 @@ public sealed class ReleaseDebugSeparationTests
             target.Type == "RSyncStageCraft.Core.Storage.StorageDeferredRelease" && target.Name == "After").Distinct().ToArray());
         Assert.Equal(new[] { new MethodName(run, "ReleaseInUse") }, Plugin.ReferenceCallers(target =>
             target.Type == run && target.Name == "ReleaseHolds").Distinct().ToArray());
+        // BC7 (Codex's review of 1b2fe49, finding 2; an added expectation): the deferred release also waits for a texture
+        // conversion's settlement claimed before unload, and the catalogue run's unload (which detaches a lease not yet
+        // claimed, or hands over a claimed one) runs before the storage run's final release.
+        const string bc7Gate = "RSyncStageCraft.Core.Actors.Humans.HumanBc7Gate";
+        Assert.Contains(Plugin.CalledBy(caller => caller.Type == run && caller.Name == "ReleaseInUse"),
+            target => target.Type == bc7Gate && target.Name == "get_UnloadKeeper");
+        Assert.Contains(Plugin.CalledBy(caller => caller.Type == Hv5RunType && caller.Name == "Shutdown"),
+            target => target.Type == bc7Gate && target.Name == "DetachAtUnload");
+        var unload = Plugin.Sequence(new MethodName("RSyncStageCraft.PluginConnection", "Shutdown")).ToList();
+        var catalogueUnload = unload.FindIndex(call => call.Type == Hv5RunType && call.Name == "Shutdown");
+        var finalRelease = unload.FindIndex(call => call.Type == run && call.Name == "ReleaseInUse");
+        Assert.True(catalogueUnload >= 0 && finalRelease > catalogueUnload, $"{catalogueUnload} {finalRelease}");
         // Setting changes run only through the latest-choice runner (its own tests cover the ordering): ApplyCompressionNow starts no task itself.
         Assert.DoesNotContain(Plugin.CalledBy(caller => caller.Type.StartsWith(run, StringComparison.Ordinal) && caller.Name.Contains("ApplyCompressionNow", StringComparison.Ordinal)),
             target => target.Type == "System.Threading.Tasks.Task" && target.Name == "Run");
