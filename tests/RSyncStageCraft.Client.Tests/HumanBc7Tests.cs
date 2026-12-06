@@ -488,7 +488,7 @@ public sealed class HumanBc7Tests : IDisposable
         });
         var native = lease.TryAddNative()!;
 
-        Assert.True(lease.Detach());
+        Assert.Equal(HumanBc7DetachResult.Detached, lease.Detach());
         Assert.Null(lease.TryAddNative());
         native.Dispose();
         lease.Consumer.Dispose();
@@ -685,14 +685,18 @@ public sealed class HumanBc7Tests : IDisposable
         Directory.CreateDirectory(keptWorkspace);
         File.WriteAllBytes(Path.Combine(keptWorkspace, "in-0.tex"), new byte[1024 * 1024]);
         var full = await HumanBc7Conversion.ConvertAsync(plan, Context(new FakeConverter()) with { BudgetBytes = budget }, CancellationToken.None);
-        Assert.Equal("the conversion workspace is full; restart the game to release it", full.Refusal);
+        // Changed expectation (Codex's review of 1b2fe49): the refusal names the kept bytes and no longer promises a restart clears them.
+        // (The kept bytes also count this save's own lock and owner record, which are removed after the refusal.)
+        Assert.StartsWith($"the conversion workspace's budget ({budget} bytes) does not fit the next texture: ", full.Refusal, StringComparison.Ordinal);
+        Assert.EndsWith("not proven RSC's own and never deleted automatically)", full.Refusal, StringComparison.Ordinal);
+        Assert.Equal(1024 * 1024, HumanBc7Workspaces.BytesIn(convert));
         Directory.Delete(keptWorkspace, recursive: true);
 
         var result = await HumanBc7Conversion.ConvertAsync(plan, Context(new FakeConverter()) with { BudgetBytes = HumanTexFile.MaximumOutputBytes },
             CancellationToken.None);
         var noSpace = await HumanBc7Conversion.ConvertAsync(plan, Context(new FakeConverter()) with { FreeBytes = _ => 1 }, CancellationToken.None);
 
-        Assert.Equal("the conversion workspace is full; restart the game to release it", result.Refusal);
+        Assert.StartsWith("the conversion workspace's budget (", result.Refusal, StringComparison.Ordinal);
         Assert.Equal("there is not enough free disk space for the conversion", noSpace.Refusal);
         Assert.Empty(Directory.EnumerateFileSystemEntries(convert));
     }
@@ -704,7 +708,7 @@ public sealed class HumanBc7Tests : IDisposable
         // is detached at once: never settled, closed or used after unload.
         var settled = 0;
         Assert.True(HumanBc7Gate.TryReserve());
-        Assert.True(HumanBc7Gate.DetachAtUnload());
+        Assert.Equal(HumanBc7DetachResult.Settled, HumanBc7Gate.DetachAtUnload());
         var lease = NewLease(Id(17), _ => settled++, Keep);
 
         HumanBc7Gate.Attach(lease);
@@ -732,7 +736,7 @@ public sealed class HumanBc7Tests : IDisposable
     {
         var lease = NewLease(Id(18), detacher: Keep);
         HumanBc7Gate.Attach(lease);
-        Assert.True(HumanBc7Gate.DetachAtUnload());
+        Assert.Equal(HumanBc7DetachResult.Detached, HumanBc7Gate.DetachAtUnload());
         Assert.True(HumanBc7Gate.DetachedInThisProcess);
         var read = Read(Local(Write("base.tex", Tex(HumanTexFile.FormatB8G8R8A8, 64, 64, 1)), Base));
 
@@ -762,6 +766,215 @@ public sealed class HumanBc7Tests : IDisposable
         Assert.Equal((0, 1, 0), (swept.Deleted, swept.Held, swept.Unproven));
         Assert.True(Directory.Exists(HumanBc7Workspaces.WorkspacePath(convert, id)));
         hold.Dispose();
+    }
+
+    // ---------- admission fails closed (Codex's review of 1b2fe49, finding 1) ----------
+
+    [Theory]
+    [InlineData("nested-counted")]
+    [InlineData("too-deep")]
+    [InlineData("too-many")]
+    [InlineData("free-unknown")]
+    [InlineData("free-reader-missing")]
+    [InlineData("free-reader-throws")]
+    public async Task AnIncompleteAdmissionRefusesBeforeAnyCopyOrConversionAndChangesNothingKept(string kind)
+    {
+        var plan = await Plan(Local(Write("base.tex", Tex(HumanTexFile.FormatB8G8R8A8, 64, 64, 1)), Base));
+        var budget = plan.Files.Single().Blob.Size + HumanTexFile.MaximumOutputBytes + 64 * 1024;
+        // A kept workspace (no lock: never proven, never deleted) with content below its top level.
+        var keptWorkspace = HumanBc7Workspaces.WorkspacePath(convert, Id(21));
+        var nested = keptWorkspace;
+        var depth = kind == "too-deep" ? HumanBc7Workspaces.MeasureDepth + 1 : 2;
+        for (var level = 0; level < depth; level++)
+            nested = Path.Combine(nested, "sub");
+        Directory.CreateDirectory(nested);
+        File.WriteAllBytes(Path.Combine(nested, "data.bin"), new byte[kind == "nested-counted" ? 1024 * 1024 : 16]);
+        if (kind == "too-many")
+        {
+            for (var index = 0; index < HumanBc7Workspaces.MeasureEntries; index++)
+                File.WriteAllBytes(Path.Combine(keptWorkspace, $"f{index}"), []);
+        }
+        var before = Snapshot();
+        var converter = new FakeConverter();
+        var context = (Context(converter) with { BudgetBytes = budget }) with
+        {
+            FreeBytes = kind switch
+            {
+                "free-unknown" => _ => null,
+                "free-reader-missing" => null,
+                "free-reader-throws" => _ => throw new IOException("no volume"),
+                _ => _ => long.MaxValue,
+            },
+        };
+
+        var result = await HumanBc7Conversion.ConvertAsync(plan, context, CancellationToken.None);
+
+        var expected = kind switch
+        {
+            "nested-counted" => $"the conversion workspace's budget ({budget} bytes) does not fit the next texture: ",
+            "too-deep" => "the conversion workspace could not be measured in full (the conversion folder is nested too deeply to measure)",
+            "too-many" => "the conversion workspace could not be measured in full (the conversion folder holds too many entries to measure)",
+            _ => HumanBc7Conversion.FreeSpaceUnknown,
+        };
+        Assert.StartsWith(expected, result.Refusal, StringComparison.Ordinal);
+        // No converter call and no input copy: the refusal came first. The kept workspace is untouched, and the save's
+        // own (empty) workspace and lock are gone.
+        Assert.Equal(0, converter.Started);
+        Assert.Equal(before, Snapshot());
+        Assert.Equal(HumanBc7CleanupOutcome.Deleted, result.Cleanup);
+        Assert.Contains(HumanBc7Conversion.Report(result), line => line.Contains("1 not proven RSC's own", StringComparison.Ordinal));
+    }
+
+    // ---------- real storage sessions (Codex's review of 1b2fe49, finding 2 and required coverage 3) ----------
+
+    [Fact]
+    public async Task ASettlementClaimedBeforeUnloadKeepsTheRootUntilItsCleanupHasFinished()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+        var (a, dataA) = RealSession("a");
+        var source = new StorageSessionSource();
+        source.MakeCurrent(a);
+        using var claimed = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        var context = SessionContext(a, new FakeConverter()) with
+        {
+            SettleStep = (_, step) =>
+            {
+                if (step != HumanBc7SettleStep.Claimed)
+                    return;
+                claimed.Set();
+                Assert.True(resume.Wait(TimeSpan.FromSeconds(10)));
+            },
+        };
+        var plan = await Plan(Local(Write("base.tex", Tex(HumanTexFile.FormatB8G8R8A8, 64, 64, 1)), Base));
+        var lease = (await HumanBc7Conversion.ConvertAsync(plan, context, CancellationToken.None)).Lease!;
+        Assert.Equal(1, a.Uses);
+
+        // The last holder releases on another thread; its settlement is claimed, then paused before Ready and cleanup.
+        var releasing = Task.Run(() => lease.Consumer.Dispose());
+        Assert.True(claimed.Wait(TimeSpan.FromSeconds(10)));
+        Assert.True(lease.IsSettling);
+        Assert.False(lease.IsSettled);
+
+        // Unload now: nothing is detached, and the real deferred release (with the gate's keeper, as the storage run passes it)
+        // waits instead of closing the root hold under the settlement.
+        Assert.Equal(HumanBc7DetachResult.Settling, HumanBc7Gate.DetachAtUnload());
+        Assert.False(lease.IsDetached);
+        Assert.False(HumanBc7Gate.DetachedInThisProcess);
+        var keeper = HumanBc7Gate.UnloadKeeper;
+        Assert.NotNull(keeper);
+        Assert.True(StorageDeferredRelease.After([keeper], () => ReleaseSessions(source)));
+        Assert.False(a.Disposed);
+        Assert.False(RootFree(dataA));
+        // A sweep meanwhile finds the lease's lock still held: it removes nothing.
+        var swept = HumanBc7Workspaces.Sweep(HumanBc7Workspaces.Folder(a.CatalogueRoot), CatalogueId, Other);
+        Assert.Equal((0, 1), (swept.Deleted, swept.Held));
+        Assert.True(Directory.Exists(lease.Workspace));
+
+        resume.Set();
+        await releasing;
+        await lease.Settlement;
+        await WaitUntil(() => a.Disposed);
+
+        // Settled once, under the protected root; only then were the holds released.
+        Assert.Equal(HumanBc7CleanupOutcome.Deleted, lease.Outcome);
+        Assert.Equal(HumanBc7DetachResult.Settled, lease.Detach());
+        Assert.Empty(Directory.EnumerateFileSystemEntries(HumanBc7Workspaces.Folder(a.CatalogueRoot)));
+        Assert.True(RootFree(dataA));
+        Assert.Null(HumanBc7Gate.UnloadKeeper);
+    }
+
+    [Fact]
+    public async Task AnUnloadBeforeTheClaimDetachesTheLeaseAndKeepsTheRealRootHoldPastSessionDisposal()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+        var (a, dataA) = RealSession("a");
+        var source = new StorageSessionSource();
+        source.MakeCurrent(a);
+        var plan = await Plan(Local(Write("base.tex", Tex(HumanTexFile.FormatB8G8R8A8, 64, 64, 1)), Base));
+        var context = SessionContext(a, new FakeConverter()) with { Detacher = Keep };
+        var lease = (await HumanBc7Conversion.ConvertAsync(plan, context, CancellationToken.None)).Lease!;
+
+        Assert.Equal(HumanBc7DetachResult.Detached, HumanBc7Gate.DetachAtUnload());
+        Assert.Null(HumanBc7Gate.UnloadKeeper);
+        Assert.False(StorageDeferredRelease.After([HumanBc7Gate.UnloadKeeper], () => ReleaseSessions(source)));
+        lease.Consumer.Dispose();
+
+        // The session is disposed, but its root hold was taken out and kept open (as until the game exits); nothing settled.
+        Assert.True(a.Disposed);
+        Assert.False(RootFree(dataA));
+        Assert.False(lease.IsSettled);
+        Assert.True(Directory.Exists(lease.Workspace));
+        Assert.Equal(HumanBc7CleanupOutcome.Held, HumanBc7Workspaces.Cleanup(lease.ConvertFolder, lease.Id, CatalogueId));
+    }
+
+    [Fact]
+    public async Task ARefusedConversionStaysBoundToRootAAfterASwitchToBAndBIsUntouched()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+        var (a, dataA) = RealSession("a");
+        var (b, dataB) = RealSession("b");
+        var source = new StorageSessionSource();
+        source.MakeCurrent(a);
+        var plan = await Plan(Local(Write("base.tex", Tex(HumanTexFile.FormatB8G8R8A8, 64, 64, 1)), Base));
+        var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var converter = new FakeConverter { Pending = pending };
+        using var cancel = new CancellationTokenSource();
+        converter.OnStart = () => cancel.Cancel();
+
+        // On A: the save is cancelled while Penumbra's task runs; the lease (and its use of A) stays.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => HumanBc7Conversion.ConvertAsync(plan, SessionContext(a, converter), cancel.Token));
+        Assert.Equal(1, a.Uses);
+
+        // L1: the switch makes B current; A drains, and the real sweep of the sessions keeps it while the lease uses it.
+        source.MakeCurrent(b);
+        Assert.Equal(0, source.Sweep(_ => false));
+        Assert.False(a.Disposed);
+        Assert.False(RootFree(dataA));
+        // One BC7 save at a time in the process: a save on B is refused, and B's folder is never touched.
+        var onB = await HumanBc7Conversion.ConvertAsync(plan, SessionContext(b, new FakeConverter()), CancellationToken.None);
+        Assert.Equal(HumanBc7Conversion.BusyRefusal, onB.Refusal);
+        Assert.False(Directory.Exists(HumanBc7Workspaces.Folder(b.CatalogueRoot)));
+
+        // Penumbra's task ends: the lease settles against A's root, and only then is A released.
+        pending.SetResult();
+        await converter.LastTask!;
+        await WaitUntil(() => a.Uses == 0);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(HumanBc7Workspaces.Folder(a.CatalogueRoot)));
+        Assert.False(Directory.Exists(HumanBc7Workspaces.Folder(b.CatalogueRoot)));
+        Assert.Equal(1, source.Sweep(_ => false));
+        Assert.True(a.Disposed);
+        Assert.True(RootFree(dataA));
+        Assert.False(RootFree(dataB));
+        ReleaseSessions(source);
+        Assert.True(RootFree(dataB));
+    }
+
+    [Fact]
+    public async Task ASweepThatWinsAfterTheLockClosesFinishesTheCleanupAndTheSettlementReportsItDone()
+    {
+        var sweeps = new List<HumanBc7SweepResult>();
+        var context = Context(new FakeConverter()) with
+        {
+            SettleStep = (_, step) =>
+            {
+                if (step == HumanBc7SettleStep.LockClosed)
+                    sweeps.Add(HumanBc7Workspaces.Sweep(convert, CatalogueId, Other));
+            },
+        };
+        var plan = await Plan(Local(Write("base.tex", Tex(HumanTexFile.FormatB8G8R8A8, 64, 64, 1)), Base));
+        var lease = (await HumanBc7Conversion.ConvertAsync(plan, context, CancellationToken.None)).Lease!;
+
+        lease.Consumer.Dispose();
+
+        // Between the lock's close and the settlement's own cleanup, a sweep proves and removes the workspace; the settlement
+        // then finds nothing left and reports it removed, not unproven. Exactly one removal.
+        Assert.Equal((1, 0, 0), (Assert.Single(sweeps).Deleted, sweeps[0].Held, sweeps[0].Unproven));
+        Assert.Equal(HumanBc7CleanupOutcome.Deleted, lease.Outcome);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(convert));
     }
 
     // ---------- the whole save ----------
@@ -869,6 +1082,42 @@ public sealed class HumanBc7Tests : IDisposable
 
     private static string Id(int n) => n.ToString("x32");
 
+    /// <summary>
+    /// A real storage session for a data root under this test's folder: its catalogue, cache and transfer client, and a real
+    /// shared <c>rsc-root.lock</c> hold taken through <see cref="FileStorageLocks.TryRoot"/>.
+    /// </summary>
+    private (StorageSession Session, string Data) RealSession(string name)
+    {
+        var data = Path.Combine(root, "roots", name);
+        var catalogueRoot = Path.Combine(data, StorageLayout.CatalogueFolder);
+        Directory.CreateDirectory(catalogueRoot);
+        var hold = Locks().TryRoot(data, exclusive: false);
+        Assert.NotNull(hold);
+        var cache = new AppearanceBlobCache(Path.Combine(data, StorageLayout.CacheFolder), AppearanceBlobCache.DefaultLimitBytes, AppearanceCacheMode.Managed);
+        var transfer = new AppearanceTransferClient(() => throw new InvalidOperationException("no server in this test"), cache);
+        var commit = new StorageCommitRecord(StorageCommitRecord.CurrentFormat, 1, data, CatalogueId);
+        return (new StorageSession(commit, catalogueRoot, StorageRootMode.Managed, owned: true, cache, transfer, StorageSessionRefusals.None, hold), data);
+    }
+
+    private FileStorageLocks Locks() => new(new StorageLayout(Path.Combine(root, "config")));
+
+    /// <summary>True when the root's lock can be taken exclusively now (no session or kept handle holds it); released at once.</summary>
+    private bool RootFree(string data)
+    {
+        using var exclusive = Locks().TryRoot(data, exclusive: true);
+        return exclusive is not null;
+    }
+
+    /// <summary>The session part of the storage run's final release (ReleaseHolds): every session closed and disposed.</summary>
+    private static void ReleaseSessions(StorageSessionSource source)
+    {
+        foreach (var session in source.Close())
+            session.Dispose();
+    }
+
+    private HumanBc7Context SessionContext(StorageSession session, IHumanTextureConverter converter) =>
+        Context(converter) with { Session = session, CatalogueRoot = session.CatalogueRoot };
+
     /// <summary>A detacher that keeps the handle open until the test ends (as the game's exit would).</summary>
     private bool Keep(FileStream stream)
     {
@@ -876,8 +1125,9 @@ public sealed class HumanBc7Tests : IDisposable
         return true;
     }
 
+    /// <summary>A test context: no session, and an explicit free-space reading (a production reading that is unknown refuses).</summary>
     private HumanBc7Context Context(IHumanTextureConverter converter, IProgress<HumanBc7Progress>? progress = null) =>
-        new(converter, null, catalogue, CatalogueId, ThisProcess, _ => true, progress);
+        new(converter, null, catalogue, CatalogueId, ThisProcess, _ => true, progress, FreeBytes: _ => long.MaxValue);
 
     /// <summary>A lease lock created and held shared, with its record, and a published workspace holding one input.</summary>
     private (StorageLockHold Hold, string Id) Leased(string id, HumanCatalogueProcess? process = null)

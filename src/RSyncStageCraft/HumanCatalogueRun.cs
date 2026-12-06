@@ -504,9 +504,17 @@ internal sealed class HumanCatalogueRun
         }
         // BC7 brief r4, unload: a lease still held (a Penumbra conversion still running, or a save still reading) is detached:
         // its lock and root hold stay open until the game exits, nothing is imported late, and BC7 is refused in this game
-        // process until it restarts. Nothing is detached when no lease is held.
-        if (!HumanBc7Gate.DetachAtUnload())
-            log("RSC HV-5 unload: a texture conversion's files could not be kept protected until the game exits; restart the game before saving with BC7.");
+        // process until it restarts. Nothing is detached when no lease is held. A settlement already claimed is not detached:
+        // the storage run's deferred release waits for it (HumanBc7Gate.UnloadKeeper) before it closes any root hold.
+        switch (HumanBc7Gate.DetachAtUnload())
+        {
+            case HumanBc7DetachResult.DetachedNotKept:
+                log("RSC HV-5 unload: a texture conversion's files could not be kept protected until the game exits; restart the game before saving with BC7.");
+                break;
+            case HumanBc7DetachResult.Settling:
+                log("RSC HV-5 unload: a texture conversion's cleanup is finishing; the storage holds are kept until it has.");
+                break;
+        }
     }
 
     /// <summary>

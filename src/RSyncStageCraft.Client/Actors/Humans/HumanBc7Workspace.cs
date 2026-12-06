@@ -38,10 +38,24 @@ public enum HumanBc7CleanupOutcome
     Failed,
 }
 
-/// <summary>A sweep's result: what it removed and kept, and whether this game process still holds a lease from an earlier load.</summary>
-public sealed record HumanBc7SweepResult(int Deleted, int Held, int Unproven, int Failed, long KeptBytes, bool HeldByThisProcess)
+/// <summary>
+/// A sweep's result: what it removed and kept, and whether this game process still holds a lease from an earlier load.
+/// <paramref name="KeptBytes"/> is a lower bound unless <paramref name="Measured"/> (Codex's review of 1b2fe49, finding 1).
+/// </summary>
+public sealed record HumanBc7SweepResult(int Deleted, int Held, int Unproven, int Failed, long KeptBytes, bool HeldByThisProcess, bool Measured = true)
 {
     public static HumanBc7SweepResult Empty { get; } = new(0, 0, 0, 0, 0, false);
+}
+
+/// <summary>
+/// Everything in <c>convert/</c>, measured for budget admission: complete, or
+/// not. An incomplete measurement refuses a new conversion and changes nothing.
+/// </summary>
+/// <param name="Bytes">The bytes counted (complete only when <paramref name="Complete"/>).</param>
+/// <param name="Problem">Why the measurement is incomplete (no path); null when complete.</param>
+public sealed record HumanBc7Measurement(long Bytes, string? Problem)
+{
+    public bool Complete => Problem is null;
 }
 
 /// <summary>
@@ -165,7 +179,13 @@ public static class HumanBc7Workspaces
         var workspace = WorkspacePath(convertFolder, id);
         var hold = FileStorageLocks.TryOpenExistingExclusive(lockPath);
         if (hold is null)
-            return File.Exists(lockPath) ? HumanBc7CleanupOutcome.Held : HumanBc7CleanupOutcome.Unproven;
+        {
+            if (File.Exists(lockPath))
+                return HumanBc7CleanupOutcome.Held;
+            // Neither the lock nor the workspace exists: a sweep that won finished this id already (nothing to prove or keep).
+            // A workspace with no lock is never proven, and is kept.
+            return Directory.Exists(workspace) || File.Exists(workspace) ? HumanBc7CleanupOutcome.Unproven : HumanBc7CleanupOutcome.Deleted;
+        }
         var outcome = HumanBc7CleanupOutcome.Deleted;
         try
         {
@@ -290,7 +310,7 @@ public static class HumanBc7Workspaces
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            return new HumanBc7SweepResult(0, 0, 1, 0, BytesIn(convertFolder), false);
+            return new HumanBc7SweepResult(0, 0, 1, 0, BytesIn(convertFolder), false, Measured: false);
         }
         foreach (var id in ids)
         {
@@ -321,7 +341,8 @@ public static class HumanBc7Workspaces
                     break;
             }
         }
-        return new HumanBc7SweepResult(deleted, held, unproven, failed, BytesIn(convertFolder), heldHere);
+        var measured = Measure(convertFolder);
+        return new HumanBc7SweepResult(deleted, held, unproven, failed, measured.Bytes, heldHere, measured.Complete);
     }
 
     /// <summary>
@@ -346,27 +367,70 @@ public static class HumanBc7Workspaces
         }
     }
 
-    /// <summary>Every file's length under <paramref name="convertFolder"/> (links not followed); unreadable parts count as nothing.</summary>
-    public static long BytesIn(string convertFolder)
+    /// <summary>The deepest folder level measured below <c>convert/</c> (RSC's own layout uses one).</summary>
+    public const int MeasureDepth = 8;
+
+    /// <summary>The most entries measured below <c>convert/</c>.</summary>
+    public const int MeasureEntries = 4096;
+
+    /// <summary>
+    /// A lower bound of the bytes under <paramref name="convertFolder"/>, for
+    /// reports only: what <see cref="Measure"/> counted, complete or not.
+    /// </summary>
+    public static long BytesIn(string convertFolder) => Measure(convertFolder).Bytes;
+
+    /// <summary>
+    /// Codex's review of 1b2fe49, finding 1: every file under
+    /// <paramref name="convertFolder"/>, at any depth (to <see cref="MeasureDepth"/>
+    /// and <see cref="MeasureEntries"/>), counted without following a link. The
+    /// measurement is incomplete (and admission refuses) when anything cannot
+    /// be read, a link or other special entry is found (its content is not
+    /// knowable without following it), or a bound is passed. Reads only.
+    /// </summary>
+    public static HumanBc7Measurement Measure(string convertFolder)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(convertFolder);
         long total = 0;
+        var entries = 0;
         try
         {
+            if (File.Exists(convertFolder))
+                return new HumanBc7Measurement(0, "the conversion folder is a file");
             if (!Directory.Exists(convertFolder))
-                return 0;
-            foreach (var entry in new DirectoryInfo(convertFolder).EnumerateFileSystemInfos())
+                return new HumanBc7Measurement(0, null);
+            if (StorageFiles.LinkInPath(convertFolder) || !StorageFiles.IsPlainFolder(convertFolder))
+                return new HumanBc7Measurement(0, "the conversion folder is a link");
+            var pending = new Stack<(DirectoryInfo Folder, int Depth)>();
+            pending.Push((new DirectoryInfo(convertFolder), 0));
+            while (pending.Count > 0)
             {
-                if (StorageFiles.IsLink(entry))
-                    continue;
-                if (entry is FileInfo file)
-                    total += file.Length;
-                else if (entry is DirectoryInfo folder)
-                    total += folder.EnumerateFiles().Where(inner => !StorageFiles.IsLink(inner)).Sum(inner => inner.Length);
+                var (folder, depth) = pending.Pop();
+                foreach (var entry in folder.EnumerateFileSystemInfos())
+                {
+                    if (++entries > MeasureEntries)
+                        return new HumanBc7Measurement(total, "the conversion folder holds too many entries to measure");
+                    if (StorageFiles.IsLink(entry) || (entry.Attributes & FileAttributes.ReparsePoint) != 0)
+                        return new HumanBc7Measurement(total, "the conversion folder holds a link");
+                    switch (entry)
+                    {
+                        case FileInfo file:
+                            total += file.Length;
+                            break;
+                        case DirectoryInfo inner when depth + 1 <= MeasureDepth:
+                            pending.Push((inner, depth + 1));
+                            break;
+                        case DirectoryInfo:
+                            return new HumanBc7Measurement(total, "the conversion folder is nested too deeply to measure");
+                        default:
+                            return new HumanBc7Measurement(total, "the conversion folder holds an entry that cannot be measured");
+                    }
+                }
             }
+            return new HumanBc7Measurement(total, null);
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Security.SecurityException)
         {
+            return new HumanBc7Measurement(total, $"the conversion folder could not be read in full ({exception.GetType().Name})");
         }
-        return total;
     }
 }

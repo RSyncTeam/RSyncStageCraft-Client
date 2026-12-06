@@ -558,16 +558,14 @@ public static class HumanCatalogueCapture
             if (bc7 is not null)
             {
                 var conversion = await HumanBc7Conversion.ConvertAsync(plan, bc7, cancellationToken).ConfigureAwait(false);
+                // The sweep's kept leftovers, and a refused save's own workspace, are reported, never deleted unproven (no path is shown).
+                lines.AddRange(HumanBc7Conversion.Report(conversion));
                 if (conversion.Plan is not { } convertedPlan)
                     return Refuse($"BC7 conversion: {conversion.Refusal}");
                 lease = conversion.Lease;
                 plan = convertedPlan;
                 lines.Add($"BC7: {conversion.Converted} texture(s) converted, {conversion.Kept} file(s) kept as they are " +
                     "(already compressed, or not eligible)");
-                // The sweep's kept leftovers are reported, never deleted unproven (no path is shown).
-                if (conversion.Swept is { } swept && swept.Held + swept.Unproven + swept.Failed > 0)
-                    lines.Add($"BC7 workspace: {swept.Held} still in use, {swept.Unproven} not proven RSC's own, {swept.Failed} not fully removed; " +
-                        $"{swept.KeptBytes} byte(s) kept in the saved looks folder's convert folder");
                 // The real sizes: checked again before any copy.
                 (fits, missing) = store.Room(plan.Files.Select(file => file.Blob), entryEstimate);
                 if (!fits)
@@ -671,6 +669,9 @@ public static class HumanCatalogueCapture
         {
             // Nothing reads the workspace after this: imports, their unwind and the entry write are done (or never started).
             lease?.Consumer.Dispose();
+            // The save's own cleanup, when it did not remove everything (the lines list is the result's).
+            if (lease is { IsSettled: true, Outcome: { } outcome } && outcome != HumanBc7CleanupOutcome.Deleted)
+                lines.Add($"BC7 workspace: this save's own files were not removed ({outcome}); they are kept and counted, and the next BC7 save tries again");
         }
     }
 

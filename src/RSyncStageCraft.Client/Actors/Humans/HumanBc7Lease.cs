@@ -13,7 +13,15 @@ namespace RSyncStageCraft.Core.Actors.Humans;
 /// once: owner.json is marked Ready, the shared handle is closed, the cleanup
 /// procedure runs against the captured root, then the session use is
 /// released. <see cref="Detach"/> (unload) wins over a later release: the
-/// handles stay open until the game exits and nothing is settled. Thread safe.
+/// handles stay open until the game exits and nothing is settled.
+/// <para>Codex's review of 1b2fe49, finding 2: claiming the settlement and
+/// finishing it are separate. <see cref="IsSettled"/> is true only once the
+/// settlement has finished (cleanup done and the session use released);
+/// <see cref="Settlement"/> completes then. A detach after the claim is
+/// refused (<see cref="HumanBc7DetachResult.Settling"/>): unload then keeps
+/// the storage holds until <see cref="Settlement"/> completes, by the
+/// deferred-release rule, instead of closing the root hold under it.</para>
+/// Thread safe.
 /// </summary>
 public sealed class HumanBc7Lease
 {
@@ -23,8 +31,11 @@ public sealed class HumanBc7Lease
     private readonly HumanBc7Ownership ownership;
     private readonly Func<FileStream, bool> detacher;
     private readonly Action<HumanBc7Lease> settled;
+    private readonly Action<HumanBc7Lease, HumanBc7SettleStep>? step;
+    private readonly TaskCompletionSource settlement = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private int holders;
-    private bool done;
+    private bool claimed;
+    private bool finished;
     private bool detached;
 
     /// <param name="lockHold">The lease lock, created new and shared, with its ownership record written.</param>
@@ -32,9 +43,11 @@ public sealed class HumanBc7Lease
     /// <param name="convertFolder">The captured root's <c>convert/</c>; cleanup never uses another.</param>
     /// <param name="detacher">Unload: keeps one handle open until the game exits (production: <see cref="HumanCatalogueHoldSet.DetachHandle"/>).</param>
     /// <param name="settled">Called once, after cleanup, when the lease is settled (not when detached).</param>
+    /// <param name="step">Test seam only: called on the settling thread at each <see cref="HumanBc7SettleStep"/> (production: null).</param>
     internal HumanBc7Lease(StorageLockHold lockHold, StorageSessionUse? sessionUse, string convertFolder, HumanBc7Ownership ownership,
-        Func<FileStream, bool> detacher, Action<HumanBc7Lease> settled)
+        Func<FileStream, bool> detacher, Action<HumanBc7Lease> settled, Action<HumanBc7Lease, HumanBc7SettleStep>? step = null)
     {
+        this.step = step;
         this.lockHold = lockHold ?? throw new ArgumentNullException(nameof(lockHold));
         this.sessionUse = sessionUse;
         ConvertFolder = convertFolder ?? throw new ArgumentNullException(nameof(convertFolder));
@@ -55,17 +68,31 @@ public sealed class HumanBc7Lease
     /// <summary>The consumer's hold: released once, when the save no longer reads the workspace (after the entry write or refusal).</summary>
     public IDisposable Consumer { get; }
 
-    /// <summary>The last cleanup's outcome, once settled; null before.</summary>
+    /// <summary>The cleanup's outcome, once settled; null before.</summary>
     public HumanBc7CleanupOutcome? Outcome { get; private set; }
 
+    /// <summary>True once the settlement has <b>finished</b>: cleanup done and the session use (and with it the root's protection) released.</summary>
     public bool IsSettled
     {
         get
         {
             lock (gate)
-                return done;
+                return finished;
         }
     }
+
+    /// <summary>True from the claim of the settlement until it has finished.</summary>
+    public bool IsSettling
+    {
+        get
+        {
+            lock (gate)
+                return claimed && !finished;
+        }
+    }
+
+    /// <summary>Completes once the settlement has finished (never for a detached lease).</summary>
+    public Task Settlement => settlement.Task;
 
     public bool IsDetached
     {
@@ -84,7 +111,7 @@ public sealed class HumanBc7Lease
     {
         lock (gate)
         {
-            if (done || detached || holders == 0)
+            if (claimed || detached || holders == 0)
                 return null;
             holders++;
         }
@@ -94,21 +121,28 @@ public sealed class HumanBc7Lease
     /// <summary>
     /// Unload: keeps the lock's handle and the session's root hold open until
     /// the game exits, so no cleanup can touch the workspace while a native
-    /// writer or the consumer may still use it. False when already settled.
-    /// A later release then settles nothing and closes nothing.
+    /// writer or the consumer may still use it. A later release then settles
+    /// nothing and closes nothing. Once the settlement is claimed, nothing is
+    /// detached: <see cref="HumanBc7DetachResult.Settling"/> (the caller keeps
+    /// the storage holds until <see cref="Settlement"/> completes) or
+    /// <see cref="HumanBc7DetachResult.Settled"/>.
     /// </summary>
-    public bool Detach()
+    public HumanBc7DetachResult Detach()
     {
         lock (gate)
         {
-            if (done || detached)
-                return !done;
+            if (finished)
+                return HumanBc7DetachResult.Settled;
+            if (claimed)
+                return HumanBc7DetachResult.Settling;
+            if (detached)
+                return HumanBc7DetachResult.Detached;
             detached = true;
         }
         var kept = Keep(FileStorageLocks.StreamOf(lockHold));
         if (sessionUse?.Session.TakeRootHold() is { } root)
             kept &= Keep(FileStorageLocks.StreamOf(root));
-        return kept;
+        return kept ? HumanBc7DetachResult.Detached : HumanBc7DetachResult.DetachedNotKept;
     }
 
     private bool Keep(FileStream? stream)
@@ -130,9 +164,9 @@ public sealed class HumanBc7Lease
         lock (gate)
         {
             holders--;
-            if (holders > 0 || done || detached)
+            if (holders > 0 || claimed || detached)
                 return;
-            done = true;
+            claimed = true;
         }
         Settle();
     }
@@ -141,6 +175,7 @@ public sealed class HumanBc7Lease
     {
         try
         {
+            Step(HumanBc7SettleStep.Claimed);
             // 1. Ready, by atomic rename; a failure here only leaves Converting, which cleanup accepts.
             try
             {
@@ -152,6 +187,7 @@ public sealed class HumanBc7Lease
             }
             // 2. The shared handle closes: nothing of this save reads or writes the workspace any more.
             lockHold.Dispose();
+            Step(HumanBc7SettleStep.LockClosed);
             // 3. Cleanup against the captured root (a sweep that wins does it instead). It never throws into the
             // holder's release: a release runs after a written entry, and must not turn that save into a failure.
             try
@@ -165,9 +201,30 @@ public sealed class HumanBc7Lease
         }
         finally
         {
-            // 4. Then the session use, and with it the root hold.
+            // 4. Then the session use, and with it the root hold. Only then is the lease settled, and unload's deferred
+            // release (which waits for Settlement) may close the root hold.
             sessionUse?.Dispose();
-            settled(this);
+            lock (gate)
+                finished = true;
+            try
+            {
+                settled(this);
+            }
+            finally
+            {
+                settlement.TrySetResult();
+            }
+        }
+    }
+
+    private void Step(HumanBc7SettleStep at)
+    {
+        try
+        {
+            step?.Invoke(this, at);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
         }
     }
 
@@ -202,6 +259,7 @@ public static class HumanBc7Gate
     private static HumanBc7Lease? active;
     private static bool reserved;
     private static bool closed;
+    private static Task? keeper;
 
     /// <summary>True when this game process detached a BC7 lease at an earlier (or this) unload: BC7 waits for a game restart.</summary>
     public static bool DetachedInThisProcess => AppDomain.CurrentDomain.GetData(DetachedKey) is true;
@@ -250,11 +308,12 @@ public static class HumanBc7Gate
 
     /// <summary>
     /// Unload: closes the gate (no new reservation, and a lease attached later
-    /// is detached at once), then detaches the active lease, if any is not
-    /// settled (its handles stay open until the game exits). True when there
-    /// was none, it settled meanwhile, or it was detached with both handles kept.
+    /// is detached at once), then detaches the active lease unless its
+    /// settlement is claimed. A settlement already claimed is never detached:
+    /// it is <see cref="UnloadKeeper"/>, which the storage run's deferred
+    /// release waits for before it closes any session's root hold. Never waits.
     /// </summary>
-    public static bool DetachAtUnload()
+    public static HumanBc7DetachResult DetachAtUnload()
     {
         HumanBc7Lease? lease;
         lock (Gate)
@@ -262,15 +321,37 @@ public static class HumanBc7Gate
             closed = true;
             lease = active;
         }
-        return lease is null || lease.IsSettled || DetachLease(lease) || lease.IsSettled;
+        if (lease is null)
+            return HumanBc7DetachResult.Settled;
+        var result = DetachLease(lease);
+        if (result == HumanBc7DetachResult.Settling)
+        {
+            lock (Gate)
+                keeper = lease.Settlement;
+        }
+        return result;
     }
 
-    private static bool DetachLease(HumanBc7Lease lease)
+    /// <summary>
+    /// Unload: the settlement claimed before unload, while it has not finished;
+    /// null otherwise. The storage run releases its holds (the sessions' root
+    /// holds among them) only after it has ended.
+    /// </summary>
+    public static Task? UnloadKeeper
     {
-        var kept = lease.Detach();
-        if (lease.IsDetached)
+        get
+        {
+            lock (Gate)
+                return keeper is { IsCompleted: false } running ? running : null;
+        }
+    }
+
+    private static HumanBc7DetachResult DetachLease(HumanBc7Lease lease)
+    {
+        var result = lease.Detach();
+        if (result is HumanBc7DetachResult.Detached or HumanBc7DetachResult.DetachedNotKept)
             AppDomain.CurrentDomain.SetData(DetachedKey, true);
-        return kept;
+        return result;
     }
 
     /// <summary>Test seam: forget any reservation, the closed gate and the process record (tests only; production frees through settlement).</summary>
@@ -281,7 +362,34 @@ public static class HumanBc7Gate
             active = null;
             reserved = false;
             closed = false;
+            keeper = null;
         }
         AppDomain.CurrentDomain.SetData(DetachedKey, null);
     }
+}
+
+/// <summary>What unload's detach found.</summary>
+public enum HumanBc7DetachResult
+{
+    /// <summary>Detached now (or earlier): its handles stay open until the game exits.</summary>
+    Detached,
+
+    /// <summary>Detached, but a handle could not be kept open (it may have closed): reported.</summary>
+    DetachedNotKept,
+
+    /// <summary>The settlement was claimed and is still running: nothing was detached; the storage holds wait for it.</summary>
+    Settling,
+
+    /// <summary>Nothing to do: no lease, or it has settled.</summary>
+    Settled,
+}
+
+/// <summary>Test seam: the points of a settlement a test may pause at.</summary>
+public enum HumanBc7SettleStep
+{
+    /// <summary>Right after the claim, before owner.json is marked Ready.</summary>
+    Claimed,
+
+    /// <summary>After the shared handle closed, before cleanup.</summary>
+    LockClosed,
 }

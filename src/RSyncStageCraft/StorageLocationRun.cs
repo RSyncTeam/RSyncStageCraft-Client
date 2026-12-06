@@ -1053,7 +1053,9 @@ internal sealed class StorageLocationRun
         // r6: the slot, the root hold and the in-use hold protect the files the background worker and a setting change
         // may still touch. If either outlived the unload wait, they are released only when it has wholly exited.
         // Live data root: every worker of this load, the setting change and a switch that outlived the bound keep them.
-        if (StorageDeferredRelease.After([.. RunningWorkers(), setting?.Running, switchTask], ReleaseHolds))
+        // BC7 (Codex's review of 1b2fe49, finding 2): a texture conversion's settlement claimed before unload keeps them too, so
+        // its cleanup finishes under the protected root; one not yet claimed was detached by the catalogue run (kept until exit).
+        if (StorageDeferredRelease.After([.. RunningWorkers(), setting?.Running, switchTask, HumanBc7Gate.UnloadKeeper], ReleaseHolds))
             log("RSC storage: this load's storage holds are kept until its stored-file work has stopped.");
     }
 

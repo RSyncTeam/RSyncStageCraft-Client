@@ -32,7 +32,10 @@ public sealed record HumanBc7Progress(string CurrentFile, int Completed, int Tot
 /// <param name="Process">This game process, for the ownership record and the same-process sweep check.</param>
 /// <param name="Detacher">Unload: keeps a handle open until the game exits (production: <see cref="HumanCatalogueHoldSet.DetachHandle"/>).</param>
 /// <param name="BudgetBytes">The temporary budget across every workspace, kept ones included.</param>
-/// <param name="FreeBytes">The free space at a folder (production: the volume's available bytes); null when unknown.</param>
+/// <param name="FreeBytes">
+/// The free space at a folder (production: the volume's available bytes). Required: a missing reader, or a reading
+/// that is unknown (null), refuses the conversion (Codex's review of 1b2fe49, finding 1). Tests pass an explicit reading.
+/// </param>
 public sealed record HumanBc7Context(
     IHumanTextureConverter Converter,
     StorageSession? Session,
@@ -44,6 +47,9 @@ public sealed record HumanBc7Context(
     long BudgetBytes = HumanBc7Conversion.DefaultBudgetBytes,
     Func<string, long?>? FreeBytes = null)
 {
+    /// <summary>Test seam only: handed to the lease, called at each settlement step on the settling thread (production: null).</summary>
+    internal Action<HumanBc7Lease, HumanBc7SettleStep>? SettleStep { get; init; }
+
     public override string ToString() => "BC7 context";
 }
 
@@ -52,9 +58,11 @@ public sealed record HumanBc7Context(
 /// workspace), the counts and the lease whose consumer hold the caller must
 /// release after its last read of the workspace; or the refusal (no lease).
 /// </summary>
-/// <param name="Swept">The save's sweep of <c>convert/</c>, once it ran: what it removed and what it kept (reported by the capture).</param>
+/// <param name="Swept">The save's sweep of <c>convert/</c>, once it ran: what it removed and what it kept (reported by the capture, on a refusal too).</param>
+/// <param name="Cleanup">A refused save's own workspace: its cleanup's outcome once settled; null when there was none, or it is still held.</param>
+/// <param name="StillHeld">A refused save's own workspace is still held (a Penumbra conversion still running): kept, cleaned when it ends.</param>
 public sealed record HumanBc7Result(HumanCataloguePlan? Plan, string? Refusal, int Converted, int Kept, HumanBc7Lease? Lease,
-    HumanBc7SweepResult? Swept = null)
+    HumanBc7SweepResult? Swept = null, HumanBc7CleanupOutcome? Cleanup = null, bool StillHeld = false)
 {
     public override string ToString() => Refusal is null ? $"BC7: {Converted} converted, {Kept} kept" : "BC7 refused";
 }
@@ -77,7 +85,44 @@ public static class HumanBc7Conversion
     public const string ReloadRefusal =
         "a texture conversion from before RSC was reloaded may still hold files; BC7 is available again after the game restarts";
 
+    public const string FreeSpaceUnknown = "the free disk space could not be read; nothing was converted";
+
     private const int BufferBytes = 81920;
+
+    /// <summary>
+    /// The budget refusal, with what is kept. A workspace still in use is released when its conversion ends (or, if kept
+    /// at an unload, when the game exits); one not proven RSC's own is never deleted automatically.
+    /// </summary>
+    public static string FullRefusal(long keptBytes, long budgetBytes) =>
+        $"the conversion workspace's budget ({budgetBytes} bytes) does not fit the next texture: {keptBytes} byte(s) are kept in the saved looks " +
+        "folder's convert folder (still in use, or not proven RSC's own and never deleted automatically)";
+
+    private static long? FreeSpace(HumanBc7Context context, string folder)
+    {
+        if (context.FreeBytes is not { } read)
+            return null;
+        try
+        {
+            return read(folder);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The lines a BC7 save reports beside its outcome (counts and bytes only, never a path).</summary>
+    public static IEnumerable<string> Report(HumanBc7Result result)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+        if (result.Swept is { } swept && (swept.Held + swept.Unproven + swept.Failed > 0 || !swept.Measured))
+            yield return $"BC7 workspace: {swept.Held} still in use, {swept.Unproven} not proven RSC's own, {swept.Failed} not fully removed; " +
+                $"{(swept.Measured ? "" : "at least ")}{swept.KeptBytes} byte(s) kept in the saved looks folder's convert folder";
+        if (result.StillHeld)
+            yield return "BC7 workspace: this save's own files are kept until Penumbra's running conversion ends, then removed";
+        else if (result.Cleanup is { } cleanup and not HumanBc7CleanupOutcome.Deleted)
+            yield return $"BC7 workspace: this save's own files were not removed ({cleanup}); they are kept and counted, and the next BC7 save tries again";
+    }
 
     /// <summary>
     /// Converts <paramref name="plan"/>'s eligible textures. With nothing
@@ -89,8 +134,28 @@ public static class HumanBc7Conversion
     {
         ArgumentNullException.ThrowIfNull(plan);
         ArgumentNullException.ThrowIfNull(context);
-        // A refusal carries no lease: the refused save reads nothing more, so its consumer hold is released below.
-        HumanBc7Result Refuse(string refusal) => new(null, refusal, 0, 0, null);
+        var attempt = new Attempt();
+        var result = await ConvertCoreAsync(plan, context, attempt, cancellationToken).ConfigureAwait(false);
+        // Codex's review of 1b2fe49 (handoff notes): a refused save reports what happened to its own workspace, now that its
+        // consumer hold has been released (settled at once, or still held by a running Penumbra conversion).
+        if (result.Refusal is not null && attempt.Lease is { } lease)
+            result = lease.IsSettled ? result with { Cleanup = lease.Outcome } : result with { StillHeld = true };
+        return result;
+    }
+
+    /// <summary>The lease a conversion created, for the report after its consumer hold was released.</summary>
+    private sealed class Attempt
+    {
+        public HumanBc7Lease? Lease { get; set; }
+    }
+
+    private static async Task<HumanBc7Result> ConvertCoreAsync(HumanCataloguePlan plan, HumanBc7Context context, Attempt attempt,
+        CancellationToken cancellationToken)
+    {
+        // A refusal carries no lease: the refused save reads nothing more, so its consumer hold is released below. It carries
+        // the sweep's findings once the sweep ran.
+        HumanBc7SweepResult? swept = null;
+        HumanBc7Result Refuse(string refusal) => new(null, refusal, 0, 0, null, swept);
 
         // Step 1: E1, by every game path, then by each file's own header.
         var pathEligible = HumanBc7Eligibility.PathEligibleFiles(plan.Paths);
@@ -123,13 +188,16 @@ public static class HumanBc7Conversion
                 return Refuse("the saved looks folder is not a plain folder");
             Directory.CreateDirectory(convertFolder);
             // The sweep first: settled workspaces go, and a lease this game process kept from an earlier load refuses BC7.
-            var swept = HumanBc7Workspaces.Sweep(convertFolder, context.CatalogueId, context.Process);
+            // Codex accepted (review of 1b2fe49) this first-scope adjustment: no sweep at load. Leftovers stay (counted against
+            // the budget) until the first BC7 save with an eligible texture; a lease's settlement cleans only its own id.
+            swept = HumanBc7Workspaces.Sweep(convertFolder, context.CatalogueId, context.Process);
             if (swept.HeldByThisProcess)
                 return Refuse(ReloadRefusal);
 
             lease = CreateLease(convertFolder, context);
             if (lease is null)
                 return Refuse("the conversion workspace could not be created");
+            attempt.Lease = lease;
             HumanBc7Gate.Attach(lease);
 
             var converted = new Dictionary<ContentHash, (AppearanceBlobRef Blob, string Output)>();
@@ -140,10 +208,17 @@ public static class HumanBc7Conversion
                 var (blob, source, header, name) = candidates[index];
                 context.Progress?.Report(new HumanBc7Progress(name, index, candidates.Count));
                 // Note 4: the budget and free space, before the next copy and output are written (kept workspaces included).
+                // Codex's review of 1b2fe49, finding 1: admission fails closed. An incomplete measurement, or an unknown free
+                // space, refuses before the next copy; nothing kept there is changed to make room.
                 var needed = blob.Size + HumanTexFile.MaximumOutputBytes;
-                if (HumanBc7Workspaces.BytesIn(convertFolder) + needed > context.BudgetBytes)
-                    return Refuse("the conversion workspace is full; restart the game to release it");
-                if (context.FreeBytes?.Invoke(convertFolder) is { } free && free < needed)
+                var measured = HumanBc7Workspaces.Measure(convertFolder);
+                if (measured.Problem is { } incomplete)
+                    return Refuse($"the conversion workspace could not be measured in full ({incomplete}); nothing was converted and nothing there was changed");
+                if (measured.Bytes + needed > context.BudgetBytes)
+                    return Refuse(FullRefusal(measured.Bytes, context.BudgetBytes));
+                if (FreeSpace(context, convertFolder) is not { } free)
+                    return Refuse(FreeSpaceUnknown);
+                if (free < needed)
                     return Refuse("there is not enough free disk space for the conversion");
 
                 var input = HumanBc7Workspaces.InputPath(lease.Workspace, index);
@@ -269,7 +344,7 @@ public static class HumanBc7Conversion
             Directory.CreateDirectory(workspace);
             HumanBc7Workspaces.WriteOwnerState(workspace, new HumanBc7OwnerState(HumanBc7OwnerState.CurrentFormat, id, context.CatalogueId,
                 context.Process.Id, context.Process.StartTicksUtc, HumanBc7OwnerState.Converting));
-            return new HumanBc7Lease(hold, use, convertFolder, ownership, context.Detacher, settled => HumanBc7Gate.Free(settled));
+            return new HumanBc7Lease(hold, use, convertFolder, ownership, context.Detacher, settled => HumanBc7Gate.Free(settled), context.SettleStep);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
