@@ -223,9 +223,18 @@ internal sealed class StorageFolderPicker : IDisposable
         Close();
     }
 
-    /// <summary>The first read: the draft's nearest existing folder, then the default's drive, then the drives.</summary>
+    internal const string ShowingNext = "Showing the next folder instead.";
+    internal const string ShowingDrives = "Showing the drives instead.";
+
+    /// <summary>
+    /// The first read: the draft's nearest existing folder, then the
+    /// default's drive, then the drives. Review of 2f7f079, finding 2: the
+    /// first start that could not be read stays a visible line after the
+    /// fallback.
+    /// </summary>
     private void Start(string? draft)
     {
+        string? failed = null;
         IReadOnlyList<string> starts;
         try
         {
@@ -234,16 +243,27 @@ internal sealed class StorageFolderPicker : IDisposable
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
             starts = [];
-            ListError = Format(ReadFailed, exception);
+            failed = Format(ReadFailed, exception);
         }
         foreach (var start in starts)
         {
             if (Navigate(start))
+            {
+                if (failed is not null)
+                    ListError = failed + " " + ShowingNext;
                 return;
+            }
+            failed ??= ListError;
         }
-        var failed = ListError;
-        if (!ShowDrives() && failed is not null)
+        if (ShowDrives())
+        {
+            if (failed is not null)
+                ListError = failed + " " + ShowingDrives;
+        }
+        else if (failed is not null)
+        {
             ListError = failed + " " + ListError;
+        }
     }
 
     /// <summary>After the window has ended: what the owner did (reads happen here, outside every ImGui scope).</summary>
@@ -371,10 +391,16 @@ internal sealed class StorageFolderPicker : IDisposable
 /// <summary>Storage UI r2: the real folder reads (hidden, system and link folders are not listed).</summary>
 internal sealed class StorageFolderSource : IStorageFolderSource
 {
-    private static readonly EnumerationOptions Listing = new()
+    /// <summary>
+    /// The listing options. Review of 2f7f079, finding 1: inaccessible
+    /// folders are not ignored, so a folder that cannot be listed throws (and
+    /// is shown as an error) instead of looking empty; the listing is not
+    /// recursive, so this applies to the folder itself only.
+    /// </summary>
+    internal static readonly EnumerationOptions Listing = new()
     {
         RecurseSubdirectories = false,
-        IgnoreInaccessible = true,
+        IgnoreInaccessible = false,
         ReturnSpecialDirectories = false,
         AttributesToSkip = FileAttributes.Hidden | FileAttributes.System | FileAttributes.ReparsePoint,
     };
@@ -465,7 +491,12 @@ internal static class StorageFolderPickerView
             if (ImGui.Button("Use this folder"))
                 action = new(StoragePickerActionKind.Choose);
         }
-        HumanLookControls.ItemTooltip("Fills Root directory only; press Use folder there to check, scan and apply it.");
+        // Review of 2f7f079, finding 3: a disposed tooltip scope, like every other scope in this window.
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+        {
+            using var tip = ImRaii.Tooltip();
+            ImGui.TextUnformatted("Fills Root directory only; press Use folder there to check, scan and apply it.");
+        }
         ImGui.SameLine();
         if (ImGui.Button("Cancel"))
             action = new(StoragePickerActionKind.Cancel);

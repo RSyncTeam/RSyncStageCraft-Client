@@ -109,6 +109,20 @@ internal sealed class StorageRootDraft
     internal const string TrimWarning =
         "Its downloads are over their limit: after the change RSC manages this folder and removes unused downloads above the limit " +
         "(saved looks are not touched).";
+    internal const string IncompleteTrimWarning =
+        "The scan did not finish, so its download figures are lower bounds: after the change RSC manages this folder and removes unused " +
+        "downloads above the limit if there are any (saved looks are not touched).";
+
+    /// <summary>
+    /// The trim warning a confirmation shows for a root RSC would manage: over
+    /// its limit, or (review of 2f7f079, finding 5) not known to be within it
+    /// because the scan did not finish. Null for a hands-off root.
+    /// </summary>
+    internal static string? TrimNote(StorageScanResult scan) =>
+        scan.WillBeMode != StorageRootMode.Managed ? null
+        : scan.OverLimit ? TrimWarning
+        : !scan.Complete ? IncompleteTrimWarning
+        : null;
 
     /// <summary>
     /// The line after a switch. Nothing is moved or copied and the old data

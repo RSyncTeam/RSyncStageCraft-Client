@@ -26,7 +26,9 @@ public sealed class StorageUiTests
         internal bool InsideView { get; set; }
         internal int ReadsInsideView { get; private set; }
 
-        public bool Exists(string path) => Listed.ContainsKey(path) || Throws.ContainsKey(path);
+        internal Exception? ExistsThrows { get; set; }
+
+        public bool Exists(string path) => ExistsThrows is { } failed ? throw failed : Listed.ContainsKey(path) || Throws.ContainsKey(path);
 
         public IReadOnlyList<string> Drives()
         {
@@ -116,7 +118,10 @@ public sealed class StorageUiTests
             picker.Draw();
             Assert.Equal(new[] { @"C:\Private", @"C:\" }, folders.Reads);
             Assert.Equal(@"C:\", picker.Current);
-            Assert.Null(picker.ListError);
+            // Review of 2f7f079, finding 2: the folder that could not be read stays a visible line after the fallback.
+            Assert.NotNull(picker.ListError);
+            Assert.Contains(nameof(UnauthorizedAccessException), picker.ListError, StringComparison.Ordinal);
+            Assert.EndsWith(StorageFolderPicker.ShowingNext, picker.ListError, StringComparison.Ordinal);
 
             folders.Throws[@"C:\"] = new IOException();
             picker.Open(@"C:\Private\Looks");
@@ -124,6 +129,58 @@ public sealed class StorageUiTests
             Assert.Null(picker.Current);
             Assert.Equal(new[] { @"C:\", @"D:\" }, picker.Entries);
             Assert.True(picker.IsOpen);
+            Assert.Contains(nameof(UnauthorizedAccessException), picker.ListError, StringComparison.Ordinal);
+            Assert.EndsWith(StorageFolderPicker.ShowingDrives, picker.ListError, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void AStartFolderCheckThatThrowsFallsBackToTheDrivesAndSaysWhy()
+    {
+        // Review of 2f7f079, finding 4 (the successor of r1's throwing start list): the start folders' own checks throw.
+        var (picker, folders, _) = NewPicker();
+        using (picker)
+        {
+            folders.ExistsThrows = new IOException();
+            picker.Open(@"C:\Games");
+            picker.Draw();
+            Assert.True(picker.IsOpen);
+            Assert.Null(picker.Current);
+            Assert.Equal(new[] { @"C:\", @"D:\" }, picker.Entries);
+            Assert.Contains(nameof(IOException), picker.ListError, StringComparison.Ordinal);
+            Assert.EndsWith(StorageFolderPicker.ShowingDrives, picker.ListError, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void ReopeningWhileOpenStartsAFreshPickerAndOnlyItDraws()
+    {
+        // Review of 2f7f079, finding 4 (the successor of r1's reopening test).
+        var (picker, folders, view) = NewPicker();
+        using (picker)
+        {
+            var first = picker.Open(@"C:\");
+            view.Actions.Enqueue(Act(StoragePickerActionKind.Select, @"C:\Games"));
+            picker.Draw();
+            picker.KeepOpen();
+            view.Actions.Enqueue(Act(StoragePickerActionKind.Enter, @"C:\Private"));
+            picker.Draw();
+            Assert.Equal(@"C:\", picker.Current);
+            Assert.NotNull(picker.ListError);
+
+            var second = picker.Open(@"C:\Games\RSC");
+            Assert.NotEqual(first, second);
+            // Nothing of the first open is kept, and nothing is read until the next draw.
+            Assert.Null(picker.Current);
+            Assert.Null(picker.Selected);
+            Assert.Null(picker.ListError);
+            Assert.Empty(picker.Entries);
+            var reads = folders.Reads.Count;
+            picker.Draw();
+            Assert.Equal(@"C:\Games\RSC", folders.Reads[reads]);
+            Assert.Equal(@"C:\Games\RSC", picker.Current);
+            Assert.Equal(3, view.Frames);
+            Assert.False(picker.TryTake(first, out _));
         }
     }
 
@@ -430,6 +487,9 @@ public sealed class StorageUiTests
             Assert.Equal(2, source.Folders(root, 2, out truncated).Count);
             Assert.True(truncated);
             Assert.Throws<DirectoryNotFoundException>(() => source.Folders(Path.Combine(root, "missing"), 10, out _));
+            // Review of 2f7f079, finding 1: a folder that cannot be listed throws (and is shown as an error), never looks empty.
+            Assert.False(StorageFolderSource.Listing.IgnoreInaccessible);
+            Assert.False(StorageFolderSource.Listing.RecurseSubdirectories);
         }
         finally
         {
@@ -573,6 +633,18 @@ public sealed class StorageUiTests
         Assert.Contains("within their limit", managed, StringComparison.Ordinal);
         Assert.Contains("hands-off", handsOff, StringComparison.Ordinal);
         Assert.Contains("removes unused downloads above the limit", StorageRootDraft.TrimWarning, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AManagedRootOverItsLimitOrNotKnownToBeWithinItWarnsOfTheTrim()
+    {
+        var plain = new StorageScanResult { Complete = true, CacheBytes = 10, CacheLimitBytes = 1024 };
+        Assert.Null(StorageRootDraft.TrimNote(plain));
+        Assert.Equal(StorageRootDraft.TrimWarning, StorageRootDraft.TrimNote(plain with { CacheBytes = 2048 }));
+        // Review of 2f7f079, finding 5: an incomplete scan of a root recorded as managed.
+        Assert.Equal(StorageRootDraft.IncompleteTrimWarning, StorageRootDraft.TrimNote(plain with { Complete = false, RecordedMode = StorageRootMode.Managed }));
+        // A hands-off root is never trimmed.
+        Assert.Null(StorageRootDraft.TrimNote(plain with { CacheBytes = 2048, RecordedMode = StorageRootMode.HandsOff }));
     }
 
     [Fact]

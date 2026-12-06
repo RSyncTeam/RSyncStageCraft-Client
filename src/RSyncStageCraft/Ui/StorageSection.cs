@@ -440,9 +440,9 @@ internal sealed class StorageSection
         ImGui.TextColored(Waiting, "Use " + found.Root + " as the data root? The scan found something to check first:");
         ImGui.TextDisabled(found.Scan.Describe());
         ImGui.TextDisabled(found.Scan.WillBeMode == StorageRootMode.HandsOff ? HandsOffNote : ManagedNote);
-        // Codex's review of r1, finding 3: a managed root over its limit is trimmed right after the switch.
-        if (found.Scan.WillBeMode == StorageRootMode.Managed && found.Scan.OverLimit)
-            ImGui.TextColored(Waiting, StorageRootDraft.TrimWarning);
+        // Codex's review of r1, finding 3: a managed root over its limit (or not known to be within it) is trimmed right after the switch.
+        if (StorageRootDraft.TrimNote(found.Scan) is { } trim)
+            ImGui.TextColored(Waiting, trim);
         if (found.SeparateCopy)
             ImGui.TextDisabled(SeparateCopyNote);
         if (ImGui.Button("Use this folder##storage-confirm-switch"))
