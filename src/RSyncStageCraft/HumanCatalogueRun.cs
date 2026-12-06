@@ -91,7 +91,7 @@ internal sealed class HumanCatalogueRun
     private readonly PenumbraTextureConverter textureConverter;
     // BC7: the running BC7 save's own cancellation (the Save popup's Cancel), and its progress for the popup.
     private CancellationTokenSource? bc7Cancel;
-    private HumanBc7Progress? bc7Progress;
+    private Bc7ProgressState? bc7Progress;
     // Coexistence (HV-6 only): the creature host's current places, counted as that host admits against them (owned plus unresolved).
     private readonly Func<int> creaturePlaces;
     private readonly HumanSharedActorRun? shared;
@@ -675,7 +675,7 @@ internal sealed class HumanCatalogueRun
             {
                 Volatile.Write(ref bc7Cancel, cancel);
                 conversion = new HumanBc7Context(textureConverter, session, session.CatalogueRoot, session.Commit.CatalogueId, CurrentProcess(),
-                    HumanCatalogueHoldSet.DetachHandle, new Progress<HumanBc7Progress>(progress => Volatile.Write(ref bc7Progress, progress)),
+                    HumanCatalogueHoldSet.DetachHandle, new Progress<HumanBc7Progress>(progress => Volatile.Write(ref bc7Progress, new Bc7ProgressState(cancel, progress))),
                     FreeBytes: FreeBytes);
             }
             HumanCatalogueCaptureResult result;
@@ -716,8 +716,22 @@ internal sealed class HumanCatalogueRun
         Debug.SaveEnded(ticket, false, null, ended);
     }
 
-    /// <summary>BC7: the running BC7 save's progress (the current file, and completed of total); null when none runs.</summary>
-    internal HumanBc7Progress? Bc7Progress => Volatile.Read(ref bc7Progress);
+    /// <summary>
+    /// BC7: the running BC7 save's progress (the current file, and completed of total); null when none runs. A report
+    /// the thread pool delivers after its save ended belongs to that save's token source, not the current one, and is not shown.
+    /// </summary>
+    internal HumanBc7Progress? Bc7Progress =>
+        Volatile.Read(ref bc7Progress) is { } state && Volatile.Read(ref bc7Cancel) is { } current && ReferenceEquals(state.Owner, current)
+            ? state.Value
+            : null;
+
+    /// <summary>One progress report, with the save (its token source) that made it.</summary>
+    private sealed class Bc7ProgressState(CancellationTokenSource owner, HumanBc7Progress value)
+    {
+        public CancellationTokenSource Owner => owner;
+
+        public HumanBc7Progress Value => value;
+    }
 
     /// <summary>True while a BC7 save can still be cancelled.</summary>
     internal bool CanCancelBc7 => Volatile.Read(ref bc7Cancel) is not null;

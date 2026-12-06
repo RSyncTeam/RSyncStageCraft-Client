@@ -52,7 +52,9 @@ public sealed record HumanBc7Context(
 /// workspace), the counts and the lease whose consumer hold the caller must
 /// release after its last read of the workspace; or the refusal (no lease).
 /// </summary>
-public sealed record HumanBc7Result(HumanCataloguePlan? Plan, string? Refusal, int Converted, int Kept, HumanBc7Lease? Lease)
+/// <param name="Swept">The save's sweep of <c>convert/</c>, once it ran: what it removed and what it kept (reported by the capture).</param>
+public sealed record HumanBc7Result(HumanCataloguePlan? Plan, string? Refusal, int Converted, int Kept, HumanBc7Lease? Lease,
+    HumanBc7SweepResult? Swept = null)
 {
     public override string ToString() => Refusal is null ? $"BC7: {Converted} converted, {Kept} kept" : "BC7 refused";
 }
@@ -107,6 +109,9 @@ public static class HumanBc7Conversion
         // P1: a required conversion that cannot run refuses the save.
         if (context.Converter.Unavailable() is { } unavailable)
             return Refuse(unavailable);
+        // A lease detached at an earlier unload of this game process may still be written by Penumbra, on any root.
+        if (HumanBc7Gate.DetachedInThisProcess)
+            return Refuse(ReloadRefusal);
         if (!HumanBc7Gate.TryReserve())
             return Refuse(BusyRefusal);
         HumanBc7Lease? lease = null;
@@ -160,9 +165,14 @@ public static class HumanBc7Conversion
                     native.Dispose();
                     return Refuse($"Penumbra could not convert a texture ({exception.GetType().Name})");
                 }
-                // The hold ends when the task ends, however it ends (an already-completed task runs this at once). Exactly once.
-                _ = task.ContinueWith(static (_, state) => ((IDisposable)state!).Dispose(), native, CancellationToken.None,
-                    TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                // The hold ends when the task ends, however it ends. Exactly once (the holder releases once). An already-completed
+                // task releases it here; otherwise on the thread pool, so a settlement's file work never runs on the thread that
+                // completed Penumbra's task (it may be the framework thread).
+                if (task.IsCompleted)
+                    native.Dispose();
+                else
+                    _ = task.ContinueWith(static (_, state) => ((IDisposable)state!).Dispose(), native, CancellationToken.None,
+                        TaskContinuationOptions.None, TaskScheduler.Default);
                 try
                 {
                     await task.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -199,7 +209,7 @@ public static class HumanBc7Conversion
                     return Refuse("a mod file changed during the capture");
             }
             handedOver = true;
-            return new HumanBc7Result(Converted(plan, converted), null, converted.Count, notConverted, lease);
+            return new HumanBc7Result(Converted(plan, converted), null, converted.Count, notConverted, lease, swept);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {

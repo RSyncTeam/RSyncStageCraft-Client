@@ -152,8 +152,16 @@ public sealed class HumanBc7Lease
             }
             // 2. The shared handle closes: nothing of this save reads or writes the workspace any more.
             lockHold.Dispose();
-            // 3. Cleanup against the captured root (a sweep that wins does it instead).
-            Outcome = HumanBc7Workspaces.Cleanup(ConvertFolder, ownership.Id, ownership.CatalogueId);
+            // 3. Cleanup against the captured root (a sweep that wins does it instead). It never throws into the
+            // holder's release: a release runs after a written entry, and must not turn that save into a failure.
+            try
+            {
+                Outcome = HumanBc7Workspaces.Cleanup(ConvertFolder, ownership.Id, ownership.CatalogueId);
+            }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
+            {
+                Outcome = HumanBc7CleanupOutcome.Failed;
+            }
         }
         finally
         {
@@ -178,33 +186,54 @@ public sealed class HumanBc7Lease
 
 /// <summary>
 /// BC7 brief r4, "Timeouts and other limits": one BC7 save at a time in this
-/// load, including one still settling on an old root (L1). A lease detached at
-/// unload is not seen here after a reload: the next load's sweep finds its
-/// lock held with this game process named, and refuses BC7 until the game restarts.
+/// game process, including one still settling on an old root (L1) and one
+/// detached at an earlier unload. This load's state is static; a detached
+/// lease is also recorded in the process's <see cref="AppDomain"/> data (a
+/// plain boolean, which outlives the plugin's unload), so a later load refuses
+/// BC7 until the game restarts, whichever root it uses. The sweep's
+/// same-process check remains as a second guard for the captured root.
 /// </summary>
 public static class HumanBc7Gate
 {
+    /// <summary>The process-wide record of a lease detached at unload (AppDomain data: a boolean, never an RSC type).</summary>
+    internal const string DetachedKey = "RSyncStageCraft.Bc7LeaseDetached";
+
     private static readonly object Gate = new();
     private static HumanBc7Lease? active;
     private static bool reserved;
+    private static bool closed;
 
-    /// <summary>Reserves the one BC7 save; false while another is running or settling.</summary>
+    /// <summary>True when this game process detached a BC7 lease at an earlier (or this) unload: BC7 waits for a game restart.</summary>
+    public static bool DetachedInThisProcess => AppDomain.CurrentDomain.GetData(DetachedKey) is true;
+
+    /// <summary>Reserves the one BC7 save; false while another is running or settling, or after unload.</summary>
     public static bool TryReserve()
     {
         lock (Gate)
         {
-            if (reserved)
+            if (reserved || closed)
                 return false;
             reserved = true;
             return true;
         }
     }
 
-    /// <summary>The reservation's lease, once created.</summary>
+    /// <summary>
+    /// The reservation's lease, once created. After unload has closed the gate
+    /// (a save reserved before unload and still creating its lease), the lease
+    /// is detached at once: it is never settled, closed or imported after unload.
+    /// </summary>
     internal static void Attach(HumanBc7Lease lease)
     {
+        ArgumentNullException.ThrowIfNull(lease);
+        bool late;
         lock (Gate)
+        {
             active = lease;
+            late = closed;
+        }
+        if (late)
+            DetachLease(lease);
     }
 
     /// <summary>Ends the reservation: when the lease is settled, or when a save ends before creating one.</summary>
@@ -220,25 +249,39 @@ public static class HumanBc7Gate
     }
 
     /// <summary>
-    /// Unload: the active lease, if any is not settled, is detached (its
-    /// handles stay open until the game exits). True when there was none, or
-    /// it was detached with both handles kept.
+    /// Unload: closes the gate (no new reservation, and a lease attached later
+    /// is detached at once), then detaches the active lease, if any is not
+    /// settled (its handles stay open until the game exits). True when there
+    /// was none, it settled meanwhile, or it was detached with both handles kept.
     /// </summary>
     public static bool DetachAtUnload()
     {
         HumanBc7Lease? lease;
         lock (Gate)
+        {
+            closed = true;
             lease = active;
-        return lease is null || lease.IsSettled || lease.Detach();
+        }
+        return lease is null || lease.IsSettled || DetachLease(lease) || lease.IsSettled;
     }
 
-    /// <summary>Test seam: forget any reservation (tests only; production frees through settlement).</summary>
+    private static bool DetachLease(HumanBc7Lease lease)
+    {
+        var kept = lease.Detach();
+        if (lease.IsDetached)
+            AppDomain.CurrentDomain.SetData(DetachedKey, true);
+        return kept;
+    }
+
+    /// <summary>Test seam: forget any reservation, the closed gate and the process record (tests only; production frees through settlement).</summary>
     internal static void ResetForTests()
     {
         lock (Gate)
         {
             active = null;
             reserved = false;
+            closed = false;
         }
+        AppDomain.CurrentDomain.SetData(DetachedKey, null);
     }
 }

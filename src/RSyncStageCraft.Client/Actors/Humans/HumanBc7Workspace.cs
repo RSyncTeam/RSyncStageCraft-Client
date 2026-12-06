@@ -192,6 +192,11 @@ public static class HumanBc7Workspaces
                 }
             }
         }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            // The workspace could not be read (or a delete failed outside DeleteWorkspace): everything left is kept and reported.
+            return HumanBc7CleanupOutcome.Unproven;
+        }
         finally
         {
             hold.Dispose();
@@ -289,7 +294,17 @@ public static class HumanBc7Workspaces
         }
         foreach (var id in ids)
         {
-            switch (Cleanup(convertFolder, id, catalogueId))
+            HumanBc7CleanupOutcome outcome;
+            try
+            {
+                outcome = Cleanup(convertFolder, id, catalogueId);
+            }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
+            {
+                // One unreadable leftover never stops the sweep: it is kept and counted.
+                outcome = HumanBc7CleanupOutcome.Unproven;
+            }
+            switch (outcome)
             {
                 case HumanBc7CleanupOutcome.Deleted:
                     deleted++;

@@ -208,11 +208,14 @@ public sealed class HumanBc7Tests : IDisposable
     [Fact]
     public void AHeaderShorterThan80BytesIsNotRead() => Assert.Null(HumanTexFile.ReadHeader(new byte[79]));
 
-    [Fact]
-    public void AValidBc7OutputMayHaveFewerMipsThanItsSource()
+    [Theory]
+    [InlineData(1, 9)]
+    [InlineData(9, 1)]
+    public void AValidBc7OutputMayHaveItsOwnMipCount(int sourceMips, int outputMips)
     {
-        var source = HumanTexFile.ReadHeader(Tex(HumanTexFile.FormatB8G8R8A8, 256, 64, 1))!;
-        var output = Tex(HumanTexFile.FormatBc7, 256, 64, 9);
+        // The mip count checked is the one the output actually has (within bounds), whatever the source had.
+        var source = HumanTexFile.ReadHeader(Tex(HumanTexFile.FormatB8G8R8A8, 256, 64, sourceMips))!;
+        var output = Tex(HumanTexFile.FormatBc7, 256, 64, outputMips);
         Assert.Null(HumanTexFile.OutputProblem(source, HumanTexFile.ReadHeader(output)!, output.LongLength));
     }
 
@@ -540,9 +543,10 @@ public sealed class HumanBc7Tests : IDisposable
         var plan = await Plan(Local(source, Base), Local(Write("top.mdl", Bytes(64)), Model));
         var sweeps = new List<HumanBc7SweepResult>();
         var converter = new FakeConverter();
-        // Right after native completion, before the consumer resumes: a sweep must not touch the output.
+        // As Penumbra's task completes (the output written, both holders still held): a sweep must not touch the output.
         converter.Completed += () => sweeps.Add(HumanBc7Workspaces.Sweep(convert, CatalogueId, Other));
-        // During validation and hashing (the report after each file): the same.
+        // After the native hold ended and the output was validated and hashed (the report after each file), before
+        // the next file or the re-hash: the consumer alone holds the lease, and the same holds.
         var progress = new Inline(report =>
         {
             if (report.Completed == report.Total)
@@ -639,7 +643,7 @@ public sealed class HumanBc7Tests : IDisposable
     }
 
     [Fact]
-    public async Task ASecondBc7SaveIsRefusedWhileOneIsSettling()
+    public async Task ASecondBc7SaveIsRefusedWhileTheFirstLeaseIsHeld()
     {
         var plan = await Plan(Local(Write("base.tex", Tex(HumanTexFile.FormatB8G8R8A8, 64, 64, 1)), Base));
         var first = await HumanBc7Conversion.ConvertAsync(plan, Context(new FakeConverter()), CancellationToken.None);
@@ -671,6 +675,18 @@ public sealed class HumanBc7Tests : IDisposable
     public async Task TheBudgetIsCheckedBeforeTheNextCopyKeptWorkspacesIncluded()
     {
         var plan = await Plan(Local(Write("base.tex", Tex(HumanTexFile.FormatB8G8R8A8, 64, 64, 1)), Base));
+        // A budget that fits one file's copy and output with 64 KiB to spare: enough with nothing kept...
+        var budget = plan.Files.Single().Blob.Size + HumanTexFile.MaximumOutputBytes + 64 * 1024;
+        var fits = await HumanBc7Conversion.ConvertAsync(plan, Context(new FakeConverter()) with { BudgetBytes = budget }, CancellationToken.None);
+        Assert.Null(fits.Refusal);
+        fits.Lease!.Consumer.Dispose();
+        // ...but not with a kept (unproven, never deleted) workspace of 1 MiB beside it.
+        var keptWorkspace = HumanBc7Workspaces.WorkspacePath(convert, Id(16));
+        Directory.CreateDirectory(keptWorkspace);
+        File.WriteAllBytes(Path.Combine(keptWorkspace, "in-0.tex"), new byte[1024 * 1024]);
+        var full = await HumanBc7Conversion.ConvertAsync(plan, Context(new FakeConverter()) with { BudgetBytes = budget }, CancellationToken.None);
+        Assert.Equal("the conversion workspace is full; restart the game to release it", full.Refusal);
+        Directory.Delete(keptWorkspace, recursive: true);
 
         var result = await HumanBc7Conversion.ConvertAsync(plan, Context(new FakeConverter()) with { BudgetBytes = HumanTexFile.MaximumOutputBytes },
             CancellationToken.None);
@@ -681,7 +697,94 @@ public sealed class HumanBc7Tests : IDisposable
         Assert.Empty(Directory.EnumerateFileSystemEntries(convert));
     }
 
+    [Fact]
+    public async Task AnUnloadBeforeTheLeaseIsAttachedDetachesItAtOnceAndRefusesBc7OnAnyRoot()
+    {
+        // Review finding: a save reserved the gate, then unload ran before its lease existed. The lease attached later
+        // is detached at once: never settled, closed or used after unload.
+        var settled = 0;
+        Assert.True(HumanBc7Gate.TryReserve());
+        Assert.True(HumanBc7Gate.DetachAtUnload());
+        var lease = NewLease(Id(17), _ => settled++, Keep);
+
+        HumanBc7Gate.Attach(lease);
+
+        Assert.True(lease.IsDetached);
+        Assert.Null(lease.TryAddNative());
+        lease.Consumer.Dispose();
+        Assert.False(lease.IsSettled);
+        Assert.Equal(0, settled);
+        Assert.False(HumanBc7Gate.TryReserve());
+        // A later load (a fresh gate) on another root: the process-wide record still refuses BC7 before any sweep.
+        Assert.True(HumanBc7Gate.DetachedInThisProcess);
+        var otherRoot = Path.Combine(root, "other-catalogue");
+        Directory.CreateDirectory(otherRoot);
+        var plan = await Plan(Local(Write("base.tex", Tex(HumanTexFile.FormatB8G8R8A8, 64, 64, 1)), Base));
+        var converter = new FakeConverter();
+        var result = await HumanBc7Conversion.ConvertAsync(plan, Context(converter) with { CatalogueRoot = otherRoot }, CancellationToken.None);
+        Assert.Equal(HumanBc7Conversion.ReloadRefusal, result.Refusal);
+        Assert.Equal(0, converter.Started);
+        Assert.False(Directory.Exists(HumanBc7Workspaces.Folder(otherRoot)));
+    }
+
+    [Fact]
+    public async Task ASaveWithoutBc7ProceedsWhileADetachedLeaseIsKept()
+    {
+        var lease = NewLease(Id(18), detacher: Keep);
+        HumanBc7Gate.Attach(lease);
+        Assert.True(HumanBc7Gate.DetachAtUnload());
+        Assert.True(HumanBc7Gate.DetachedInThisProcess);
+        var read = Read(Local(Write("base.tex", Tex(HumanTexFile.FormatB8G8R8A8, 64, 64, 1)), Base));
+
+        var result = await HumanCatalogueCapture.CaptureAsync("Plain", new HumanCatalogueStore(catalogue),
+            _ => Task.FromResult(new HumanCatalogueReadResult(read, null)), () => Now, CancellationToken.None);
+
+        Assert.Null(result.Refusal);
+        Assert.DoesNotContain(result.Lines, line => line.StartsWith("BC7", StringComparison.Ordinal));
+        Assert.True(Directory.Exists(lease.Workspace));
+    }
+
+    [Fact]
+    public void ALockHeldAtThePublicationBoundaryIsKept()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+        // Right after create-new: the lock is held with no record and no folder yet.
+        Directory.CreateDirectory(convert);
+        var id = Id(19);
+        var hold = FileStorageLocks.TryCreateNewShared(HumanBc7Workspaces.LockPath(convert, id))!;
+        Assert.Equal(HumanBc7CleanupOutcome.Held, HumanBc7Workspaces.Cleanup(convert, id, CatalogueId));
+        // The record written and the folder made, before owner.json is published: still held, still kept.
+        Assert.True(HumanBc7Workspaces.WriteOwnership(hold,
+            new HumanBc7Ownership(HumanBc7Ownership.CurrentFormat, id, CatalogueId, ThisProcess.Id, ThisProcess.StartTicksUtc)));
+        Directory.CreateDirectory(HumanBc7Workspaces.WorkspacePath(convert, id));
+        var swept = HumanBc7Workspaces.Sweep(convert, CatalogueId, Other);
+        Assert.Equal((0, 1, 0), (swept.Deleted, swept.Held, swept.Unproven));
+        Assert.True(Directory.Exists(HumanBc7Workspaces.WorkspacePath(convert, id)));
+        hold.Dispose();
+    }
+
     // ---------- the whole save ----------
+
+    [Fact]
+    public async Task ASaveWithBc7ReportsWhatItsSweepKept()
+    {
+        // A folder with no lock is never proven RSC's own: kept, and reported in the save's lines (no path shown).
+        Directory.CreateDirectory(convert);
+        var unproven = HumanBc7Workspaces.WorkspacePath(convert, Id(20));
+        Directory.CreateDirectory(unproven);
+        File.WriteAllBytes(Path.Combine(unproven, "in-0.tex"), [1, 2, 3]);
+        var read = Read(Local(Write("base.tex", Tex(HumanTexFile.FormatB8G8R8A8, 64, 64, 1)), Base));
+
+        var result = await HumanCatalogueCapture.CaptureAsync("Rsc One", new HumanCatalogueStore(catalogue),
+            _ => Task.FromResult(new HumanCatalogueReadResult(read, null)), () => Now, CancellationToken.None, bc7: Context(new FakeConverter()));
+
+        Assert.Null(result.Refusal);
+        var line = Assert.Single(result.Lines, text => text.StartsWith("BC7 workspace:", StringComparison.Ordinal));
+        Assert.Contains("1 not proven RSC's own", line, StringComparison.Ordinal);
+        Assert.DoesNotContain(root, line, StringComparison.Ordinal);
+        Assert.True(File.Exists(Path.Combine(unproven, "in-0.tex")));
+    }
 
     [Fact]
     public async Task ASaveWithBc7StoresTheConvertedTextureKeepsTheOriginalAndCleansUp()
@@ -765,6 +868,13 @@ public sealed class HumanBc7Tests : IDisposable
     private static readonly HumanCatalogueProcess Other = new(ThisProcess.Id + 7, 1);
 
     private static string Id(int n) => n.ToString("x32");
+
+    /// <summary>A detacher that keeps the handle open until the test ends (as the game's exit would).</summary>
+    private bool Keep(FileStream stream)
+    {
+        kept.Add(stream);
+        return true;
+    }
 
     private HumanBc7Context Context(IHumanTextureConverter converter, IProgress<HumanBc7Progress>? progress = null) =>
         new(converter, null, catalogue, CatalogueId, ThisProcess, _ => true, progress);
