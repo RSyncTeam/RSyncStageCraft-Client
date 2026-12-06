@@ -1,10 +1,21 @@
 name: Build
 
+# BC7 r3 Debug probe package: packaging only, on an orchestration branch.
+#
+# This file replaces build.yml on the orchestration branch alone. It never
+# builds the workflow's own commit. It checks out the validated source,
+# 762630369ccee49bb7465559fde62c3d181f258f (tree 05dd04fa), which run
+# 47632800925 built and tested in Debug and Release. It builds that source in
+# Debug only, with CI's pinned inputs, and stores a Debug ZIP and its record.
+# No test is run again, and no Release is built.
+#
+# Two identities are kept apart: github.sha is the orchestration commit; the
+# packaged source is SOURCE_SHA, read back from the checkout's own HEAD.
+# SOURCE.txt in the package comes from that HEAD, not from github.sha.
+#
+# Any failed check fails the job before the upload, so nothing is stored.
+
 on:
-  push:
-    branches: [ main ]
-  pull_request:
-    branches: [ main ]
   workflow_dispatch:
 
 permissions:
@@ -12,114 +23,236 @@ permissions:
 
 concurrency:
   group: build-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
-  SOLUTION: RSyncStageCraft-Client.slnx
-  # Dalamud 15.0.3.7, pinned to one file of goatcorp/dalamud-distrib and
-  # checked against its SHA-256 before use.
+  SOURCE_SHA: 762630369ccee49bb7465559fde62c3d181f258f
+  SOURCE_TREE: 05dd04faf1624111507f9fe1b60c6bb08b030842
+  # The SDK run 47632800925 used (setup-dotnet reported 10.0.404 installed).
+  DOTNET_SDK: 10.0.404
+  # Dalamud 15.0.3.7: the same pinned file and SHA-256 as the validated build.yml.
   DALAMUD_URL: https://raw.githubusercontent.com/goatcorp/dalamud-distrib/b59ce28c39e8da57b8d9becac07cca8faf138350/latest.zip
   DALAMUD_SHA256: 82d3efad4615d4b40fdabd458132473d6b69e341cd700293a6bb3ff2b5b77547
+  PACKAGE_NAME: RSyncStageCraft-bc7r3-debug-76263036
   DOTNET_NOLOGO: true
   DOTNET_CLI_TELEMETRY_OPTOUT: true
 
 jobs:
-  build:
-    # Release is the build that ships. Debug runs the same tests where the
-    # development diagnostics are compiled in, and uploads nothing.
-    strategy:
-      fail-fast: false
-      matrix:
-        configuration: [ Release, Debug ]
+  package-debug:
+    name: package (Debug)
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 30
 
     steps:
-    - name: Checkout
+    # The validated source only, detached at its full SHA, in its own folder.
+    # The orchestration commit is not checked out at all.
+    - name: Check out the validated source
       uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       with:
+        ref: ${{ env.SOURCE_SHA }}
+        path: source
         persist-credentials: false
 
-    # The failed-test summary's redaction is checked on this runner, with its
-    # own paths and names, before anything is built. A failure here fails the
-    # job, and no summary is written for it.
-    - name: Check the failed-test summary's redaction
-      id: redaction
+    - name: Verify the source identity (before)
       shell: pwsh
-      run: ./.github/scripts/FailedTestSummary.Checks.ps1
+      working-directory: source
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $head = (git rev-parse HEAD).Trim()
+        $tree = (git rev-parse 'HEAD^{tree}').Trim()
+        if ($head -ne $env:SOURCE_SHA) { Write-Host "::error title=Source::HEAD is $head"; exit 1 }
+        if ($tree -ne $env:SOURCE_TREE) { Write-Host "::error title=Source::tree is $tree"; exit 1 }
+        $dirty = git status --porcelain --untracked-files=all
+        if ($dirty) { Write-Host "::error title=Source::the checkout is not clean"; exit 1 }
+        Write-Host "::notice title=Packaged source::commit $head, tree $tree (workflow commit ${{ github.sha }})"
 
     - name: Install .NET
       uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
       with:
-        dotnet-version: 10.0.x
+        dotnet-version: ${{ env.DOTNET_SDK }}
 
+    - name: Verify the SDK
+      shell: pwsh
+      working-directory: source
+      run: |
+        $sdk = (dotnet --version).Trim()
+        if ($sdk -ne $env:DOTNET_SDK) { Write-Host "::error title=SDK::dotnet --version is $sdk"; exit 1 }
+        Write-Host "::notice title=SDK::$sdk"
+
+    # As the validated build.yml: the pinned archive, checked before use, into
+    # the runner's (disposable) Dalamud dev folder.
     - name: Download Dalamud
       shell: pwsh
       run: |
-        Invoke-WebRequest -Uri $env:DALAMUD_URL -OutFile dalamud.zip
-        $hash = (Get-FileHash dalamud.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+        Invoke-WebRequest -Uri $env:DALAMUD_URL -OutFile "$env:RUNNER_TEMP\dalamud.zip"
+        $hash = (Get-FileHash "$env:RUNNER_TEMP\dalamud.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($hash -ne $env:DALAMUD_SHA256) { Write-Host "::error title=Dalamud::unexpected SHA-256 $hash"; exit 1 }
-        Expand-Archive -Force dalamud.zip "$env:AppData\XIVLauncher\addon\Hooks\dev"
-        Remove-Item dalamud.zip
+        Expand-Archive -Force "$env:RUNNER_TEMP\dalamud.zip" "$env:AppData\XIVLauncher\addon\Hooks\dev"
+        Remove-Item "$env:RUNNER_TEMP\dalamud.zip"
 
+    # The plugin project and the two it references only: no test project, so
+    # nothing else can resolve a Dalamud folder of its own.
     - name: Restore
-      run: dotnet restore ${{ env.SOLUTION }} --locked-mode
+      working-directory: source
+      run: dotnet restore src/RSyncStageCraft/RSyncStageCraft.csproj --locked-mode
 
-    - name: Build
-      run: dotnet build ${{ env.SOLUTION }} --configuration ${{ matrix.configuration }} --no-restore
-
-    - name: Test
+    - name: Verify the Dalamud location the build resolves
       shell: pwsh
+      working-directory: source
       run: |
-        dotnet test $env:SOLUTION --configuration ${{ matrix.configuration }} --no-build --no-restore --verbosity quiet --logger trx --results-directory TestResults --blame-hang --blame-hang-timeout 10m --blame-hang-dump-type none
-        $code = $LASTEXITCODE
-        Get-ChildItem TestResults -Filter *.trx -Recurse | ForEach-Object {
-          [xml]$trx = Get-Content -LiteralPath $_.FullName
-          $c = $trx.TestRun.ResultSummary.Counters
-          Write-Host "::notice title=Tests ${{ matrix.configuration }}::total=$($c.total) passed=$($c.passed) failed=$($c.failed)"
-        }
-        exit $code
+        $ErrorActionPreference = 'Stop'
+        $expected = [IO.Path]::GetFullPath("$env:AppData\XIVLauncher\addon\Hooks\dev\").TrimEnd('\')
+        $resolved = (dotnet msbuild src/RSyncStageCraft/RSyncStageCraft.csproj -getProperty:DalamudLibPath -p:Configuration=Debug).Trim()
+        if (-not $resolved) { Write-Host "::error title=Dalamud::DalamudLibPath is empty"; exit 1 }
+        $resolved = [IO.Path]::GetFullPath($resolved).TrimEnd('\')
+        if ($resolved -ne $expected) { Write-Host "::error title=Dalamud::DalamudLibPath is not the pinned archive's folder"; exit 1 }
+        if (-not (Test-Path -LiteralPath (Join-Path $resolved 'Dalamud.dll') -PathType Leaf)) { Write-Host "::error title=Dalamud::Dalamud.dll is missing"; exit 1 }
+        Write-Host "Dalamud resolves to the pinned archive's folder."
 
-    # Diagnostics on failure only: the failed tests' names and messages,
-    # redacted, in their own short-lived artifact. The raw TRX files are
-    # never uploaded (they name the runner's machine, user and paths).
-    - name: Summarise failed tests
-      id: summary
-      if: failure() && steps.redaction.outcome == 'success'
+    - name: Build (Debug)
+      shell: pwsh
+      working-directory: source
+      run: |
+        $log = Join-Path $env:RUNNER_TEMP 'build-debug.log'
+        dotnet build src/RSyncStageCraft/RSyncStageCraft.csproj --configuration Debug --no-restore "-fileLoggerParameters:LogFile=$log;Verbosity=minimal" -fileLogger
+        $code = $LASTEXITCODE
+        $warnings = @(Select-String -LiteralPath $log -Pattern ': warning ' -SimpleMatch).Count
+        $errors = @(Select-String -LiteralPath $log -Pattern ': error ' -SimpleMatch).Count
+        Write-Host "::notice title=Build Debug::exit $code, $errors error line(s), $warnings warning line(s)"
+        if ($code -ne 0 -or $errors -ne 0 -or $warnings -ne 0) { exit 1 }
+
+    - name: Verify the source identity (after)
+      shell: pwsh
+      working-directory: source
+      run: |
+        $ErrorActionPreference = 'Stop'
+        if ((git rev-parse HEAD).Trim() -ne $env:SOURCE_SHA) { Write-Host "::error title=Source::HEAD changed"; exit 1 }
+        if ((git rev-parse 'HEAD^{tree}').Trim() -ne $env:SOURCE_TREE) { Write-Host "::error title=Source::tree changed"; exit 1 }
+        $dirty = git status --porcelain --untracked-files=all
+        if ($dirty) { Write-Host "::error title=Source::the build changed tracked or unignored files"; exit 1 }
+
+    - name: Package and verify
       shell: pwsh
       run: |
         $ErrorActionPreference = 'Stop'
-        . ./.github/scripts/FailedTestSummary.ps1
-        $terms = Get-SummaryTerms
-        $count = Write-FailedTestSummary -ResultsDirectory TestResults -OutputFile 'TestDiagnostics/failed-tests-${{ matrix.configuration }}.txt' -Configuration '${{ matrix.configuration }}' -Commit '${{ github.sha }}' -Paths $terms.Paths -Names $terms.Names
-        Write-Host "Failed tests summarised: $count"
+        Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+        function Fail([string] $text) { Write-Host "::error title=Package::$text"; exit 1 }
+        function Sha([string] $path) { (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() }
+        function Ordinal([string[]] $list) { $copy = [string[]]@($list); [Array]::Sort($copy, [StringComparer]::Ordinal); ,$copy }
 
-    - name: Store the failed-test diagnostics
-      if: failure() && steps.summary.outcome == 'success'
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-      with:
-        name: test-diagnostics-${{ matrix.configuration }}
-        path: TestDiagnostics/failed-tests-*.txt
-        if-no-files-found: error
-        retention-days: 3
-        overwrite: true
+        $members = Ordinal @(
+          'BNpcLink.LICENSE', 'Glamourer.Api.dll', 'LICENSE', 'Penumbra.Api.dll',
+          'RSyncStageCraft.Client.dll', 'RSyncStageCraft.Client.pdb', 'RSyncStageCraft.deps.json', 'RSyncStageCraft.dll',
+          'RSyncStageCraft.json', 'RSyncStageCraft.pdb', 'RSyncStageCraft.Protocol.dll', 'RSyncStageCraft.Protocol.pdb',
+          'SOURCE.txt', 'THIRD-PARTY-NOTICES.md')
 
-    - name: Record plugin hashes
-      if: matrix.configuration == 'Release'
-      shell: pwsh
-      run: |
-        Get-ChildItem src\RSyncStageCraft\bin\Release -Recurse -File |
-          Where-Object { $_.Name -in @('RSyncStageCraft.dll', 'RSyncStageCraft.json', 'latest.zip') } |
-          ForEach-Object {
-            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            Write-Host "::notice title=Plugin SHA-256 $($_.Name)::$hash"
+        # The Debug output folder: the one folder under bin\Debug holding RSyncStageCraft.dll.
+        $bin = Join-Path $env:GITHUB_WORKSPACE 'source\src\RSyncStageCraft\bin\Debug'
+        $found = @(Get-ChildItem -LiteralPath $bin -Recurse -File -Filter 'RSyncStageCraft.dll')
+        if ($found.Count -ne 1) { Fail "$($found.Count) RSyncStageCraft.dll files under bin\Debug" }
+        $out = $found[0].DirectoryName
+
+        # The established layout: exactly the 14 named top-level files, nothing else.
+        $entries = @(Get-ChildItem -LiteralPath $out -Force)
+        $dirs = @($entries | Where-Object PSIsContainer)
+        if ($dirs.Count -ne 0) { Fail "the output holds $($dirs.Count) folder(s): $((Ordinal $dirs.Name) -join ', ')" }
+        $names = Ordinal $entries.Name
+        if (($names -join '|') -ne ($members -join '|')) { Fail "the output files are: $($names -join ', ')" }
+
+        # SOURCE.txt names the packaged source, as read from the checkout's HEAD.
+        $sourceLines = @(Get-Content -LiteralPath (Join-Path $out 'SOURCE.txt'))
+        $expectedLines = @(
+          'RSyncStageCraft source code: https://github.com/RSyncTeam/RSyncStageCraft-Client',
+          "Commit: $env:SOURCE_SHA",
+          'Licence: AGPL-3.0-only (see LICENSE), with the parts listed in THIRD-PARTY-NOTICES.md')
+        if (($sourceLines -join "`n") -ne ($expectedLines -join "`n")) { Fail 'SOURCE.txt is not as expected' }
+
+        # The plugin manifest.
+        $manifest = Get-Content -LiteralPath (Join-Path $out 'RSyncStageCraft.json') -Raw | ConvertFrom-Json
+        if ($manifest.InternalName -ne 'RSyncStageCraft' -or $manifest.AssemblyVersion -ne '0.1.0.0' -or [int]$manifest.DalamudApiLevel -ne 15) {
+          Fail 'RSyncStageCraft.json is not as expected' }
+
+        # The licence and notice files are the source's own.
+        $src = Join-Path $env:GITHUB_WORKSPACE 'source'
+        foreach ($pair in @(@('LICENSE', 'LICENSE'), @('THIRD-PARTY-NOTICES.md', 'THIRD-PARTY-NOTICES.md'),
+                           @('BNpcLink.LICENSE', 'src\RSyncStageCraft\Data\BNpcLink.LICENSE'))) {
+          if ((Sha (Join-Path $out $pair[0])) -ne (Sha (Join-Path $src $pair[1]))) { Fail "$($pair[0]) differs from the source" } }
+
+        # A Debug build of this source: the probe (compiled only under RSC_DEVELOPMENT) and the BC7 save are both in it.
+        # A UTF-16 string in the DLL can start at an even or an odd byte offset, so both alignments are decoded.
+        function HasUtf16([byte[]] $bytes, [string] $marker) {
+          foreach ($start in 0, 1) {
+            if ($bytes.Length -le $start) { continue }
+            $decoded = [Text.Encoding]::Unicode.GetString($bytes, $start, $bytes.Length - $start)
+            if ($decoded.IndexOf($marker, [StringComparison]::Ordinal) -ge 0) { return $true } }
+          return $false }
+
+        # The search is checked first on fixtures: a marker at an even offset, at an odd offset, and absent at both.
+        $fixture = 'Convert textures to BC7 (lossy, smaller)'
+        $body = [Text.Encoding]::Unicode.GetBytes($fixture)
+        $other = [Text.Encoding]::Unicode.GetBytes('Convert textures to BC6 (lossy, smaller)')
+        $even = [byte[]](@(0x41, 0x00) + $body + @(0x42, 0x00))
+        $odd = [byte[]](@(0x41) + $body + @(0x42))
+        $absentEven = [byte[]](@(0x41, 0x00) + $other + @(0x42, 0x00))
+        $absentOdd = [byte[]](@(0x41) + $other + @(0x42))
+        if ([Text.Encoding]::Unicode.GetString($odd).Contains($fixture)) { Fail 'the odd-offset fixture is not at an odd offset' }
+        if (-not (HasUtf16 $even $fixture)) { Fail 'the marker search misses the even-offset fixture' }
+        if (-not (HasUtf16 $odd $fixture)) { Fail 'the marker search misses the odd-offset fixture' }
+        if (HasUtf16 $absentEven $fixture) { Fail 'the marker search finds a marker in the absent (even) fixture' }
+        if (HasUtf16 $absentOdd $fixture) { Fail 'the marker search finds a marker in the absent (odd) fixture' }
+        Write-Host '::notice title=Marker search::fixtures passed (even found, odd found, absent not found at either offset)'
+
+        $dll = [IO.File]::ReadAllBytes((Join-Path $out 'RSyncStageCraft.dll'))
+        foreach ($marker in @('/rscwv spawn <saved look> saved|hidden|shown', 'Convert textures to BC7 (lossy, smaller)')) {
+          if (-not (HasUtf16 $dll $marker)) { Fail "RSyncStageCraft.dll does not contain: $marker" } }
+
+        # The ZIP: the 14 files at its root, in a fixed order, read back and compared.
+        $pkg = Join-Path $env:RUNNER_TEMP 'package'
+        New-Item -ItemType Directory -Path $pkg | Out-Null
+        $zipPath = Join-Path $pkg "$env:PACKAGE_NAME.zip"
+        $zip = [IO.Compression.ZipFile]::Open($zipPath, [IO.Compression.ZipArchiveMode]::Create)
+        try {
+          foreach ($name in $members) {
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $out $name), $name, [IO.Compression.CompressionLevel]::Optimal) }
+        } finally { $zip.Dispose() }
+
+        $memberRecords = @()
+        $read = [IO.Compression.ZipFile]::OpenRead($zipPath)
+        try {
+          $zipNames = Ordinal $read.Entries.FullName
+          if (($zipNames -join '|') -ne ($members -join '|')) { Fail "the ZIP holds: $($zipNames -join ', ')" }
+          foreach ($entry in ($read.Entries | Sort-Object { $_.FullName })) {
+            $stream = $entry.Open()
+            try { $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)).ToLowerInvariant() } finally { $stream.Dispose() }
+            $file = Get-Item -LiteralPath (Join-Path $out $entry.FullName)
+            if ($hash -ne (Sha $file.FullName) -or $entry.Length -ne $file.Length) { Fail "$($entry.FullName) in the ZIP differs from the output" }
+            $memberRecords += [ordered]@{ name = $entry.FullName; bytes = $file.Length; sha256 = $hash }
           }
+        } finally { $read.Dispose() }
+        # Entries were written in ordinal order; the records keep the ZIP's own order.
+        $memberRecords = @($memberRecords | Sort-Object { [Array]::IndexOf($members, $_.name) })
+        $manifestText = ($memberRecords | ForEach-Object { "$($_.sha256)  $($_.bytes)  $($_.name)" }) -join "`n"
+        $membersSha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($manifestText))).ToLowerInvariant()
 
-    - name: Store the plugin package
-      if: matrix.configuration == 'Release' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        $zipItem = Get-Item -LiteralPath $zipPath
+        $record = [ordered]@{
+          format = 1
+          package = [ordered]@{ name = $zipItem.Name; bytes = $zipItem.Length; sha256 = (Sha $zipPath); membersSha256 = $membersSha; members = $memberRecords }
+          source = [ordered]@{ commit = $env:SOURCE_SHA; tree = $env:SOURCE_TREE; testedBy = 'run 47632800925 (Debug and Release)' }
+          orchestration = [ordered]@{ commit = '${{ github.sha }}'; ref = '${{ github.ref }}'; run = '${{ github.run_id }}'; attempt = '${{ github.run_attempt }}' }
+          toolchain = [ordered]@{ sdk = (dotnet --version).Trim(); runnerImage = "$env:ImageOS $env:ImageVersion"; dalamudUrl = $env:DALAMUD_URL; dalamudSha256 = $env:DALAMUD_SHA256 }
+        }
+        $record | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $pkg 'package.json') -Encoding utf8NoBOM
+        Write-Host "::notice title=Debug package::$($zipItem.Name) $($zipItem.Length) B sha256 $(Sha $zipPath)"
+        Write-Host "::notice title=Debug package members::14 files, manifest sha256 $membersSha"
+        Write-Host "::notice title=Debug package record::package.json sha256 $(Sha (Join-Path $pkg 'package.json'))"
+
+    - name: Store the Debug package
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
-        name: RSyncStageCraft
-        path: src/RSyncStageCraft/bin/Release/**/latest.zip
+        name: ${{ env.PACKAGE_NAME }}
+        path: |
+          ${{ runner.temp }}/package/${{ env.PACKAGE_NAME }}.zip
+          ${{ runner.temp }}/package/package.json
         if-no-files-found: error
         retention-days: 14
