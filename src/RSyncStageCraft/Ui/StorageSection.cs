@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using RSyncStageCraft.Core.Appearance;
 using RSyncStageCraft.Core.Storage;
@@ -7,63 +8,67 @@ using RSyncStageCraft.Core.Storage;
 namespace RSyncStageCraft.Ui;
 
 /// <summary>
-/// T-1: Settings, Storage. This PC's two stores, each with its location, its
-/// use and limit, and Open folder: the saved looks (the human looks' local
-/// store; its use is from the last Load saved looks, so nothing is read from
-/// disk here) and the download cache (its in-memory use). The connected
-/// server's quota is not shown here; Appearances shows it as server storage.
-/// r6 (design section 7): the data root line with Change… and the locations
-/// used with "Use this data root" (live data root, design r6 section 4: a
-/// change applies at once after a read-only scan and a confirmation; a hand
-/// copy only as "Use as a separate copy"), the data root's mode with
-/// Scan/Refresh and the confirmed explicit actions, a leftover redirect of a
-/// test build (shown, never applied), "Copy my saved looks here" (S1's move,
-/// at the next load), the root offers
-/// of 2.1 and 2.2, and compression without reloads: "Compress RSC files",
-/// the one-time upgrade notice (D-A), "Decompress stored files" with its
-/// scope, "Check stored files", the status line, a STOP with "Remove these
-/// saved looks" (D-E), and the old downloads with "Clear old downloads".
-/// Every action goes through <see cref="StorageLocationRun"/> or the
-/// connection; this section itself reads or changes no file. Each action that
-/// deletes, hands over or changes stored files asks for a confirmation first.
+/// T-1: Settings, Storage. Storage UI r1 (Codex's transition brief, the
+/// owner's request of 2026-12-06): two compact use lines (saved looks, bound
+/// to the data root they were listed at, and the download cache), one "Root
+/// directory" field prefilled from the data root in use with a folder picker
+/// ("Choose Storage Directory", <see cref="StorageFolderPicker"/>) and an
+/// info marker, then "Use folder" (or Enter), "Open folder", "Scan/Refresh"
+/// and "Restore default" (<see cref="StorageRootDraft.DefaultRoot"/>). Use
+/// folder and Restore default run the same steps as before: the full check
+/// on the click (<see cref="StorageLocationRun.CheckRoot"/>, the only file
+/// system checks), the read-only background scan, then the existing switch.
+/// A plain scan switches at once (no second generic confirmation); a scan
+/// that is incomplete or finds a retention record or an unreadable catalogue
+/// id is shown and confirmed, and a hand copy is offered only as "Use as a
+/// separate copy". The earlier locations are not listed anywhere (the
+/// location records themselves are kept). Routine explanations are tooltips;
+/// actionable lines (refusals, the load's notes and offers, a pending copy or
+/// first data root, a leftover redirect, setup folders, the upgrade notice, a
+/// STOP) stay visible. The compression details and actions are under
+/// "Details", and the explicit maintenance actions, "Copy my saved looks
+/// here" and the old downloads under "Advanced". Configuration and
+/// credentials stay in the plugin's settings folder. Every action goes
+/// through <see cref="StorageLocationRun"/> or the connection; this section
+/// itself reads or changes no file. Each action that deletes, hands over or
+/// changes stored files asks for a confirmation first.
 /// </summary>
 internal sealed class StorageSection
 {
     private static readonly System.Numerics.Vector4 Waiting = new(0.95f, 0.8f, 0.35f, 1f);
 
-    internal const string SavedLooksTitle = "Saved looks (this PC)";
-    internal const string DownloadCacheTitle = "Download cache (this PC)";
+    internal const string SavedLooksLabel = "Saved looks: ";
+    internal const string DownloadCacheLabel = "Download cache: ";
     internal const string ServerNote =
-        "The connected server's storage for My appearances is shown in Appearances, under Shared looks, as server storage.";
-    internal const string NotListed = "Use: not known yet (press Load saved looks in Appearances).";
+        "This PC's storage. The connected server's storage for My appearances is shown in Appearances, under Shared looks, as server storage.";
     internal const string CacheNote =
         "Files downloaded for looks that others share. They are kept up to the limit; files a shown actor uses are kept.";
 
-    internal const string LocationTitle = "Data root (saved looks and downloads)";
+    internal const string RootLabel = "Root directory##storage-root";
     internal const string OlderDefault = "Settings folder (older default)";
-    internal const string RedirectNote =
-        "\"Use this data root\" changes the data root at once, with no reload: saved looks and downloads are read from that folder " +
-        "from then on. Nothing is moved, copied or deleted, and the old data root stays as it is (its download cache stays on disk until " +
-        "you clear it). Actors already shown stay drawn from the old data root until they are removed. " +
-        "Configuration and credentials stay in the plugin's settings folder.";
+    internal const string ChooseHint = "Choose a folder, for example " + StorageLayout.NewInstallationRoot;
+    internal const string RootNote =
+        "The folder that holds your saved looks and downloads. \"Use folder\" checks the folder, scans it (read only), then changes the " +
+        "data root at once, with no reload: nothing is moved, copied or deleted, and the old data root stays as it is (its download cache " +
+        "stays on disk until you clear it). Actors already shown stay drawn from the old data root until they are removed. " +
+        "Configuration and credentials always stay in the plugin's settings folder. After a data root change or a copy, do not go back " +
+        "to an older RSyncStageCraft build: it does not know about the new data root.";
+    internal const string PickerTip = "Choose Storage Directory: browse to a folder. It only fills Root directory; press Use folder to apply it.";
+    internal const string DefaultTip = "Use " + StorageLayout.NewInstallationRoot + ", checked and scanned first like any other folder.";
     internal const string ManagedNote =
         "RSC keeps the downloads here within their limit and removes its own leftover and damaged files on its own.";
     internal const string HandsOffNote =
-        "This folder holds files RSC did not write, so RSC never deletes anything here on its own: only the actions below, " +
+        "This folder holds files RSC did not write, so RSC never deletes anything here on its own: only the actions under Advanced, " +
         "each after a confirmation, remove files.";
     internal const string SeparateCopyNote =
         "Those saved looks are a copy of a data root RSC already knows. \"Use as a separate copy\" gives the copy its own new " +
         "catalogue id, so the two are kept apart from then on; nothing else in the folder is changed.";
-    internal const string OlderDefaultNote =
-        "The settings folder's older default cannot be changed to while the game runs; choose a folder instead.";
 
     private static readonly TimeSpan ScanAge = TimeSpan.FromMinutes(2);
     internal const string CopyNote =
-        "\"Copy my saved looks here\" copies your saved looks into an empty or new folder when the plugin next loads, verifies them, " +
-        "then switches over; the old folder is kept, marked as moved, and never used again. Appearances are unavailable during that load. " +
-        "Downloads are not copied.";
-    internal const string DowngradeNote =
-        "After a data root change or a copy, do not go back to an older RSyncStageCraft build: it does not know about the new data root.";
+        "\"Copy my saved looks here\" copies your saved looks into the empty or new folder in Root directory when the plugin next loads, " +
+        "verifies them, then switches over; the old folder is kept, marked as moved, and never used again. Appearances are unavailable " +
+        "during that load. Downloads are not copied.";
     internal const string TakeOverNote =
         "Take over only if no other installation on this PC uses that folder with an older RSyncStageCraft build: an older build takes no " +
         "root lock, so a take-over could succeed while it is still using the folder. An installation that is running this build holds the " +
@@ -83,12 +88,15 @@ internal sealed class StorageSection
         "This build compresses existing files in the background while \"Compress RSC files\" is on. Your setting was already on in an " +
         "earlier build, so nothing existing is compressed until you confirm.";
 
+    private readonly StorageFolderPicker picker;
+    private readonly StorageRootDraft draft = new();
     private string? message;
     private string? locationMessage;
     private string? compressionMessage;
-    private string folderDraft = string.Empty;
     private string? confirming;
     private bool noOlderBuild;
+    // The picker open this section started (0: none).
+    private int pickerOpen;
     // r6 live data root: the scan or change running off the framework thread, its result line, the scanned root, a hand copy.
     private Task? busy;
     private CancellationTokenSource? busyCancel;
@@ -96,74 +104,184 @@ internal sealed class StorageSection
     private ScannedRoot? scanned;
     private string? handCopyRoot;
 
+    internal StorageSection(StorageFolderPicker picker)
+    {
+        this.picker = picker ?? throw new ArgumentNullException(nameof(picker));
+    }
+
     internal void Draw(PluginConnection connection)
     {
         using var id = ImRaii.PushId("storage");
         ImGui.PushTextWrapPos(0f);
-        ImGui.TextDisabled(ServerNote);
+        var storage = connection.Storage;
+        TakeFinished();
+        TakePicked();
 
-        ImGui.Spacing();
-        ImGui.TextUnformatted(SavedLooksTitle);
-        if (connection.HumanAppearanceDebug is { CatalogueRoot: { } catalogueRoot } run)
-        {
-            ImGui.TextDisabled("Location: " + catalogueRoot);
-            var usage = run.Debug.Snapshot().Usage;
-            if (usage is { } used)
-                ImGui.TextUnformatted($"Use: {AppearanceCaptureText.Size(used.UsedBytes)} of {AppearanceCaptureText.Size(used.LimitBytes)} (at the last Load saved looks)");
-            else
-                ImGui.TextDisabled(NotListed);
-            OpenFolder("Open folder##saved-looks", catalogueRoot);
-        }
-        else
-        {
-            ImGui.TextDisabled(connection.HumanAppearanceDebug is null
-                ? "Saved looks are unavailable on this client."
-                : "Saved looks are unavailable: no data root is in use (see below).");
-        }
-
-        ImGui.Spacing();
-        ImGui.TextUnformatted(DownloadCacheTitle);
-        if (connection.AppearanceCache is { } cache)
-        {
-            ImGui.TextDisabled("Location: " + cache.Root);
-            var usage = cache.Usage;
-            ImGui.TextUnformatted($"Use: {AppearanceCaptureText.Size(usage.TotalBytes)} of {AppearanceCaptureText.Size(usage.LimitBytes)} · " +
-                $"{usage.Entries} file(s), {usage.InUseEntries} in use");
-            ImGui.TextDisabled(CacheNote);
-            OpenFolder("Open folder##download-cache", cache.Root);
-        }
-        else
-        {
-            ImGui.TextDisabled("The download cache is unavailable: its folder could not be prepared.");
-        }
-
-        if (message is { } text)
-            ImGui.TextColored(Waiting, text);
-
+        DrawUsage(connection);
         ImGui.Spacing();
         DrawLocation(connection);
         ImGui.Spacing();
         DrawCompression(connection);
         ImGui.Spacing();
-        DrawOldDownloads(connection.Storage);
+        if (ImGui.TreeNode("Advanced##storage-advanced"))
+        {
+            try
+            {
+                DrawAdvanced(storage);
+            }
+            finally
+            {
+                ImGui.TreePop();
+            }
+        }
         ImGui.PopTextWrapPos();
     }
 
+    /// <summary>The picker this section opened: kept open while the section is drawn, and its chosen folder taken into the draft.</summary>
+    private void TakePicked()
+    {
+        if (pickerOpen == 0)
+            return;
+        if (picker.TryTake(pickerOpen, out var folder))
+        {
+            draft.Text = folder;
+            pickerOpen = 0;
+            return;
+        }
+        if (picker.IsOpen && picker.Generation == pickerOpen)
+            picker.KeepOpen();
+        else
+        {
+            // Cancelled, closed or failed: the draft stays as it was.
+            pickerOpen = 0;
+            if (picker.Error is { } failed)
+                locationMessage = failed;
+        }
+    }
+
+    /// <summary>Storage UI r1: the two compact use lines, each with its note as a tooltip.</summary>
+    private static void DrawUsage(PluginConnection connection)
+    {
+        string savedLooks;
+        string savedLooksNote;
+        if (connection.HumanAppearanceDebug is not { } run)
+        {
+            savedLooks = "unavailable on this client";
+            savedLooksNote = ServerNote;
+        }
+        else if (run.CatalogueRoot is null)
+        {
+            savedLooks = "unavailable: no data root is in use";
+            savedLooksNote = ServerNote;
+        }
+        else
+        {
+            savedLooks = StorageUsageText.SavedLooks(run.Debug.Snapshot().Usage, connection.Storage.Commit);
+            savedLooksNote = (savedLooks == StorageUsageText.NotListed ? StorageUsageText.NotListedNote + " " : string.Empty) + ServerNote;
+        }
+        ImGui.TextUnformatted(SavedLooksLabel + savedLooks);
+        HumanLookControls.Info(savedLooksNote);
+
+        if (connection.AppearanceCache is { } cache)
+        {
+            var usage = cache.Usage;
+            ImGui.TextUnformatted(DownloadCacheLabel + StorageUsageText.DownloadCache(usage.TotalBytes, usage.LimitBytes, usage.Entries));
+            HumanLookControls.Info(CacheNote + $" Now {usage.InUseEntries} file(s) in use.");
+        }
+        else
+        {
+            ImGui.TextUnformatted(DownloadCacheLabel + "unavailable");
+            HumanLookControls.Info("The download cache's folder could not be prepared for this data root.");
+        }
+    }
+
     /// <summary>
-    /// r6: the data root, what this load did, the root offers, the locations
-    /// used, and the live data-root change (design r6, sections 2 to 4 and 7):
-    /// a typed folder or a known location is checked, scanned read-only, shown,
-    /// and changed to at once after a confirmation.
+    /// r6 and Storage UI r1: the root directory field and its actions, what
+    /// this load did, the root offers, and the live data-root change (design
+    /// r6, sections 2 to 4 and 7): the draft is checked, scanned read-only,
+    /// and changed to at once (confirmed only for a special scan result).
     /// </summary>
     private void DrawLocation(PluginConnection connection)
     {
         var storage = connection.Storage;
-        TakeFinished();
-        ImGui.TextUnformatted(LocationTitle);
         var startup = storage.Startup;
-        ImGui.TextDisabled(!storage.Ready && startup.Kind == StorageStartupKind.Unavailable
-            ? "Data root: unavailable for this load."
-            : "Data root: " + (storage.ActiveRoot ?? OlderDefault));
+        var activeRoot = storage.Ready ? storage.ActiveRoot : null;
+        var canChoose = storage.Ready || storage.CanRecoverRoot;
+        draft.Observe(activeRoot);
+
+        bool entered;
+        using (ImRaii.Disabled(!canChoose))
+        {
+            ImGui.SetNextItemWidth(Math.Max(ImGui.GetContentRegionAvail().X * 0.6f, ImGui.GetFontSize() * 12f));
+            entered = ImGui.InputTextWithHint(RootLabel, storage.Ready && activeRoot is null ? OlderDefault : ChooseHint, ref draft.Text,
+                StorageDestination.MaximumRootLength, ImGuiInputTextFlags.EnterReturnsTrue);
+            ImGui.SameLine();
+            bool pick;
+            using (ImRaii.PushFont(UiBuilder.IconFont))
+                pick = ImGui.Button(FontAwesomeIcon.Folder.ToIconString() + "##storage-pick");
+            HumanLookControls.ItemTooltip(PickerTip);
+            if (pick)
+                OpenPicker();
+        }
+        HumanLookControls.Info(RootNote);
+
+        // The per-frame check: string work only (no file system call); the full check runs on the click.
+        var check = StorageRootDraft.Check(draft.Text, activeRoot, storage.Layout.ConfigDirectory);
+        if (check.State == StorageDraftState.Invalid && canChoose && check.Refusal is { } invalid)
+            ImGui.TextColored(Waiting, invalid);
+        var idle = !Busy && !storage.Switching;
+        using (ImRaii.Disabled(!canChoose || !idle || check.State != StorageDraftState.Ready))
+        {
+            if (ImGui.Button("Use folder##storage-use") || entered && check.State == StorageDraftState.Ready && canChoose && idle)
+                Apply(storage, check);
+        }
+        ImGui.SameLine();
+        var openable = storage.Sessions.Current?.Root ?? connection.HumanAppearanceDebug?.CatalogueRoot;
+        using (ImRaii.Disabled(openable is null))
+            OpenFolder("Open folder##storage-open", openable ?? string.Empty);
+        if (storage.Sessions.Current is not null)
+        {
+            ImGui.SameLine();
+            using (ImRaii.Disabled(!idle))
+            {
+                if (ImGui.Button("Scan/Refresh##storage-refresh"))
+                    Background(storage, "Scanning the data root (read only)...",
+                        async token => DescribeRefresh(await storage.ScanAndRefreshAsync(token).ConfigureAwait(false)));
+            }
+            HumanLookControls.ItemTooltip("Recounts the downloads and scans the data root, read only; nothing is deleted.");
+        }
+        if (StorageRootDraft.OffersDefault(canChoose, activeRoot))
+        {
+            ImGui.SameLine();
+            using (ImRaii.Disabled(!idle))
+            {
+                if (ImGui.Button("Restore default##storage-default"))
+                {
+                    draft.Text = StorageRootDraft.DefaultRoot;
+                    Apply(storage, StorageRootDraft.Check(draft.Text, activeRoot, storage.Layout.ConfigDirectory));
+                }
+            }
+            HumanLookControls.ItemTooltip(DefaultTip);
+        }
+        if (message is { } opened)
+            ImGui.TextColored(Waiting, opened);
+
+        // The status line: the step running (with Cancel) or its result.
+        if (storage.MoveText is { } moving)
+            ImGui.TextColored(Waiting, moving);
+        if (storage.Switching && storage.SwitchText is { } switchingText)
+            ImGui.TextColored(Waiting, switchingText);
+        if (locationMessage is { } said)
+            ImGui.TextColored(Waiting, said);
+        if (Busy && busyCancel is { IsCancellationRequested: false } running)
+        {
+            ImGui.SameLine();
+            if (ImGui.Button("Cancel##storage-busy"))
+                running.Cancel();
+        }
+
+        if (!storage.Ready && startup.Kind == StorageStartupKind.Unavailable)
+            ImGui.TextColored(Waiting, "The data root is unavailable for this load.");
         foreach (var note in startup.Notes)
             ImGui.TextColored(Waiting, note);
         if (startup.Folders.Count != 0)
@@ -172,12 +290,6 @@ internal sealed class StorageSection
             foreach (var folder in startup.Folders)
                 ImGui.TextDisabled("  " + folder);
         }
-        if (storage.MoveText is { } moving)
-            ImGui.TextColored(Waiting, moving);
-        if (storage.Switching && storage.SwitchText is { } switchingText)
-            ImGui.TextColored(Waiting, switchingText);
-        if (Busy && busyCancel is { IsCancellationRequested: false } running && ImGui.Button("Cancel##storage-busy"))
-            running.Cancel();
         DrawRootIssue(storage, startup.RootIssue);
         DrawSetupFolders(storage);
         DrawLeftoverRedirect(storage);
@@ -201,45 +313,6 @@ internal sealed class StorageSection
                 locationMessage = storage.Withdraw() ? "The pending copy was cancelled." : "The pending copy could not be cancelled.";
         }
 
-        if (!storage.Ready && storage.CanRecoverRoot)
-        {
-            // Design section 2.4 and r6 section 4: the load could not use its data root, so "Choose a data root" is offered here.
-            // With a location record it is a live change (checked, scanned and confirmed like any other); a new installation's
-            // first data root is only recorded, and every check runs at the next reload. Nothing is created or copied now.
-            ImGui.TextDisabled("Choose a data root:");
-            ImGui.InputText("Folder##storage-recover-root", ref folderDraft, StorageDestination.MaximumRootLength);
-            if (ImGui.Button("Use this data root##storage-recover-use"))
-                CheckAndScan(storage, folderDraft, separateCopy: false, again: false);
-        }
-        if (storage.Ready)
-        {
-            var known = storage.KnownLocations().Where(location => !StorageLayout.SameRoot(location.Root, storage.ActiveRoot)).ToList();
-            if (known.Count != 0)
-                ImGui.TextDisabled("Locations used before:");
-            foreach (var location in known)
-            {
-                using var row = ImRaii.PushId("location-" + location.CatalogueId + (location.Root ?? "-"));
-                ImGui.TextUnformatted("  " + (location.Root ?? OlderDefault) + (location.LastUsedUtcTicks > 0
-                    ? $" (last used {new DateTime(location.LastUsedUtcTicks, DateTimeKind.Utc).ToLocalTime():yyyy-MM-dd})"
-                    : string.Empty));
-                if (location.Root is { } knownRoot)
-                {
-                    ImGui.SameLine();
-                    if (ImGui.Button("Use this data root"))
-                        CheckAndScan(storage, knownRoot, separateCopy: false, again: false);
-                }
-                else
-                {
-                    ImGui.TextDisabled("  " + OlderDefaultNote);
-                }
-            }
-            ImGui.InputText("Folder##storage-root", ref folderDraft, StorageDestination.MaximumRootLength);
-            if (ImGui.Button("Change…##storage-change"))
-                CheckAndScan(storage, folderDraft, separateCopy: false, again: false);
-            ImGui.SameLine();
-            if (ImGui.Button("Copy my saved looks here"))
-                locationMessage = storage.Choose(folderDraft) ?? "Recorded: saved looks are copied there when the plugin next loads.";
-        }
         if (handCopyRoot is { } copy)
         {
             ImGui.TextDisabled(SeparateCopyNote);
@@ -250,12 +323,37 @@ internal sealed class StorageSection
                 handCopyRoot = null;
         }
         DrawScanned(storage);
-        if (locationMessage is { } said)
-            ImGui.TextColored(Waiting, said);
-        DrawDataRootActions(storage);
-        ImGui.TextDisabled(RedirectNote);
-        ImGui.TextDisabled(CopyNote);
-        ImGui.TextDisabled(DowngradeNote);
+
+        if (storage.Sessions.Current is { } session)
+        {
+            if (session.Cache.Mode == AppearanceCacheMode.HandsOff)
+            {
+                ImGui.TextUnformatted("Mode: hands-off");
+                HumanLookControls.Info(HandsOffNote);
+            }
+            if (session.Refusals.StaleRetention)
+                ImGui.TextColored(Waiting, "A stale retention record holds spawning and capture here; clear it under Advanced.");
+        }
+    }
+
+    /// <summary>Opens the picker at the draft (its start folder is checked on this click only).</summary>
+    private void OpenPicker()
+    {
+        pickerOpen = picker.Open(draft.Text);
+        locationMessage = pickerOpen == 0 ? picker.Error : null;
+    }
+
+    /// <summary>Use folder, Enter or Restore default: a ready draft goes through the full check, the scan and the switch.</summary>
+    private void Apply(StorageLocationRun storage, StorageDraftCheck check)
+    {
+        if (check.State == StorageDraftState.Invalid)
+        {
+            locationMessage = check.Refusal;
+            return;
+        }
+        if (check is not { State: StorageDraftState.Ready, Root: { } root })
+            return;
+        CheckAndScan(storage, root, separateCopy: false, again: false);
     }
 
     /// <summary>
@@ -295,18 +393,27 @@ internal sealed class StorageSection
             });
     }
 
-    /// <summary>The scan's result and the confirmation. A scan older than 2 minutes runs again first.</summary>
+    /// <summary>
+    /// The scan's result, once the scan has ended: a plain result switches at
+    /// once; any other is shown with its confirmation. A scan older than 2
+    /// minutes runs again before a confirmed switch.
+    /// </summary>
     private void DrawScanned(StorageLocationRun storage)
     {
-        if (Volatile.Read(ref scanned) is not { } found)
+        if (Busy || Volatile.Read(ref scanned) is not { } found)
             return;
+        if (StorageRootDraft.SwitchesWithoutAsking(found.Scan))
+        {
+            Switch(storage, found);
+            return;
+        }
         using var block = ImRaii.PushId("scanned");
-        ImGui.TextUnformatted("Use " + found.Root + " as the data root?");
+        ImGui.TextColored(Waiting, "Use " + found.Root + " as the data root? The scan found something to check first:");
         ImGui.TextDisabled(found.Scan.Describe());
         ImGui.TextDisabled(found.Scan.WillBeMode == StorageRootMode.HandsOff ? HandsOffNote : ManagedNote);
         if (found.SeparateCopy)
             ImGui.TextDisabled(SeparateCopyNote);
-        if (ImGui.Button("Use this data root##storage-confirm-switch"))
+        if (ImGui.Button("Use this folder##storage-confirm-switch"))
         {
             if (DateTime.UtcNow - found.Scan.FinishedUtc > ScanAge)
                 CheckAndScan(storage, found.Root, found.SeparateCopy, again: true);
@@ -328,14 +435,16 @@ internal sealed class StorageSection
             return;
         }
         var modFolder = storage.ModFolder();
+        var handsOff = found.Scan.WillBeMode == StorageRootMode.HandsOff;
         Background(storage, "Changing the data root to " + found.Root + "...", async token =>
             await storage.SwitchAsync(found.Root, found.Scan.WillBeMode, found.SeparateCopy, modFolder, token).ConfigureAwait(false)
                 is { } refusal
                 ? "The data root was not changed. " + Sentence(refusal)
-                : "Saved looks and downloads now use " + found.Root + ". Nothing was moved, copied or deleted.");
+                : "Saved looks and downloads now use " + found.Root + ". Nothing was moved, copied or deleted." +
+                    (handsOff ? " It holds files RSC did not write, so RSC deletes nothing there on its own (hands-off)." : string.Empty));
     }
 
-    /// <summary>A leftover redirect record of an earlier test build: shown, never applied, with "Use this data root" and "Dismiss".</summary>
+    /// <summary>A leftover redirect record of an earlier test build: shown, never applied, with "Use this folder" and "Dismiss".</summary>
     private void DrawLeftoverRedirect(StorageLocationRun storage)
     {
         var (present, root) = storage.LeftoverRedirect();
@@ -345,7 +454,7 @@ internal sealed class StorageSection
             ". It is not applied; this build changes the data root at once instead.");
         if (root is not null)
         {
-            if (ImGui.Button("Use this data root##storage-leftover"))
+            if (ImGui.Button("Use this folder##storage-leftover"))
                 CheckAndScan(storage, root, separateCopy: false, again: false);
             ImGui.SameLine();
         }
@@ -354,36 +463,47 @@ internal sealed class StorageSection
     }
 
     /// <summary>
-    /// Design r6, sections 3 and 7: the current data root's mode, Scan/Refresh
-    /// and the explicit actions. Each action that deletes asks for a
-    /// confirmation first and runs as one storage operation off the framework thread.
+    /// Storage UI r1: Advanced. The data root's mode, the explicit actions
+    /// (design r6, sections 3 and 7; each that deletes asks for a
+    /// confirmation first and runs as one storage operation off the
+    /// framework thread), "Copy my saved looks here" and the old downloads.
     /// </summary>
-    private void DrawDataRootActions(StorageLocationRun storage)
+    private void DrawAdvanced(StorageLocationRun storage)
     {
-        if (storage.Sessions.Current is not { } session)
-            return;
-        var handsOff = session.Cache.Mode == AppearanceCacheMode.HandsOff;
-        ImGui.TextDisabled(handsOff ? "Mode: hands-off. " + HandsOffNote : "Mode: managed. " + ManagedNote);
-        if (ImGui.Button("Scan/Refresh##storage-refresh"))
-            Background(storage, "Scanning the data root (read only)...",
-                async token => DescribeRefresh(await storage.ScanAndRefreshAsync(token).ConfigureAwait(false)));
-        Confirmed(storage, "clear-unused", "Clear unused downloads", "Removes downloaded files that no shown actor uses. Saved looks are not touched.",
-            storage.ClearUnusedDownloadsAsync);
-        ImGui.SameLine();
-        Confirmed(storage, "remove-damaged", "Remove damaged downloads", "Removes the downloads that failed their check here. Saved looks are not touched.",
-            storage.RemoveDamagedDownloadsAsync);
-        Confirmed(storage, "remove-temporary", "Remove leftover temporary files",
-            "Removes only files with RSC's own temporary names in the download and saved-look folders; any other file there is kept.",
-            storage.RemoveLeftoverTemporaryFilesAsync);
-        if (handsOff && session.Root is not null)
-            Confirmed(storage, "manage", "Let RSC manage this data root",
-                $"RSC then keeps the downloads within their limit on its own. Now up to {AppearanceCaptureText.Size(storage.BytesAboveLimit)} of downloads " +
-                "above the limit are removed, and damaged downloads are removed. Saved looks are not touched.",
-                storage.ManageRootAsync);
-        if (session.Refusals.StaleRetention)
-            Confirmed(storage, "stale-retention", "Clear the stale retention record",
-                "The game process it names has ended. Only that record is removed; spawn and capture are then checked again.",
-                storage.ClearStaleRetentionAsync);
+        if (storage.Sessions.Current is { } session)
+        {
+            var handsOff = session.Cache.Mode == AppearanceCacheMode.HandsOff;
+            ImGui.TextDisabled(handsOff ? "Mode: hands-off." : "Mode: managed.");
+            HumanLookControls.Info(handsOff ? HandsOffNote : ManagedNote);
+            Confirmed(storage, "clear-unused", "Clear unused downloads", "Removes downloaded files that no shown actor uses. Saved looks are not touched.",
+                storage.ClearUnusedDownloadsAsync);
+            ImGui.SameLine();
+            Confirmed(storage, "remove-damaged", "Remove damaged downloads", "Removes the downloads that failed their check here. Saved looks are not touched.",
+                storage.RemoveDamagedDownloadsAsync);
+            Confirmed(storage, "remove-temporary", "Remove leftover temporary files",
+                "Removes only files with RSC's own temporary names in the download and saved-look folders; any other file there is kept.",
+                storage.RemoveLeftoverTemporaryFilesAsync);
+            if (handsOff && session.Root is not null)
+                Confirmed(storage, "manage", "Let RSC manage this data root",
+                    $"RSC then keeps the downloads within their limit on its own. Now up to {AppearanceCaptureText.Size(storage.BytesAboveLimit)} of downloads " +
+                    "above the limit are removed, and damaged downloads are removed. Saved looks are not touched.",
+                    storage.ManageRootAsync);
+            if (session.Refusals.StaleRetention)
+                Confirmed(storage, "stale-retention", "Clear the stale retention record",
+                    "The game process it names has ended. Only that record is removed; spawn and capture are then checked again.",
+                    storage.ClearStaleRetentionAsync);
+        }
+        if (storage.Ready)
+        {
+            ImGui.Spacing();
+            using (ImRaii.Disabled(Busy || storage.Switching))
+            {
+                if (ImGui.Button("Copy my saved looks here"))
+                    locationMessage = storage.Choose(draft.Text) ?? "Recorded: saved looks are copied there when the plugin next loads.";
+            }
+            HumanLookControls.Info(CopyNote);
+        }
+        DrawOldDownloads(storage);
     }
 
     /// <summary>One explicit action: its button, then its confirmation (what it does), then the action in the background.</summary>
@@ -516,7 +636,7 @@ internal sealed class StorageSection
                 break;
         }
         if (issue.Offer is StorageRootOffer.ChooseRoot or StorageRootOffer.TakeOver)
-            ImGui.TextDisabled("Or choose another data root below.");
+            ImGui.TextDisabled("Or choose another folder in Root directory above.");
     }
 
     /// <summary>r6 (2.2): unfinished setup folders are kept and listed; removal only with every proof, after a confirmation.</summary>
@@ -556,13 +676,16 @@ internal sealed class StorageSection
         }
     }
 
-    /// <summary>r6 (sections 3, 4 and 7): the setting, the status line, a STOP and its way out, decompression and the check.</summary>
+    /// <summary>
+    /// r6 (sections 3, 4 and 7) and Storage UI r1: the setting with its info
+    /// marker, the upgrade notice, the status line, a STOP and its way out
+    /// and Stop decompression stay visible; the last results, Check stored
+    /// files and Decompress stored files are under Details.
+    /// </summary>
     private void DrawCompression(PluginConnection connection)
     {
         var storage = connection.Storage;
         ImGui.TextUnformatted(CompressionTitle);
-        // Owner request (2026-11-26): the explanation is a word-wrapped tooltip on a small info marker beside the title.
-        HumanLookControls.Info(CompressionNote);
         var compressNew = connection.Configuration.CompressNewFiles;
         if (ImGui.Checkbox("Compress RSC files##storage-compress-new", ref compressNew))
         {
@@ -571,63 +694,70 @@ internal sealed class StorageSection
                 ? "Saved: new files are compressed from now on, and existing files in RSC's folders when RSC is idle."
                 : "Saved: new files are no longer compressed. Nothing was decompressed.";
         }
+        // Owner request (2026-11-26): the explanation is a word-wrapped tooltip on a small info marker.
+        HumanLookControls.Info(CompressionNote);
         if (storage.NeedsUpgradeConfirmation(connection.Configuration.CompressNewFiles))
         {
             ImGui.TextColored(Waiting, UpgradeNotice);
             if (ImGui.Button("Compress existing files"))
                 compressionMessage = storage.ConfirmExistingFiles() ?? "Existing files are compressed in the background when RSC is idle.";
         }
-        foreach (var note in storage.FolderNotes)
-            ImGui.TextDisabled(note);
         if (storage.WorkText is { } status)
             ImGui.TextColored(Waiting, status);
         var state = storage.WorkState;
-        if (state?.LastResult is { } result)
-        {
-            ImGui.TextDisabled(result.Text);
-            if (result.Files != 0)
-                ImGui.TextDisabled($"{result.Files} file(s): {AppearanceCaptureText.Size(result.LogicalBytes)}, on disk: {AppearanceCaptureText.Size(result.OnDiskBytes)}.");
-        }
-        if (state?.LastCheck is { } check)
-            ImGui.TextDisabled("Last check: " + check.Text);
         if (state?.Stop is { } stop)
             DrawStop(connection, stop);
-        if (storage.Ready && state is not null)
+        if (storage.Ready && state is { Wanted: StorageWorkMode.Decompress } && ImGui.Button("Stop decompression"))
+            compressionMessage = storage.StopDecompression() ?? "Decompression stops between files.";
+        if (compressionMessage is { } said)
+            ImGui.TextColored(Waiting, said);
+
+        if (!ImGui.TreeNode("Details##storage-compression"))
+            return;
+        try
         {
+            foreach (var note in storage.FolderNotes)
+                ImGui.TextDisabled(note);
+            if (state?.LastResult is { } result)
+            {
+                ImGui.TextDisabled(result.Text);
+                if (result.Files != 0)
+                    ImGui.TextDisabled($"{result.Files} file(s): {AppearanceCaptureText.Size(result.LogicalBytes)}, on disk: {AppearanceCaptureText.Size(result.OnDiskBytes)}.");
+            }
+            if (state?.LastCheck is { } check)
+                ImGui.TextDisabled("Last check: " + check.Text);
+            if (!storage.Ready || state is null)
+                return;
             if (state.CheckRequested)
                 ImGui.TextDisabled("A check of stored files is waiting for an idle moment.");
             else if (ImGui.Button("Check stored files"))
                 compressionMessage = storage.RequestCheck() ?? "Stored files are checked when RSC is idle.";
-            if (state.Wanted == StorageWorkMode.Decompress)
+            if (state.Wanted == StorageWorkMode.Decompress || state.Stop is not null)
+                return;
+            if (confirming != "decompress")
             {
-                ImGui.SameLine();
-                if (ImGui.Button("Stop decompression"))
-                    compressionMessage = storage.StopDecompression() ?? "Decompression stops between files.";
+                if (ImGui.Button("Decompress stored files"))
+                    confirming = "decompress";
+                HumanLookControls.ItemTooltip(DecompressScope);
             }
-            else if (state.Stop is null)
+            else
             {
                 ImGui.TextDisabled(DecompressScope);
-                if (confirming != "decompress")
+                if (ImGui.Button("Confirm decompression"))
                 {
-                    if (ImGui.Button("Decompress stored files"))
-                        confirming = "decompress";
+                    confirming = null;
+                    compressionMessage = connection.DecompressStoredFiles() ??
+                        "\"Compress RSC files\" was turned off; stored files are decompressed when RSC is idle.";
                 }
-                else
-                {
-                    if (ImGui.Button("Confirm decompression"))
-                    {
-                        confirming = null;
-                        compressionMessage = connection.DecompressStoredFiles() ??
-                            "\"Compress RSC files\" was turned off; stored files are decompressed when RSC is idle.";
-                    }
-                    ImGui.SameLine();
-                    if (ImGui.Button("Cancel##decompress"))
-                        confirming = null;
-                }
+                ImGui.SameLine();
+                if (ImGui.Button("Cancel##decompress"))
+                    confirming = null;
             }
         }
-        if (compressionMessage is { } said)
-            ImGui.TextColored(Waiting, said);
+        finally
+        {
+            ImGui.TreePop();
+        }
     }
 
     /// <summary>
@@ -697,6 +827,7 @@ internal sealed class StorageSection
         var pending = storage.ClearDownloadsPending;
         if (old.Count == 0 && pending is null)
             return;
+        ImGui.Spacing();
         ImGui.TextUnformatted("Old downloads");
         if (pending is not null)
         {

@@ -1,4 +1,5 @@
 using System.Text;
+using RSyncStageCraft.Core.Storage;
 
 namespace RSyncStageCraft.Ui;
 
@@ -59,8 +60,13 @@ internal enum AppearanceSaveStep
     NotSaved,
 }
 
-/// <summary>T-1: the local saved-look store's use and limit, from its last listing.</summary>
-internal sealed record AppearanceCatalogueUsage(long UsedBytes, long LimitBytes);
+/// <summary>
+/// T-1: the local saved-look store's use and limit, from its last listing.
+/// Storage UI r1: <see cref="Commit"/> is the data root's commit record
+/// (root, catalogue id, generation) the listing was made at; Settings, Storage
+/// shows the figures only while that record is still the one in use.
+/// </summary>
+internal sealed record AppearanceCatalogueUsage(long UsedBytes, long LimitBytes, StorageCommitRecord? Commit = null);
 
 /// <summary>
 /// The human looks' status for the Appearances tab: the shared run's status

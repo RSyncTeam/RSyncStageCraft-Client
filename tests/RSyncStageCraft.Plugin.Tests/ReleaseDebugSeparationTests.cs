@@ -1464,13 +1464,94 @@ public sealed class ReleaseDebugSeparationTests
     [Fact]
     public void TheCompressionNoteIsATooltipOnAnInfoMarker()
     {
-        // Owner request (2026-11-26): the compression explanation is shown by the shared info marker's tooltip beside the
-        // section's title, not as a paragraph; it is the only info marker Settings, Storage draws.
+        // Owner request (2026-11-26): the compression explanation is shown by the shared info marker's tooltip, not as a
+        // paragraph. Storage UI r1 (a changed expectation, the owner's request of 2026-12-06 that routine explanations move
+        // into tooltips): it is no longer the only info marker Settings, Storage draws. The markers are exactly those of the
+        // use lines (DrawUsage), Root directory and the hands-off mode (DrawLocation), Advanced's mode and copy note
+        // (DrawAdvanced) and compression (DrawCompression); the compression note is still a marker's tooltip there.
         const string controls = "RSyncStageCraft.Ui.HumanLookControls";
-        Assert.Equal(new[] { new MethodName("RSyncStageCraft.Ui.StorageSection", "DrawCompression") },
+        const string section = "RSyncStageCraft.Ui.StorageSection";
+        Assert.Equal(new[] { "DrawAdvanced", "DrawCompression", "DrawLocation", "DrawUsage" },
             Plugin.Callers(target => target.Type == controls && target.Name == "Info")
-                .Where(caller => caller.Type.StartsWith("RSyncStageCraft.Ui.StorageSection", StringComparison.Ordinal)).Distinct().ToArray());
+                .Where(caller => caller.Type.StartsWith(section, StringComparison.Ordinal)).Select(caller => caller.Name).Distinct()
+                .Order(StringComparer.Ordinal).ToArray());
+        Assert.Contains(Plugin.Sequence(new MethodName(section, "DrawCompression")),
+            call => call.Type == controls && call.Name == "Info");
         Assert.Contains("Compression (NTFS, optional)", Plugin.UserStrings);
+    }
+
+    [Fact]
+    public void StorageChoosesAFolderInOneFieldAndEveryApplyRunsTheFullCheckScanAndSwitch()
+    {
+        // Storage UI r1 (Codex's transition brief, the owner's request of 2026-12-06).
+        const string section = "RSyncStageCraft.Ui.StorageSection";
+        const string picker = "RSyncStageCraft.Ui.StorageFolderPicker";
+        const string dialog = "RSyncStageCraft.Ui.DalamudStorageFolderDialog";
+        const string run = "RSyncStageCraft.StorageLocationRun";
+        static int First(IReadOnlyList<MethodName> calls, string type, string name)
+        {
+            var index = calls.ToList().FindIndex(call => call.Type == type && call.Name == name);
+            Assert.True(index >= 0, $"{type}.{name} is not called");
+            return index;
+        }
+
+        // No earlier locations anywhere in the interface (the location records themselves are kept).
+        Assert.DoesNotContain(Plugin.ReferenceCallers(target => target.Type == run && target.Name == "KnownLocations"),
+            caller => caller.Type.StartsWith("RSyncStageCraft.Ui.", StringComparison.Ordinal));
+        Assert.DoesNotContain(Plugin.UserStrings, value => value.Contains("Locations used before", StringComparison.OrdinalIgnoreCase));
+
+        // Use folder, Enter and Restore default go through Apply, and the full check (CheckRoot, the drive and link checks)
+        // runs only in CheckAndScan, before the read-only scan; the switch runs only from Switch.
+        Assert.Equal(new[] { new MethodName(section, "CheckAndScan") }, Plugin.ReferenceCallers(target => target.Type == run && target.Name == "CheckRoot")
+            .Where(caller => caller.Type.StartsWith("RSyncStageCraft.Ui.", StringComparison.Ordinal)).Distinct().ToArray());
+        First(Plugin.Sequence(new MethodName(section, "Apply")), section, "CheckAndScan");
+        Assert.Equal(2, Plugin.Sequence(new MethodName(section, "DrawLocation")).Count(call => call.Type == section && call.Name == "Apply"));
+        Assert.All(Plugin.ReferenceCallers(target => target.Type == run && target.Name == "ScanRoot")
+                .Where(caller => caller.Type.StartsWith("RSyncStageCraft.Ui.", StringComparison.Ordinal)),
+            caller => Assert.True(caller.Type.StartsWith(section, StringComparison.Ordinal) &&
+                (caller.Type + "." + caller.Name).Contains("CheckAndScan", StringComparison.Ordinal), caller.ToString()));
+        Assert.All(Plugin.ReferenceCallers(target => target.Type == run && target.Name == "SwitchAsync")
+                .Where(caller => caller.Type.StartsWith("RSyncStageCraft.Ui.", StringComparison.Ordinal)),
+            caller => Assert.True(caller.Type.StartsWith(section, StringComparison.Ordinal) &&
+                (caller.Type + "." + caller.Name).Contains("<Switch>", StringComparison.Ordinal), caller.ToString()));
+        // The per-frame check is string work only: the draft, its check and the use lines make no file system call and no
+        // drive, link or emptiness check (those run on the click, through CheckRoot).
+        Assert.DoesNotContain(Plugin.CalledBy(caller => caller.Type.StartsWith("RSyncStageCraft.Ui.StorageRootDraft", StringComparison.Ordinal) ||
+                caller.Type.StartsWith("RSyncStageCraft.Ui.StorageUsageText", StringComparison.Ordinal)),
+            target => target.Type.StartsWith("System.IO.", StringComparison.Ordinal) && target.Type != "System.IO.Path" ||
+                target.Type == "RSyncStageCraft.Core.Storage.StorageDestination" && target.Name is not ("Normalize" or "Overlaps"));
+        Assert.DoesNotContain(Plugin.CalledBy(caller => caller.Type.StartsWith("RSyncStageCraft.Ui.", StringComparison.Ordinal)), target =>
+            target.Type == "RSyncStageCraft.Core.Storage.StorageDestination" && target.Name is "LocalFixedDrive" or "Refusal" or "EmptyTarget");
+
+        // The picker only fills the draft: it calls no storage method, and its chosen folder is taken only by the section.
+        Assert.DoesNotContain(Plugin.CalledBy(caller => caller.Type.StartsWith(picker, StringComparison.Ordinal) || caller.Type.StartsWith(dialog, StringComparison.Ordinal)),
+            target => target.Type == run || target.Type.StartsWith(section, StringComparison.Ordinal) || target.Type.StartsWith("RSyncStageCraft.Core.Storage.StorageLiveSwitch", StringComparison.Ordinal));
+        Assert.Equal(new[] { new MethodName(section, "TakePicked") },
+            Plugin.ReferenceCallers(target => target.Type == picker && target.Name == "TryTake").Distinct().ToArray());
+        // Dalamud's own dialog is used only through RSC's adapter; its manager (and its shared last path) is not used.
+        Assert.Equal(new[] { new MethodName(dialog, ".ctor") }, Plugin.ReferenceCallers(target =>
+            target.Type == "Dalamud.Interface.ImGuiFileDialog.FileDialog" && target.Name == ".ctor").Distinct().ToArray());
+        Assert.Empty(Plugin.ReferenceCallers(target => target.Type == "Dalamud.Interface.ImGuiFileDialog.FileDialogManager"));
+        Assert.Empty(Plugin.ReferenceCallers(target => target.Type == "Dalamud.Interface.ImGuiFileDialog.FileDialog" && target.Name == "SetQuickAccess"));
+
+        // The plugin's draw draws the picker last, after the windows and their observation; the claim takes every press while
+        // it is open; the unload disposes it.
+        const string ui = "RSyncStageCraft.Ui.PluginUi";
+        var frame = Plugin.Sequence(new MethodName(ui, "Draw"));
+        var drawn = frame.ToList().FindLastIndex(call => call.Type == picker && call.Name == "Draw");
+        Assert.True(drawn > First(frame, "Dalamud.Interface.Windowing.WindowSystem", "Draw"));
+        Assert.True(drawn > frame.ToList().FindLastIndex(call => call.Type == "RSyncStageCraft.Ui.RscWindowTracker" && call.Name == "ObserveBegun"));
+        Assert.Equal(frame.Count - 1, drawn);
+        var claim = Plugin.Sequence(new MethodName(ui, "ClaimPress"));
+        Assert.True(First(claim, picker, "ClaimsPress") < First(claim, "RSyncStageCraft.Ui.GizmoInputClaim", "Claimed"));
+        First(Plugin.Sequence(new MethodName(ui, "Dispose")), picker, "Dispose");
+        // The section keeps the picker open only while it is drawn.
+        First(Plugin.Sequence(new MethodName(section, "TakePicked")), picker, "KeepOpen");
+
+        foreach (var text in new[] { "Root directory##storage-root", "Use folder##storage-use", "Open folder##storage-open", "Scan/Refresh##storage-refresh",
+                     "Restore default##storage-default", "Choose Storage Directory", "Advanced##storage-advanced", "Details##storage-compression",
+                     "Use as a separate copy##storage-separate-copy", "Copy my saved looks here" })
+            Assert.True(Plugin.UserStrings.Contains(text), text);
     }
 
     [Fact]
@@ -1594,8 +1675,11 @@ public sealed class ReleaseDebugSeparationTests
         // confirmed explicit actions run as storage operations through StorageLocationRun. No other method is allowed.
         Assert.DoesNotContain("ChooseRoot", fromStorage);
         Assert.DoesNotContain("WithdrawRoot", fromStorage);
+        // Storage UI r1 (a changed expectation, the owner's request of 2026-12-06): "Locations used before" is gone, so
+        // KnownLocations is no longer on the list below and is not called.
+        Assert.DoesNotContain("KnownLocations", fromStorage);
         Assert.All(fromStorage, name => Assert.True(name is "Choose" or "Withdraw" or "TakeOver" or
-            "TryFirstLoadAgain" or "RemoveSetupFolder" or "KnownLocations" or "SetupFolders" or "ConfirmExistingFiles" or
+            "TryFirstLoadAgain" or "RemoveSetupFolder" or "SetupFolders" or "ConfirmExistingFiles" or
             "NeedsUpgradeConfirmation" or "RequestCheck" or "ResetInterrupt" or "StopDecompression" or "WorkState" or "WorkText" or
             "OldDownloads" or "RequestClearDownloads" or "ClearDownloadsPending" or "WithdrawClearDownloads" or "WithdrawFirstLoadChoice" or
             "HasLocationRecord" or "ChooseFirstRoot" or "CheckRoot" or "ScanRoot" or "SwitchAsync" or "LeftoverRedirect" or "DismissRedirect" or

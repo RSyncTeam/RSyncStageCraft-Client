@@ -609,9 +609,11 @@ internal sealed class HumanCatalogueRun
         var listed = false;
         try
         {
-            var list = Store().List();
+            // Storage UI r1: one session for the listing and the record its use is bound to.
+            var session = sessions.Current ?? throw new InvalidOperationException("No storage session is current.");
+            var list = session.Store().List();
             Debug.Catalogue(list.Entries.Select(entry => new AppearanceDebugEntry(entry.Label, entry.Files, entry.ProfileBones is not null, entry.ShortId)),
-                new AppearanceCatalogueUsage(list.UsedBytes, list.LimitBytes));
+                new AppearanceCatalogueUsage(list.UsedBytes, list.LimitBytes, session.Commit));
             listed = true;
             quietListLog.Clear();
             if (quiet)

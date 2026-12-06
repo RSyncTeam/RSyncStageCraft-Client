@@ -30,6 +30,8 @@ internal sealed class PluginUi : IDisposable
     private readonly SelectionCoordinator selection;
     private readonly ObjectControlsWindow objectControls;
     private readonly RscWindowTracker windowTracker = new();
+    // Storage UI r1: Settings, Storage's folder picker, drawn last in each frame, outside every RSC window.
+    private readonly StorageFolderPicker folderPicker = StorageFolderPicker.Dalamud();
     private bool pressClaimed;
     // OC: how many frames each RSC window has been open (its first frames claim the viewport until it is drawn).
     private int mainOpenFrames;
@@ -81,7 +83,8 @@ internal sealed class PluginUi : IDisposable
             furnitureWindow,
             actorWindow,
             new AppearanceWindow(connection, log),
-            windowTracker);
+            windowTracker,
+            folderPicker);
         objectControls = new ObjectControlsWindow(connection, selection, actorWindow, furnitureWindow, navigation, OpenMain, windowTracker);
         // Written only on a selection change (a per-frame write would undo Dalamud's Esc close).
         selection.Attach(open => objectControls.IsOpen = open, objectControls.BringToFront);
@@ -124,6 +127,8 @@ internal sealed class PluginUi : IDisposable
         uiBuilder.OpenMainUi -= OpenMain;
         uiBuilder.Draw -= Draw;
         windows.RemoveAllWindows();
+        // Storage UI r1: an open folder picker is closed and its result dropped; it never opens again.
+        folderPicker.Dispose();
         // UI 3 r1: an unfinished field edit is dropped, never committed, on unload.
         furnitureWindow.DiscardEdits();
         actorWindow.DiscardEdits();
@@ -190,6 +195,9 @@ internal sealed class PluginUi : IDisposable
             mainWindow.IsOpen ? ImGuiWindowState.BegunThisFrame(mainWindow.WindowName) : null);
         windowTracker.ObserveBegun(RscWindowTracker.ObjectControls,
             objectControls.IsOpen ? ImGuiWindowState.BegunThisFrame(objectControls.WindowName) : null);
+        // 8. Storage UI r1: the folder picker last, outside every RSC window, so nothing RSC draws follows it in the frame. It
+        // closes itself when Settings, Storage was not drawn this frame, and catches its own draw failure (StorageFolderPicker).
+        folderPicker.Draw();
     }
 
     /// <summary>
@@ -207,6 +215,9 @@ internal sealed class PluginUi : IDisposable
         objectControlsOpenFrames = objectControls.IsOpen ? objectControlsOpenFrames + 1 : 0;
         if (!ImGuiWindowState.Pressed())
             return false;
+        // Storage UI r1: while the folder picker is open, every press is RSC's (the picker is not a tracked window).
+        if (StorageFolderPicker.ClaimsPress(folderPicker.IsOpen, pressed: true))
+            return true;
         var handles = windowTracker.LastHandles;
         // A window opened through Dalamud's menu can appear a frame after IsOpen is set, so the first frames of an
         // opening claim the whole viewport; a collapsed one is recorded as its title bar after the windows, so it
@@ -287,7 +298,7 @@ internal sealed class PluginUi : IDisposable
         private readonly AppearanceWindow appearances;
         private readonly RscWindowTracker tracker;
         // T-1: Settings, Storage (local storage only; the server's is shown in Appearances).
-        private readonly StorageSection storage = new();
+        private readonly StorageSection storage;
         private string endpointDraft;
         private string keyDraft = string.Empty;
         private string? saveMessage;
@@ -302,7 +313,8 @@ internal sealed class PluginUi : IDisposable
             FurnitureWindow furniture,
             ActorWindow actors,
             AppearanceWindow appearances,
-            RscWindowTracker tracker)
+            RscWindowTracker tracker,
+            StorageFolderPicker folderPicker)
             : base("RSyncStageCraft###RSyncStageCraftStatus")
         {
             this.status = status;
@@ -314,6 +326,7 @@ internal sealed class PluginUi : IDisposable
             this.actors = actors;
             this.appearances = appearances;
             this.tracker = tracker;
+            storage = new StorageSection(folderPicker);
             endpointDraft = connection.Configuration.ServerEndpoint;
             SizeConstraints = new WindowSizeConstraints
             {
