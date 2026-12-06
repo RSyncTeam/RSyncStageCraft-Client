@@ -400,8 +400,9 @@ internal sealed class StorageSection
             {
                 var scan = storage.ScanRoot(root, token);
                 // A cancelled scan is shown as incomplete (it says so); the owner may scan again. A dropped scan is not shown.
+                // The serial is checked again on the framework thread before the result is used (DrawScanned).
                 if (Volatile.Read(ref scanSerial) == serial)
-                    Volatile.Write(ref scanned, new ScannedRoot(root, separateCopy, scan));
+                    Volatile.Write(ref scanned, new ScannedRoot(root, separateCopy, scan, serial));
                 return Task.FromResult(string.Empty);
             });
     }
@@ -424,6 +425,12 @@ internal sealed class StorageSection
     {
         if (Busy || Volatile.Read(ref scanned) is not { } found)
             return;
+        // A result written just after a drop (its serial is no longer current) is never used.
+        if (found.Serial != Volatile.Read(ref scanSerial))
+        {
+            Volatile.Write(ref scanned, null);
+            return;
+        }
         if (StorageRootDraft.SwitchesWithoutAsking(found.Scan, DateTime.UtcNow))
         {
             Switch(storage, found);
@@ -627,7 +634,7 @@ internal sealed class StorageSection
         return sentence.EndsWith('.') ? sentence : sentence + ".";
     }
 
-    private sealed record ScannedRoot(string Root, bool SeparateCopy, StorageScanResult Scan);
+    private sealed record ScannedRoot(string Root, bool SeparateCopy, StorageScanResult Scan, int Serial);
 
     /// <summary>r6 (2.1, 2.2, 2.4, D-G): what this load could not use, with its offer. A take-over needs a confirmation.</summary>
     private void DrawRootIssue(StorageLocationRun storage, StorageRootIssue? issue)
