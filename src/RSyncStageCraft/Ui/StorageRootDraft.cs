@@ -94,12 +94,33 @@ internal sealed class StorageRootDraft
     /// <see cref="ScanAge"/> with no retention record, a readable catalogue
     /// id, no link and no foreign file, of a folder RSC would manage (no
     /// files of the owner's: a hands-off folder is confirmed with its note).
-    /// Any other result is shown and confirmed first.
+    /// Codex's review of r1, finding 3: also a download cache within its
+    /// limit (a managed root over it is trimmed right after the switch) and
+    /// no saved look with a missing or unreadable file. A healthy existing
+    /// catalogue alone needs no question. Any other result is shown and
+    /// confirmed first.
     /// </summary>
     internal static bool SwitchesWithoutAsking(StorageScanResult scan, DateTime utcNow) =>
         scan.Complete && scan.Retention == StorageScanRetention.None && !scan.CatalogueIdUnreadable &&
         scan.LinkEntries == 0 && scan.ForeignFiles == 0 && scan.WillBeMode == StorageRootMode.Managed &&
+        !scan.OverLimit && scan.LooksWithMissingFiles == 0 && scan.UnreadableLooks == 0 &&
         utcNow - scan.FinishedUtc <= ScanAge;
+
+    internal const string TrimWarning =
+        "Its downloads are over their limit: after the change RSC manages this folder and removes unused downloads above the limit " +
+        "(saved looks are not touched).";
+
+    /// <summary>
+    /// The line after a switch. Nothing is moved or copied and the old data
+    /// root is left as it is; a managed root's own clean-up (downloads above
+    /// the limit, damaged downloads, RSC's leftover temporary files) may
+    /// remove files in the new root, so no "nothing deleted" is claimed.
+    /// </summary>
+    internal static string Switched(string root, bool handsOff) =>
+        "Saved looks and downloads now use " + root + ". Nothing was moved or copied, and the old data root was left as it is. " +
+        (handsOff
+            ? "It holds files RSC did not write, so RSC deletes nothing there on its own (hands-off)."
+            : "RSC manages this folder: it keeps the downloads within their limit and removes damaged downloads and its own leftover temporary files.");
 
     /// <summary>
     /// Whether the section missed a frame since it was last drawn (another

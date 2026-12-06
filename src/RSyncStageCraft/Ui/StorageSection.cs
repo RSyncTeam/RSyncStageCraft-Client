@@ -49,7 +49,7 @@ internal sealed class StorageSection
     internal const string ChooseHint = "Choose a folder, for example " + StorageLayout.NewInstallationRoot;
     internal const string RootNote =
         "The folder that holds your saved looks and downloads. \"Use folder\" checks the folder, scans it (read only), then changes the " +
-        "data root at once, with no reload: nothing is moved, copied or deleted, and the old data root stays as it is (its download cache " +
+        "data root at once, with no reload: nothing is moved or copied, and the old data root stays as it is (its download cache " +
         "stays on disk until you clear it). Actors already shown stay drawn from the old data root until they are removed. " +
         "Configuration and credentials always stay in the plugin's settings folder. After a data root change or a copy, do not go back " +
         "to an older RSyncStageCraft build: it does not know about the new data root.";
@@ -345,7 +345,7 @@ internal sealed class StorageSection
         }
     }
 
-    /// <summary>Opens the picker at the draft (its start folder is checked on this click only).</summary>
+    /// <summary>Opens the picker at the draft (only recorded here: its folders are read at its own draw, outside every ImGui scope).</summary>
     private void OpenPicker()
     {
         pickerOpen = picker.Open(draft.Text);
@@ -440,6 +440,9 @@ internal sealed class StorageSection
         ImGui.TextColored(Waiting, "Use " + found.Root + " as the data root? The scan found something to check first:");
         ImGui.TextDisabled(found.Scan.Describe());
         ImGui.TextDisabled(found.Scan.WillBeMode == StorageRootMode.HandsOff ? HandsOffNote : ManagedNote);
+        // Codex's review of r1, finding 3: a managed root over its limit is trimmed right after the switch.
+        if (found.Scan.WillBeMode == StorageRootMode.Managed && found.Scan.OverLimit)
+            ImGui.TextColored(Waiting, StorageRootDraft.TrimWarning);
         if (found.SeparateCopy)
             ImGui.TextDisabled(SeparateCopyNote);
         if (ImGui.Button("Use this folder##storage-confirm-switch"))
@@ -469,8 +472,7 @@ internal sealed class StorageSection
             await storage.SwitchAsync(found.Root, found.Scan.WillBeMode, found.SeparateCopy, modFolder, token).ConfigureAwait(false)
                 is { } refusal
                 ? "The data root was not changed. " + Sentence(refusal)
-                : "Saved looks and downloads now use " + found.Root + ". Nothing was moved, copied or deleted." +
-                    (handsOff ? " It holds files RSC did not write, so RSC deletes nothing there on its own (hands-off)." : string.Empty));
+                : StorageRootDraft.Switched(found.Root, handsOff));
     }
 
     /// <summary>A leftover redirect record of an earlier test build: shown, never applied, with "Use this folder" and "Dismiss".</summary>

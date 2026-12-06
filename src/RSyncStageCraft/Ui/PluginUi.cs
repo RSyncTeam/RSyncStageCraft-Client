@@ -31,7 +31,7 @@ internal sealed class PluginUi : IDisposable
     private readonly ObjectControlsWindow objectControls;
     private readonly RscWindowTracker windowTracker = new();
     // Storage UI r1: Settings, Storage's folder picker, drawn last in each frame, outside every RSC window.
-    private readonly StorageFolderPicker folderPicker = StorageFolderPicker.Dalamud();
+    private readonly StorageFolderPicker folderPicker = StorageFolderPicker.ForThisPc();
     private bool pressClaimed;
     // OC: how many frames each RSC window has been open (its first frames claim the viewport until it is drawn).
     private int mainOpenFrames;
@@ -195,8 +195,9 @@ internal sealed class PluginUi : IDisposable
             mainWindow.IsOpen ? ImGuiWindowState.BegunThisFrame(mainWindow.WindowName) : null);
         windowTracker.ObserveBegun(RscWindowTracker.ObjectControls,
             objectControls.IsOpen ? ImGuiWindowState.BegunThisFrame(objectControls.WindowName) : null);
-        // 8. Storage UI r1: the folder picker last, outside every RSC window, so nothing RSC draws follows it in the frame. It
-        // closes itself when Settings, Storage was not drawn this frame, and catches its own draw failure (StorageFolderPicker).
+        // 8. Storage UI r2: the folder picker last, at the top level (outside every ImGui scope). It reads folders only
+        // before its window begins or after it ends, closes itself (dropping a result not taken) when Settings, Storage was
+        // not drawn this frame, and closes every scope it opens whatever happens inside (StorageFolderPicker).
         folderPicker.Draw();
     }
 

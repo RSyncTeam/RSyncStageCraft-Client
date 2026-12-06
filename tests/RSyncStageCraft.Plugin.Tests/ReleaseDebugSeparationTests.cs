@@ -1486,7 +1486,8 @@ public sealed class ReleaseDebugSeparationTests
         // Storage UI r1 (Codex's transition brief, the owner's request of 2026-12-06).
         const string section = "RSyncStageCraft.Ui.StorageSection";
         const string picker = "RSyncStageCraft.Ui.StorageFolderPicker";
-        const string dialog = "RSyncStageCraft.Ui.DalamudStorageFolderDialog";
+        const string view = "RSyncStageCraft.Ui.StorageFolderPickerView";
+        const string folders = "RSyncStageCraft.Ui.StorageFolderSource";
         const string run = "RSyncStageCraft.StorageLocationRun";
         static int First(IReadOnlyList<MethodName> calls, string type, string name)
         {
@@ -1524,15 +1525,36 @@ public sealed class ReleaseDebugSeparationTests
             target.Type == "RSyncStageCraft.Core.Storage.StorageDestination" && target.Name is "LocalFixedDrive" or "Refusal" or "EmptyTarget");
 
         // The picker only fills the draft: it calls no storage method, and its chosen folder is taken only by the section.
-        Assert.DoesNotContain(Plugin.CalledBy(caller => caller.Type.StartsWith(picker, StringComparison.Ordinal) || caller.Type.StartsWith(dialog, StringComparison.Ordinal)),
+        Assert.DoesNotContain(Plugin.CalledBy(caller => caller.Type.StartsWith(picker, StringComparison.Ordinal) || caller.Type.StartsWith(view, StringComparison.Ordinal) ||
+                caller.Type.StartsWith(folders, StringComparison.Ordinal)),
             target => target.Type == run || target.Type.StartsWith(section, StringComparison.Ordinal) || target.Type.StartsWith("RSyncStageCraft.Core.Storage.StorageLiveSwitch", StringComparison.Ordinal));
         Assert.Equal(new[] { new MethodName(section, "TakePicked") },
             Plugin.ReferenceCallers(target => target.Type == picker && target.Name == "TryTake").Distinct().ToArray());
-        // Dalamud's own dialog is used only through RSC's adapter; its manager (and its shared last path) is not used.
-        Assert.Equal(new[] { new MethodName(dialog, ".ctor") }, Plugin.ReferenceCallers(target =>
-            target.Type == "Dalamud.Interface.ImGuiFileDialog.FileDialog" && target.Name == ".ctor").Distinct().ToArray());
-        Assert.Empty(Plugin.ReferenceCallers(target => target.Type == "Dalamud.Interface.ImGuiFileDialog.FileDialogManager"));
-        Assert.Empty(Plugin.ReferenceCallers(target => target.Type == "Dalamud.Interface.ImGuiFileDialog.FileDialog" && target.Name == "SetQuickAccess"));
+        // Storage UI r2 (Codex's review of r1, finding 1): RSC's own picker. Dalamud's file dialog (which reads folders inside
+        // its own ImGui scopes) is not used at all.
+        Assert.DoesNotContain(Plugin.ReferencedTypeNames, name => name.StartsWith("Dalamud.Interface.ImGuiFileDialog.", StringComparison.Ordinal));
+        // Only the source reads folders and drives; the window reads none and never reaches the source.
+        Assert.All(Plugin.ReferenceCallers(target => target.Type is "System.IO.Directory" or "System.IO.DriveInfo" or "System.IO.DirectoryInfo")
+                .Where(caller => caller.Type.StartsWith(picker, StringComparison.Ordinal) || caller.Type.StartsWith(view, StringComparison.Ordinal) ||
+                    caller.Type.StartsWith(folders, StringComparison.Ordinal)),
+            caller => Assert.True(caller.Type.StartsWith(folders, StringComparison.Ordinal), caller.ToString()));
+        Assert.DoesNotContain(Plugin.CalledBy(caller => caller.Type.StartsWith(view, StringComparison.Ordinal)), target =>
+            target.Type.StartsWith("System.IO.", StringComparison.Ordinal) && target.Type != "System.IO.Path" ||
+            target.Type is "RSyncStageCraft.Ui.IStorageFolderSource" or folders);
+        // The window ends what it begins (End in a finally block; the child and the rest are disposed scopes).
+        var window = Plugin.Sequence(new MethodName(view, "Draw"));
+        Assert.Equal(1, window.Count(call => call.Type == "Dalamud.Bindings.ImGui.ImGui" && call.Name == "Begin"));
+        Assert.Equal(1, window.Count(call => call.Type == "Dalamud.Bindings.ImGui.ImGui" && call.Name == "End"));
+        // The picker's draw reads only through Start (before the window) and Apply (after it); the window itself is drawn by
+        // the view delegate between them (a call on a generic delegate, which this reader does not resolve), and Draw makes
+        // no other read. The order is also checked by StorageUiTests (no read while the window is drawn).
+        var pickerDraw = Plugin.Sequence(new MethodName(picker, "Draw"));
+        Assert.True(First(pickerDraw, picker, "Start") < First(pickerDraw, picker, "Apply"));
+        Assert.DoesNotContain(pickerDraw, call => call.Type == picker && call.Name is "Navigate" or "ShowDrives" ||
+            call.Type is "RSyncStageCraft.Ui.IStorageFolderSource");
+        // Opening only records the request: it reads nothing.
+        Assert.DoesNotContain(Plugin.Sequence(new MethodName(picker, "Open")), call => call.Type == picker && call.Name is "Start" or "Navigate" or "ShowDrives" ||
+            call.Type is "RSyncStageCraft.Ui.IStorageFolderSource");
 
         // The plugin's draw draws the picker last, after the windows and their observation; the claim takes every press while
         // it is open; the unload disposes it.
@@ -1553,7 +1575,7 @@ public sealed class ReleaseDebugSeparationTests
         Assert.True(First(sectionDraw, section, "DropPendingScan") < First(sectionDraw, section, "DrawLocation"));
 
         foreach (var text in new[] { "Root directory##storage-root", "Use folder##storage-use", "Open folder##storage-open", "Scan/Refresh##storage-refresh",
-                     "Restore default##storage-default", "Choose Storage Directory", "Advanced##storage-advanced", "Details##storage-compression",
+                     "Restore default##storage-default", "Choose Storage Directory###rsc-storage-folder", "Use this folder", "Advanced##storage-advanced", "Details##storage-compression",
                      "Use as a separate copy##storage-separate-copy", "Copy my saved looks here" })
             Assert.True(Plugin.UserStrings.Contains(text), text);
     }

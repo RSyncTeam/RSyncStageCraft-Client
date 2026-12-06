@@ -4,8 +4,9 @@ using RSyncStageCraft.Ui;
 namespace RSyncStageCraft.Tests;
 
 /// <summary>
-/// Storage UI r1 (Codex's transition brief): the folder picker's error
-/// boundary and lifetime with a fake dialog (no ImGui), the root directory
+/// Storage UI r1 and r2 (Codex's transition brief and its review of r1): RSC's
+/// folder picker with a fake file system and a scripted window (no ImGui):
+/// its reads outside the window, unreadable folders and its lifetime; the root directory
 /// draft and its per-frame check, "Restore default", the scan result that
 /// switches without a second question, and the saved-look use bound to the
 /// data root it was listed at.
@@ -14,198 +15,385 @@ public sealed class StorageUiTests
 {
     private const string Config = @"C:\Users\Owner\AppData\Roaming\XIVLauncher\pluginConfigs\RSyncStageCraft";
 
-    /// <summary>A recorded folder dialog: what Draw returns or throws, and the folder it gives.</summary>
-    private sealed class FakeDialog(string start) : IStorageFolderDialog
+    /// <summary>A recorded file system: listed folders, folders that throw when read, and the reads made.</summary>
+    private sealed class FakeFolders : IStorageFolderSource
     {
-        internal string Start { get; } = start;
-        internal int Draws { get; private set; }
-        internal int Hides { get; private set; }
-        internal Func<bool> OnDraw { get; set; } = () => false;
-        internal string? Folder { get; set; }
+        internal Dictionary<string, string[]> Listed { get; } = new(StringComparer.OrdinalIgnoreCase);
+        internal Dictionary<string, Exception> Throws { get; } = new(StringComparer.OrdinalIgnoreCase);
+        internal string[] DriveList { get; set; } = [@"C:\", @"D:\"];
+        internal Exception? DrivesThrow { get; set; }
+        internal List<string> Reads { get; } = [];
+        internal bool InsideView { get; set; }
+        internal int ReadsInsideView { get; private set; }
 
-        public bool Draw()
+        public bool Exists(string path) => Listed.ContainsKey(path) || Throws.ContainsKey(path);
+
+        public IReadOnlyList<string> Drives()
         {
-            Draws++;
-            return OnDraw();
+            Reads.Add("drives");
+            if (InsideView)
+                ReadsInsideView++;
+            return DrivesThrow is { } failed ? throw failed : DriveList;
         }
 
-        public string? Chosen() => Folder;
-
-        public void Hide() => Hides++;
-    }
-
-    private sealed class Dialogs
-    {
-        internal List<FakeDialog> Created { get; } = [];
-        internal Func<string, Exception?> Refuse { get; set; } = _ => null;
-
-        internal IStorageFolderDialog Create(string start)
+        public IReadOnlyList<string> Folders(string path, int maximum, out bool truncated)
         {
-            if (Refuse(start) is { } refusal)
-                throw refusal;
-            var dialog = new FakeDialog(start);
-            Created.Add(dialog);
-            return dialog;
+            Reads.Add(path);
+            if (InsideView)
+                ReadsInsideView++;
+            if (Throws.TryGetValue(path, out var failed))
+                throw failed;
+            truncated = Listed[path].Length > maximum;
+            return Listed[path].Take(maximum).ToArray();
         }
     }
 
-    private static StorageFolderPicker Picker(Dialogs dialogs, params string[] starts) => new(_ => starts, dialogs.Create);
+    /// <summary>A scripted window: the next actions it returns (None when empty), or an exception; it records each frame's state.</summary>
+    private sealed class FakeView(FakeFolders folders)
+    {
+        internal Queue<StoragePickerAction> Actions { get; } = new();
+        internal Exception? Throw { get; set; }
+        internal int Frames { get; private set; }
+        internal List<string?> Shown { get; } = [];
+
+        internal StoragePickerAction Draw(StorageFolderPicker picker)
+        {
+            Frames++;
+            Shown.Add(picker.Current);
+            folders.InsideView = true;
+            try
+            {
+                if (Throw is { } failed)
+                    throw failed;
+                return Actions.Count == 0 ? default : Actions.Dequeue();
+            }
+            finally
+            {
+                folders.InsideView = false;
+            }
+        }
+    }
+
+    private static (StorageFolderPicker Picker, FakeFolders Folders, FakeView View) NewPicker()
+    {
+        var folders = new FakeFolders();
+        folders.Listed[@"C:\"] = [@"C:\Games", @"C:\RSyncStageCraft"];
+        folders.Listed[@"C:\Games"] = [@"C:\Games\RSC"];
+        folders.Listed[@"C:\Games\RSC"] = [];
+        folders.Listed[@"C:\RSyncStageCraft"] = [];
+        folders.Throws[@"C:\Private"] = new UnauthorizedAccessException(@"Access to C:\Private is denied.");
+        var view = new FakeView(folders);
+        return (new StorageFolderPicker(folders, view.Draw), folders, view);
+    }
+
+    private static StoragePickerAction Act(StoragePickerActionKind kind, string? path = null) => new(kind, path);
 
     [Fact]
-    public void AnOpenThatFailsAtEveryStartFolderOpensNothingAndSaysWhyWithoutThePath()
+    public void OpeningReadsNothingAndTheFirstReadIsMadeAtThePickersDrawBeforeItsWindow()
     {
-        // An inaccessible start folder: the dialog's constructor lists it and throws; the click is caught whole.
-        var dialogs = new Dialogs { Refuse = start => new UnauthorizedAccessException("Access to " + start + " is denied.") };
-        using var picker = Picker(dialogs, @"D:\Private", @"C:\");
-        Assert.Equal(0, picker.Open(@"D:\Private\Looks"));
-        Assert.False(picker.IsOpen);
-        Assert.NotNull(picker.Error);
-        Assert.Contains(nameof(UnauthorizedAccessException), picker.Error, StringComparison.Ordinal);
-        Assert.DoesNotContain("Private", picker.Error, StringComparison.Ordinal);
-        Assert.False(picker.TryTake(0, out _));
-        picker.Draw();
-        Assert.Empty(dialogs.Created);
+        // Codex's review of r1, finding 1: no folder is read on the click (inside the main window), and no read is ever made
+        // while the picker's window is being drawn.
+        var (picker, folders, view) = NewPicker();
+        using (picker)
+        {
+            var opened = picker.Open(@"C:\Games\RSC\not-yet");
+            Assert.True(opened > 0);
+            Assert.Empty(folders.Reads);
+            picker.Draw();
+            Assert.Equal(new[] { @"C:\Games\RSC" }, folders.Reads);
+            Assert.Equal(@"C:\Games\RSC", Assert.Single(view.Shown));
+            Assert.Equal(0, folders.ReadsInsideView);
+        }
     }
 
     [Fact]
-    public void AnOpenFallsBackToTheNextStartFolder()
+    public void AnUnreadableStartFallsBackToTheDefaultsDriveThenTheDrives()
     {
-        var dialogs = new Dialogs { Refuse = start => start == @"D:\Private" ? new IOException() : null };
-        using var picker = Picker(dialogs, @"D:\Private", @"C:\");
-        Assert.Equal(1, picker.Open(@"D:\Private\Looks"));
-        Assert.True(picker.IsOpen);
-        Assert.Null(picker.Error);
-        Assert.Equal(@"C:\", Assert.Single(dialogs.Created).Start);
+        var (picker, folders, _) = NewPicker();
+        using (picker)
+        {
+            picker.Open(@"C:\Private\Looks");
+            picker.Draw();
+            Assert.Equal(new[] { @"C:\Private", @"C:\" }, folders.Reads);
+            Assert.Equal(@"C:\", picker.Current);
+            Assert.Null(picker.ListError);
+
+            folders.Throws[@"C:\"] = new IOException();
+            picker.Open(@"C:\Private\Looks");
+            picker.Draw();
+            Assert.Null(picker.Current);
+            Assert.Equal(new[] { @"C:\", @"D:\" }, picker.Entries);
+            Assert.True(picker.IsOpen);
+        }
     }
 
     [Fact]
-    public void AStartFolderListThatThrowsIsCaughtLikeAFailedOpen()
+    public void WhenNothingCanBeReadTheWindowStillOpensAndSaysWhyWithoutAPath()
     {
-        var dialogs = new Dialogs();
-        using var picker = new StorageFolderPicker(_ => throw new PathTooLongException(), dialogs.Create);
-        Assert.Equal(0, picker.Open("anything"));
-        Assert.False(picker.IsOpen);
-        Assert.Contains(nameof(PathTooLongException), picker.Error, StringComparison.Ordinal);
+        var (picker, folders, view) = NewPicker();
+        using (picker)
+        {
+            folders.Throws[@"C:\"] = new UnauthorizedAccessException(@"Access to C:\ is denied.");
+            folders.DrivesThrow = new IOException(@"D:\ is not ready.");
+            picker.Open(@"C:\Private\Looks");
+            picker.Draw();
+            Assert.True(picker.IsOpen);
+            Assert.Equal(1, view.Frames);
+            Assert.Empty(picker.Entries);
+            Assert.NotNull(picker.ListError);
+            Assert.Contains(nameof(IOException), picker.ListError, StringComparison.Ordinal);
+            Assert.DoesNotContain(@":\", picker.ListError, StringComparison.Ordinal);
+            // Cancel still closes it with no result.
+            picker.KeepOpen();
+            view.Actions.Enqueue(Act(StoragePickerActionKind.Cancel));
+            picker.Draw();
+            Assert.False(picker.IsOpen);
+        }
     }
 
     [Fact]
-    public void ADrawFailureDiscardsTheDialogOnceAndLeavesNoResult()
+    public void AnUnreadableFolderIsAVisibleLineAndTheListingShownBeforeStays()
     {
-        // A navigation into an inaccessible folder throws inside the dialog's draw: the dialog is hidden and dropped, never
-        // drawn again, and one line says so (the ImGui stack limitation is reported, not hidden: StorageFolderPicker).
-        var dialogs = new Dialogs();
-        using var picker = Picker(dialogs, @"C:\");
-        var opened = picker.Open(null);
-        var dialog = Assert.Single(dialogs.Created);
-        dialog.OnDraw = () => throw new UnauthorizedAccessException();
-        picker.Draw();
-        Assert.False(picker.IsOpen);
-        Assert.Equal(1, dialog.Hides);
-        Assert.Contains(nameof(UnauthorizedAccessException), picker.Error, StringComparison.Ordinal);
-        Assert.False(picker.TryTake(opened, out _));
-        picker.KeepOpen();
-        picker.Draw();
-        Assert.Equal(1, dialog.Draws);
+        // The case that broke Dalamud's dialog: entering an inaccessible folder. The read is made after the window has ended.
+        var (picker, folders, view) = NewPicker();
+        using (picker)
+        {
+            picker.Open(@"C:\");
+            picker.Draw();
+            picker.KeepOpen();
+            view.Actions.Enqueue(Act(StoragePickerActionKind.Enter, @"C:\Private"));
+            picker.Draw();
+            Assert.True(picker.IsOpen);
+            Assert.Equal(@"C:\", picker.Current);
+            Assert.Equal(new[] { @"C:\Games", @"C:\RSyncStageCraft" }, picker.Entries);
+            Assert.Contains(nameof(UnauthorizedAccessException), picker.ListError, StringComparison.Ordinal);
+            Assert.DoesNotContain("Private", picker.ListError, StringComparison.Ordinal);
+            // A folder deleted since it was listed is the same.
+            picker.KeepOpen();
+            view.Actions.Enqueue(Act(StoragePickerActionKind.Enter, @"C:\Gone"));
+            picker.Draw();
+            Assert.Equal(@"C:\", picker.Current);
+            Assert.Contains(nameof(DirectoryNotFoundException), picker.ListError, StringComparison.Ordinal);
+            // The next read that succeeds clears the line.
+            picker.KeepOpen();
+            view.Actions.Enqueue(Act(StoragePickerActionKind.Enter, @"C:\Games"));
+            picker.Draw();
+            Assert.Equal(@"C:\Games", picker.Current);
+            Assert.Null(picker.ListError);
+            Assert.Equal(0, folders.ReadsInsideView);
+        }
     }
 
     [Fact]
-    public void ACancelOrACloseEndsTheDialogWithNoResult()
+    public void UpDrivesRefreshAndSelectionMoveThroughTheCachedListing()
     {
-        var dialogs = new Dialogs();
-        using var picker = Picker(dialogs, @"C:\");
-        var opened = picker.Open(@"C:\RSyncStageCraft");
-        var dialog = Assert.Single(dialogs.Created);
-        dialog.OnDraw = () => true;
-        dialog.Folder = null;
-        picker.Draw();
-        Assert.False(picker.IsOpen);
-        Assert.False(picker.TryTake(opened, out _));
-        Assert.Null(picker.Error);
+        var (picker, folders, view) = NewPicker();
+        using (picker)
+        {
+            picker.Open(@"C:\Games\RSC");
+            picker.Draw();
+            void Frame(StoragePickerAction action)
+            {
+                picker.KeepOpen();
+                view.Actions.Enqueue(action);
+                picker.Draw();
+            }
+            Frame(Act(StoragePickerActionKind.Up));
+            Assert.Equal(@"C:\Games", picker.Current);
+            Frame(Act(StoragePickerActionKind.Up));
+            Assert.Equal(@"C:\", picker.Current);
+            Frame(Act(StoragePickerActionKind.Up));
+            Assert.Null(picker.Current);
+            Assert.Equal(new[] { @"C:\", @"D:\" }, picker.Entries);
+            Frame(Act(StoragePickerActionKind.Select, @"D:\"));
+            Assert.Equal(@"D:\", picker.Target);
+            Frame(Act(StoragePickerActionKind.Select, @"D:\"));
+            Assert.Null(picker.Selected);
+            Frame(Act(StoragePickerActionKind.Enter, @"C:\"));
+            var reads = folders.Reads.Count;
+            Frame(Act(StoragePickerActionKind.Refresh));
+            Assert.Equal(reads + 1, folders.Reads.Count);
+            Frame(Act(StoragePickerActionKind.Drives));
+            Assert.Null(picker.Current);
+            // A frame with no action reads nothing.
+            reads = folders.Reads.Count;
+            Frame(default);
+            Assert.Equal(reads, folders.Reads.Count);
+            Assert.Equal(0, folders.ReadsInsideView);
+        }
+    }
+
+    [Fact]
+    public void AnUnexpectedWindowFailureClosesThePickerWithOneLineAndNoResult()
+    {
+        // The window ends its own scopes in finally blocks (StorageFolderPickerView); the picker only has to be dropped.
+        var (picker, _, view) = NewPicker();
+        using (picker)
+        {
+            var opened = picker.Open(null);
+            view.Throw = new InvalidOperationException();
+            picker.Draw();
+            Assert.False(picker.IsOpen);
+            Assert.Contains(nameof(InvalidOperationException), picker.Error, StringComparison.Ordinal);
+            Assert.False(picker.TryTake(opened, out _));
+            view.Throw = null;
+            picker.KeepOpen();
+            picker.Draw();
+            Assert.Equal(1, view.Frames);
+        }
+    }
+
+    [Fact]
+    public void ACancelOrTheCloseButtonEndsThePickerWithNoResult()
+    {
+        var (picker, _, view) = NewPicker();
+        using (picker)
+        {
+            var opened = picker.Open(@"C:\");
+            view.Actions.Enqueue(Act(StoragePickerActionKind.Select, @"C:\Games"));
+            picker.Draw();
+            picker.KeepOpen();
+            view.Actions.Enqueue(Act(StoragePickerActionKind.Cancel));
+            picker.Draw();
+            Assert.False(picker.IsOpen);
+            Assert.False(picker.TryTake(opened, out _));
+            Assert.Null(picker.Error);
+        }
     }
 
     [Fact]
     public void AChosenFolderIsTakenOnceAndOnlyByTheOpenThatAskedForIt()
     {
-        var dialogs = new Dialogs();
-        using var picker = Picker(dialogs, @"C:\");
-        var opened = picker.Open(null);
-        var dialog = Assert.Single(dialogs.Created);
-        // Still browsing: nothing yet.
-        picker.Draw();
-        Assert.True(picker.IsOpen);
-        Assert.False(picker.TryTake(opened, out _));
-        picker.KeepOpen();
-        dialog.OnDraw = () => true;
-        dialog.Folder = @"D:\Looks";
-        picker.Draw();
-        Assert.False(picker.IsOpen);
-        Assert.False(picker.TryTake(opened + 1, out _));
-        Assert.True(picker.TryTake(opened, out var folder));
-        Assert.Equal(@"D:\Looks", folder);
-        Assert.False(picker.TryTake(opened, out _));
+        var (picker, _, view) = NewPicker();
+        using (picker)
+        {
+            var opened = picker.Open(@"C:\");
+            picker.Draw();
+            Assert.False(picker.TryTake(opened, out _));
+            picker.KeepOpen();
+            view.Actions.Enqueue(Act(StoragePickerActionKind.Select, @"C:\Games"));
+            picker.Draw();
+            picker.KeepOpen();
+            view.Actions.Enqueue(Act(StoragePickerActionKind.Choose));
+            picker.Draw();
+            Assert.False(picker.IsOpen);
+            Assert.False(picker.TryTake(opened + 1, out _));
+            Assert.True(picker.TryTake(opened, out var folder));
+            Assert.Equal(@"C:\Games", folder);
+            Assert.False(picker.TryTake(opened, out _));
+        }
+    }
+
+    [Fact]
+    public void UseThisFolderWithNothingSelectedChoosesTheShownFolderAndInTheDrivesNeedsASelection()
+    {
+        var (picker, _, view) = NewPicker();
+        using (picker)
+        {
+            var opened = picker.Open(@"C:\Games");
+            view.Actions.Enqueue(Act(StoragePickerActionKind.Choose));
+            picker.Draw();
+            Assert.True(picker.TryTake(opened, out var folder));
+            Assert.Equal(@"C:\Games", folder);
+
+            var again = picker.Open(null);
+            picker.Draw();
+            picker.KeepOpen();
+            view.Actions.Enqueue(Act(StoragePickerActionKind.Drives));
+            picker.Draw();
+            picker.KeepOpen();
+            view.Actions.Enqueue(Act(StoragePickerActionKind.Choose));
+            picker.Draw();
+            Assert.True(picker.IsOpen);
+            Assert.NotNull(picker.ListError);
+            Assert.False(picker.TryTake(again, out _));
+        }
     }
 
     [Fact]
     public void ThePickerClosesWhenItsSectionWasNotDrawnInTheFrame()
     {
         // Another tab, the Storage header collapsed, or the main window closed: no KeepOpen in the frame.
-        var dialogs = new Dialogs();
-        using var picker = Picker(dialogs, @"C:\");
-        picker.Open(null);
-        var dialog = Assert.Single(dialogs.Created);
-        picker.Draw();
-        Assert.Equal(1, dialog.Draws);
-        picker.Draw();
-        Assert.False(picker.IsOpen);
-        Assert.Equal(1, dialog.Draws);
-        Assert.Equal(1, dialog.Hides);
+        var (picker, _, view) = NewPicker();
+        using (picker)
+        {
+            picker.Open(null);
+            picker.Draw();
+            Assert.Equal(1, view.Frames);
+            picker.Draw();
+            Assert.False(picker.IsOpen);
+            Assert.Equal(1, view.Frames);
+        }
+    }
+
+    [Fact]
+    public void AChosenFolderNotTakenBeforeItsSectionClosesIsDropped()
+    {
+        // Codex's review of r1, finding 2: choose, then the section is not drawn in the next frame (Settings closed), then the
+        // section is shown again: the old folder is never taken.
+        var (picker, _, view) = NewPicker();
+        using (picker)
+        {
+            var opened = picker.Open(@"C:\Games");
+            view.Actions.Enqueue(Act(StoragePickerActionKind.Choose));
+            picker.Draw();
+            Assert.False(picker.IsOpen);
+            // The next frame: the section was not drawn, so nothing took the result.
+            picker.Draw();
+            // Later the section is drawn again with the same generation remembered.
+            Assert.False(picker.TryTake(opened, out _));
+        }
+    }
+
+    [Fact]
+    public void AChosenFolderIsTakenInTheNextFrameItsSectionIsDrawn()
+    {
+        // The ordinary order (PluginUi): frame N draws the section, then the picker (choose); frame N+1 draws the section,
+        // which takes the folder before the picker's draw.
+        var (picker, _, view) = NewPicker();
+        using (picker)
+        {
+            var opened = picker.Open(@"C:\Games");
+            view.Actions.Enqueue(Act(StoragePickerActionKind.Choose));
+            picker.Draw();
+            Assert.True(picker.TryTake(opened, out var folder));
+            Assert.Equal(@"C:\Games", folder);
+            picker.Draw();
+        }
     }
 
     [Fact]
     public void ALateResultOfAnEarlierOpenIsDroppedByTheNextOpen()
     {
-        var dialogs = new Dialogs();
-        using var picker = Picker(dialogs, @"C:\");
-        var first = picker.Open(null);
-        dialogs.Created[0].OnDraw = () => true;
-        dialogs.Created[0].Folder = @"D:\Earlier";
-        picker.Draw();
-        var second = picker.Open(null);
-        Assert.NotEqual(first, second);
-        Assert.False(picker.TryTake(first, out _));
-        Assert.False(picker.TryTake(second, out _));
-    }
-
-    [Fact]
-    public void ReopeningClosesTheOpenDialogFirst()
-    {
-        var dialogs = new Dialogs();
-        using var picker = Picker(dialogs, @"C:\");
-        picker.Open(null);
-        picker.Open(null);
-        Assert.Equal(2, dialogs.Created.Count);
-        Assert.Equal(1, dialogs.Created[0].Hides);
-        picker.Draw();
-        Assert.Equal(0, dialogs.Created[0].Draws);
-        Assert.Equal(1, dialogs.Created[1].Draws);
+        var (picker, _, view) = NewPicker();
+        using (picker)
+        {
+            var first = picker.Open(@"C:\Games");
+            view.Actions.Enqueue(Act(StoragePickerActionKind.Choose));
+            picker.Draw();
+            var second = picker.Open(null);
+            Assert.NotEqual(first, second);
+            Assert.False(picker.TryTake(first, out _));
+            Assert.False(picker.TryTake(second, out _));
+        }
     }
 
     [Fact]
     public void AnUnloadClosesThePickerDropsItsResultAndRefusesAnotherOpen()
     {
-        var dialogs = new Dialogs();
-        var picker = Picker(dialogs, @"C:\");
-        var opened = picker.Open(null);
-        dialogs.Created[0].OnDraw = () => true;
-        dialogs.Created[0].Folder = @"D:\Looks";
+        var (picker, folders, view) = NewPicker();
+        var opened = picker.Open(@"C:\Games");
+        view.Actions.Enqueue(Act(StoragePickerActionKind.Choose));
+        picker.Draw();
         picker.Dispose();
         Assert.False(picker.IsOpen);
-        Assert.Equal(1, dialogs.Created[0].Hides);
-        picker.Draw();
-        Assert.Equal(0, dialogs.Created[0].Draws);
         Assert.False(picker.TryTake(opened, out _));
         Assert.Equal(0, picker.Open(null));
-        Assert.Single(dialogs.Created);
+        var reads = folders.Reads.Count;
+        picker.KeepOpen();
+        picker.Draw();
+        Assert.Equal(reads, folders.Reads.Count);
+        Assert.Equal(1, view.Frames);
     }
 
     [Theory]
@@ -219,18 +407,33 @@ public sealed class StorageUiTests
     [Fact]
     public void ThePickerStartsAtTheDraftsNearestExistingFolderThenTheDefaultsDrive()
     {
-        var existing = Directory.CreateTempSubdirectory("rsc-storage-ui-").FullName;
+        var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { @"D:\Games" };
+        Assert.Equal(new[] { @"D:\Games", @"C:\" }, StorageFolderPicker.StartFolders(@"D:\Games\not-yet\deeper", existing.Contains).ToArray());
+        // An invalid draft starts at the default's drive only.
+        Assert.Equal(new[] { @"C:\" }, StorageFolderPicker.StartFolders("not a full path", existing.Contains).ToArray());
+        Assert.Equal(new[] { @"C:\" }, StorageFolderPicker.StartFolders(null, existing.Contains).ToArray());
+    }
+
+    [Fact]
+    public void TheRealSourceListsAFoldersSubfoldersSortedAndCapped()
+    {
+        var root = Directory.CreateTempSubdirectory("rsc-storage-ui-").FullName;
         try
         {
-            var starts = StorageFolderPicker.StartFolders(Path.Combine(existing, "not-yet", "deeper")).ToArray();
-            Assert.Equal(new[] { StorageLayout.Normalize(existing), @"C:\" }, starts);
-            // An invalid draft starts at the default's drive only.
-            Assert.Equal(new[] { @"C:\" }, StorageFolderPicker.StartFolders("not a full path").ToArray());
-            Assert.Equal(new[] { @"C:\" }, StorageFolderPicker.StartFolders(null).ToArray());
+            foreach (var name in new[] { "b", "A", "c" })
+                Directory.CreateDirectory(Path.Combine(root, name));
+            File.WriteAllText(Path.Combine(root, "not-a-folder.txt"), string.Empty);
+            var source = new StorageFolderSource();
+            Assert.True(source.Exists(root));
+            Assert.Equal(new[] { "A", "b", "c" }, source.Folders(root, 10, out var truncated).Select(Path.GetFileName).ToArray());
+            Assert.False(truncated);
+            Assert.Equal(2, source.Folders(root, 2, out truncated).Count);
+            Assert.True(truncated);
+            Assert.Throws<DirectoryNotFoundException>(() => source.Folders(Path.Combine(root, "missing"), 10, out _));
         }
         finally
         {
-            Directory.Delete(existing);
+            Directory.Delete(root, recursive: true);
         }
     }
 
@@ -330,6 +533,15 @@ public sealed class StorageUiTests
         Assert.False(StorageRootDraft.SwitchesWithoutAsking(Scan() with { RecordedMode = StorageRootMode.HandsOff }, now));
         Assert.False(StorageRootDraft.SwitchesWithoutAsking(Scan() with { LinkEntries = 1 }, now));
         Assert.False(StorageRootDraft.SwitchesWithoutAsking(Scan() with { ForeignFiles = 1 }, now));
+        // Codex's review of r1, finding 3: a managed root over its limit is trimmed right after the switch, so it asks; so do
+        // saved looks with missing or unreadable files. A healthy existing catalogue alone asks nothing more.
+        Assert.False(StorageRootDraft.SwitchesWithoutAsking(Scan() with { CacheBytes = 2048, CacheLimitBytes = 1024 }, now));
+        Assert.False(StorageRootDraft.SwitchesWithoutAsking(Scan() with { CacheBytes = 1024, LeftoverTemporaryBytes = 1, CacheLimitBytes = 1024 }, now));
+        Assert.Equal(atOnce, StorageRootDraft.SwitchesWithoutAsking(Scan() with { CacheBytes = 1024, CacheLimitBytes = 1024 }, now));
+        Assert.False(StorageRootDraft.SwitchesWithoutAsking(Scan() with { LooksWithMissingFiles = 1 }, now));
+        Assert.False(StorageRootDraft.SwitchesWithoutAsking(Scan() with { UnreadableLooks = 1 }, now));
+        Assert.Equal(atOnce, StorageRootDraft.SwitchesWithoutAsking(
+            Scan() with { CatalogueId = "catalogue-a", SavedLooks = 4, UsableLooks = 4, CacheEntries = 2, CacheBytes = 10, CacheLimitBytes = 1024 }, now));
         // Finding 2: a scan older than 2 minutes is never used for a switch without a question.
         Assert.Equal(atOnce, StorageRootDraft.SwitchesWithoutAsking(Scan(), now + StorageRootDraft.ScanAge));
         Assert.False(StorageRootDraft.SwitchesWithoutAsking(Scan(), now + StorageRootDraft.ScanAge + TimeSpan.FromSeconds(1)));
@@ -345,6 +557,23 @@ public sealed class StorageUiTests
         // Review of 4fdba9d, finding 2: another tab, the Storage header collapsed or the main window closed drops the result,
         // so opening Settings later never starts a switch.
         Assert.Equal(missed, StorageRootDraft.MissedFrames(lastDrawn, frame));
+
+    [Fact]
+    public void TheSwitchLineNeverClaimsNothingWasDeleted()
+    {
+        // Codex's review of r1, finding 3: a managed root's own clean-up may remove files after the switch.
+        var managed = StorageRootDraft.Switched(@"D:\RSC", handsOff: false);
+        var handsOff = StorageRootDraft.Switched(@"D:\RSC", handsOff: true);
+        foreach (var line in new[] { managed, handsOff })
+        {
+            Assert.DoesNotContain("deleted.", line, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("or deleted", line, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("Nothing was moved or copied", line, StringComparison.Ordinal);
+        }
+        Assert.Contains("within their limit", managed, StringComparison.Ordinal);
+        Assert.Contains("hands-off", handsOff, StringComparison.Ordinal);
+        Assert.Contains("removes unused downloads above the limit", StorageRootDraft.TrimWarning, StringComparison.Ordinal);
+    }
 
     [Fact]
     public void TheSavedLookUseIsShownOnlyAtTheRootCatalogueAndGenerationItWasListedAt()
