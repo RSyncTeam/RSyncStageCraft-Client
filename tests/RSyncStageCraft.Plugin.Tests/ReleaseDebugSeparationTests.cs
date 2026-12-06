@@ -314,6 +314,25 @@ public sealed class ReleaseDebugSeparationTests
 
     private const string RedrawButtonLabel = "Redraw my character";
 
+    private const string TextureConverterType = "RSyncStageCraft.Adapters.PenumbraTextureConverter";
+
+    [Fact]
+    public void OnlyTheTextureConverterCallsPenumbrasConversion()
+    {
+        // BC7 brief r4, both builds: Penumbra's ConvertTextureFile is referenced only by its adapter, the data variant
+        // (ConvertTextureData) by nothing, and the adapter is composed once, by the catalogue run's constructor.
+        const string subscriber = "Penumbra.Api.IpcSubscribers.ConvertTextureFile";
+        Assert.Contains(subscriber, Plugin.ReferencedTypeNames);
+        Assert.DoesNotContain("Penumbra.Api.IpcSubscribers.ConvertTextureData", Plugin.ReferencedTypeNames);
+        var callers = Plugin.ReferenceCallers(target => target.Type == subscriber).ToArray();
+        Assert.NotEmpty(callers);
+        Assert.All(callers, caller => Assert.True(caller.Type == TextureConverterType ||
+            caller.Type.StartsWith(TextureConverterType + "+", StringComparison.Ordinal), caller.ToString()));
+        Assert.Equal(new[] { new MethodName(Hv5RunType, ".ctor") },
+            Plugin.Callers(target => target.Type == TextureConverterType && target.Name == ".ctor").Distinct().ToArray());
+        Assert.DoesNotContain(Plugin.UserStrings, value => value.StartsWith("Penumbra.ConvertTexture", StringComparison.Ordinal));
+    }
+
     [Fact]
     public void EveryPenumbraSubscriberReferencedIsOnTheAllowlist()
     {
@@ -328,6 +347,9 @@ public sealed class ReleaseDebugSeparationTests
             "GetMetaManipulations", "GetCollectionForObject", "GetCutsceneParentIndex", "SetCutsceneParentIndex",
             // Candidate S: Redraw my character only (kept to its adapter by OnlyRedrawMyCharacterCallsPenumbrasObjectRedrawOnceFromItsAdapter).
             "RedrawObject",
+            // BC7 brief r4 (owner approval 2026-12-06): the one reviewed addition, texture conversion into RSC's own workspace
+            // (kept to its adapter by OnlyTheTextureConverterCallsPenumbrasConversion).
+            "ConvertTextureFile",
         };
         // The human stage's writes (kept to its adapter by NoBuildReferencesAPenumbraWrite).
         allowed.UnionWith(Hv2PenumbraWrites);
@@ -614,6 +636,8 @@ public sealed class ReleaseDebugSeparationTests
             // Candidate S: Redraw my character, the run's one write to the game, through Penumbra.
             new(PlayerRedrawType, ".ctor"),
             new(PlayerRedrawType, "Redraw"),
+            // BC7 brief r4: the run composes the texture converter; its calls are made by the Client's conversion, through its port.
+            new(TextureConverterType, ".ctor"),
             // S2: the reviewed retention cleanup wiring. The run reads only the plugin's journal-cleanup property
             // (handed to the journal's load-time check); no other StorageNative member is allowed.
             new("RSyncStageCraft.Adapters.StorageNative", "get_JournalCleanup"),

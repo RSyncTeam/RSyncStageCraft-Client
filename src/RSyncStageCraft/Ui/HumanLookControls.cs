@@ -61,6 +61,8 @@ internal sealed class HumanLookControls
     private string? saveNotice;
     private string? lastSave;
     private bool closeSavePopup;
+    // BC7 brief r4: the Save popup's option, for the next save only (cleared each time the popup opens; never remembered).
+    private bool saveBc7;
     // Candidate S: the rename box's text while renaming, and the short id of the saved look whose delete is armed.
     private string? renameText;
     private string? deleteArmed;
@@ -110,6 +112,14 @@ internal sealed class HumanLookControls
     internal const string OpenSaveNote = "Opens the Save popup: choose a label, then press Save as human look.";
     internal const string SavePopup = "Save a look##human-save";
     internal const string SavingNote = "Saving... The result appears here. Close waits for it.";
+    internal const string Bc7Label = "Convert textures to BC7 (lossy, smaller)";
+    internal const string Bc7Note =
+        "For this save only. Gear and accessory colour textures (_base and _d) that are uncompressed are converted to BC7 by Penumbra, " +
+        "into RSC's own folder. Penumbra's mod files are never changed: save again without this option to keep the original look. " +
+        "BC7 is lossy, so the converted look can differ visibly, and an upload shares the converted files. Textures that are already " +
+        "compressed, or used for anything else, are kept as they are. If a conversion cannot run or fails, the save is refused.";
+    internal const string Bc7CancelNote =
+        "Stops before the next texture and refuses the save. A conversion Penumbra is already running is not interrupted, and its result is not used.";
     internal const string RenameNote =
         "Changes this saved look's name on this PC only. Its published copy in My appearances and any placed actor are not changed.";
     internal const string DeleteNote =
@@ -204,6 +214,7 @@ internal sealed class HumanLookControls
             {
                 saveRefusal = null;
                 saveNotice = null;
+                saveBc7 = false;
                 ImGui.OpenPopup(SavePopup);
             }
         }
@@ -245,6 +256,10 @@ internal sealed class HumanLookControls
                     // Candidate S: no Customize+ choice; the step reads the current profile and stores it when there is one.
                     // The marker follows the label box, not a wrapped refusal, so it is never pushed past the fixed width.
                     Info((SaveReadsHeading, SaveReads), (SaveProfileHeading, SaveProfile), (SaveLimitsHeading, SaveLimits));
+                    // BC7 brief r4: off by default, for this save only; the lossy warning is on the info marker.
+                    using (ImRaii.Disabled(saveTicket != 0))
+                        ImGui.Checkbox(Bc7Label + "##save-bc7", ref saveBc7);
+                    Info(Bc7Note);
                     // U-T1-1: why the last save was not written, directly below the label box, in short form.
                     if (saveRefusal is { } refusal)
                     {
@@ -266,7 +281,8 @@ internal sealed class HumanLookControls
                             saveNotice = null;
                             revealId = null;
                             saveTicket = run.Debug.NextSaveTicket();
-                            run.RequestStep(HumanCatalogueCaptureCommand.Capture + lookLabel + HumanCatalogueCaptureCommand.CurrentProfile, saveTicket);
+                            run.RequestStep(HumanCatalogueCaptureCommand.Capture + lookLabel + (saveBc7 ? HumanCatalogueCaptureCommand.Bc7 : string.Empty) +
+                                HumanCatalogueCaptureCommand.CurrentProfile, saveTicket);
                         }
                     }
                     // Candidate S r4: the hover names why Save is disabled, or what happens after saving.
@@ -278,9 +294,20 @@ internal sealed class HumanLookControls
                             ImGui.CloseCurrentPopup();
                     }
                     ItemTooltip(saveTicket != 0 ? SavingNote : "Closes this popup without saving.");
+                    // BC7: Cancel, only while a BC7 save can still stop before its next texture.
+                    if (saveTicket != 0 && run.CanCancelBc7)
+                    {
+                        ImGui.SameLine();
+                        if (ImGui.Button("Cancel##save-bc7"))
+                            run.CancelBc7();
+                        ItemTooltip(Bc7CancelNote);
+                    }
                     ImGui.PushTextWrapPos(0f);
                     if (saveTicket != 0)
                         ImGui.TextColored(Waiting, SavingNote);
+                    // BC7: the current texture and the completed and total counts; no percentage and no estimate.
+                    if (saveTicket != 0 && run.Bc7Progress is { } progress)
+                        ImGui.TextColored(Waiting, $"Converting textures: {progress.Completed} of {progress.Total} done (now {progress.CurrentFile}).");
                     if (saveNotice is { } notice)
                         ImGui.TextColored(Waiting, notice);
                     ImGui.PopTextWrapPos();

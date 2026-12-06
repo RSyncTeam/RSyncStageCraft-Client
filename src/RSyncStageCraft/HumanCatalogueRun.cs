@@ -87,6 +87,11 @@ internal sealed class HumanCatalogueRun
     private readonly HumanActorCustomizePlusIpc customizePlus;
     // Candidate S: Redraw my character only.
     private readonly PlayerRedrawIpc redraw;
+    // BC7 brief r4: the one texture conversion call, used only by a save with the option.
+    private readonly PenumbraTextureConverter textureConverter;
+    // BC7: the running BC7 save's own cancellation (the Save popup's Cancel), and its progress for the popup.
+    private CancellationTokenSource? bc7Cancel;
+    private HumanBc7Progress? bc7Progress;
     // Coexistence (HV-6 only): the creature host's current places, counted as that host admits against them (owned plus unresolved).
     private readonly Func<int> creaturePlaces;
     private readonly HumanSharedActorRun? shared;
@@ -168,6 +173,7 @@ internal sealed class HumanCatalogueRun
         // HV-5 M3: the capture's Customize+ reads only (the gate, the active profile and its content, the fingerprint); the generation is unused here.
         customizePlus = new HumanActorCustomizePlusIpc(pluginInterface, () => 0);
         redraw = new PlayerRedrawIpc(pluginInterface);
+        textureConverter = new PenumbraTextureConverter(pluginInterface, framework);
         if (sharedServices is not null)
         {
             // HV-6's holds keep their own journal beside the catalogue; one kept by an earlier load of this process refuses HV-6's drawing too.
@@ -233,7 +239,7 @@ internal sealed class HumanCatalogueRun
 
     /// <summary>A capture, rename or delete of a saved look: the steps that share the local saved-look gate with the probe.</summary>
     private static bool IsLocalLookWork(string step) =>
-        HumanCatalogueCaptureCommand.TryParse(step, out _, out HumanCatalogueProfileMode _) ||
+        HumanCatalogueCaptureCommand.TryParse(step, out _, out HumanCatalogueProfileMode _, out _) ||
         HumanCatalogueManageCommand.TryParseRename(step, out _, out _) || HumanCatalogueManageCommand.TryParseDelete(step, out _, out _);
 #endif
 
@@ -341,7 +347,7 @@ internal sealed class HumanCatalogueRun
             Refused($"RSC HV-5 refused: {journalRefusal}.");
             return;
         }
-        if (HumanCatalogueCaptureCommand.TryParse(chosen, out _, out HumanCatalogueProfileMode _) && (shared?.Busy == true
+        if (HumanCatalogueCaptureCommand.TryParse(chosen, out _, out HumanCatalogueProfileMode _, out _) && (shared?.Busy == true
 #if RSC_DEVELOPMENT
             || probe?.Busy == true
 #endif
@@ -482,6 +488,7 @@ internal sealed class HumanCatalogueRun
         Task? task;
         lock (gate)
             task = running;
+        CancelBc7();
         if (task is not null && !framework.IsInFrameworkUpdateThread)
         {
             try
@@ -495,6 +502,11 @@ internal sealed class HumanCatalogueRun
                 // Cancelled or failed: reported by the step itself where it could be.
             }
         }
+        // BC7 brief r4, unload: a lease still held (a Penumbra conversion still running, or a save still reading) is detached:
+        // its lock and root hold stay open until the game exits, nothing is imported late, and BC7 is refused in this game
+        // process until it restarts. Nothing is detached when no lease is held.
+        if (!HumanBc7Gate.DetachAtUnload())
+            log("RSC HV-5 unload: a texture conversion's files could not be kept protected until the game exits; restart the game before saving with BC7.");
     }
 
     /// <summary>
@@ -513,7 +525,7 @@ internal sealed class HumanCatalogueRun
         var ticket = 0L;
         if (text is "list")
             step = text;
-        else if (HumanCatalogueCaptureCommand.TryParse(text, out _, out HumanCatalogueProfileMode _))
+        else if (HumanCatalogueCaptureCommand.TryParse(text, out _, out HumanCatalogueProfileMode _, out _))
         {
             step = text;
             ticket = saveTicket;
@@ -655,9 +667,28 @@ internal sealed class HumanCatalogueRun
         string ended;
         try
         {
-            HumanCatalogueCaptureCommand.TryParse(step, out var label, out HumanCatalogueProfileMode mode);
-            var result = await HumanCatalogueCapture.CaptureAsync(label, Store(), token => ReadAsync(mode, token), () => DateTimeOffset.UtcNow,
-                cancellationToken, mode == HumanCatalogueProfileMode.Required, mode == HumanCatalogueProfileMode.Current).ConfigureAwait(false);
+            HumanCatalogueCaptureCommand.TryParse(step, out var label, out HumanCatalogueProfileMode mode, out var bc7);
+            // BC7 brief r4: the option, for this save only; its Cancel stops before the next file and never imports a late result.
+            using var cancel = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            HumanBc7Context? conversion = null;
+            if (bc7 && sessions.Current is { } session)
+            {
+                Volatile.Write(ref bc7Cancel, cancel);
+                conversion = new HumanBc7Context(textureConverter, session, session.CatalogueRoot, session.Commit.CatalogueId, CurrentProcess(),
+                    HumanCatalogueHoldSet.DetachHandle, new Progress<HumanBc7Progress>(progress => Volatile.Write(ref bc7Progress, progress)),
+                    FreeBytes: FreeBytes);
+            }
+            HumanCatalogueCaptureResult result;
+            try
+            {
+                result = await HumanCatalogueCapture.CaptureAsync(label, Store(), token => ReadAsync(mode, token), () => DateTimeOffset.UtcNow,
+                    cancel.Token, mode == HumanCatalogueProfileMode.Required, mode == HumanCatalogueProfileMode.Current, conversion).ConfigureAwait(false);
+            }
+            finally
+            {
+                Volatile.Write(ref bc7Cancel, null);
+                Volatile.Write(ref bc7Progress, null);
+            }
             if (result.Entry is not { } entry)
             {
                 ended = $"{AppearanceSaveOutcome.CaptureRefusedPrefix}{result.Refusal}. No entry was written.";
@@ -683,6 +714,41 @@ internal sealed class HumanCatalogueRun
         }
         Say(ended);
         Debug.SaveEnded(ticket, false, null, ended);
+    }
+
+    /// <summary>BC7: the running BC7 save's progress (the current file, and completed of total); null when none runs.</summary>
+    internal HumanBc7Progress? Bc7Progress => Volatile.Read(ref bc7Progress);
+
+    /// <summary>True while a BC7 save can still be cancelled.</summary>
+    internal bool CanCancelBc7 => Volatile.Read(ref bc7Cancel) is not null;
+
+    /// <summary>
+    /// BC7: the Save popup's Cancel. The save stops before the next file and
+    /// is refused; a conversion already running is not interrupted, and its
+    /// result is never imported.
+    /// </summary>
+    internal void CancelBc7()
+    {
+        try
+        {
+            Volatile.Read(ref bc7Cancel)?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    /// <summary>The free bytes on <paramref name="folder"/>'s volume; null when unknown.</summary>
+    private static long? FreeBytes(string folder)
+    {
+        try
+        {
+            return Path.GetPathRoot(Path.GetFullPath(folder)) is { Length: > 0 } root ? new DriveInfo(root).AvailableFreeSpace : null;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return null;
+        }
     }
 
     /// <summary>
