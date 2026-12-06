@@ -37,6 +37,7 @@ public sealed class HumanBc7Lease
     private bool claimed;
     private bool finished;
     private bool detached;
+    private bool nativeStopped;
 
     /// <param name="lockHold">The lease lock, created new and shared, with its ownership record written.</param>
     /// <param name="sessionUse">The lease's own use of the captured session (null only in tests that run without one).</param>
@@ -111,7 +112,7 @@ public sealed class HumanBc7Lease
     {
         lock (gate)
         {
-            if (claimed || detached || holders == 0)
+            if (claimed || detached || nativeStopped || holders == 0)
                 return null;
             holders++;
         }
@@ -143,6 +144,27 @@ public sealed class HumanBc7Lease
         if (sessionUse?.Session.TakeRootHold() is { } root)
             kept &= Keep(FileStorageLocks.StreamOf(root));
         return kept ? HumanBc7DetachResult.Detached : HumanBc7DetachResult.DetachedNotKept;
+    }
+
+    /// <summary>
+    /// Codex's review of 08d2832: a lease attached after unload began. No native writer may start (the save refuses
+    /// before invoking Penumbra), and the lease settles normally when the consumer releases, under the root protection
+    /// that unload keeps for the reservation.
+    /// </summary>
+    internal void StopNative()
+    {
+        lock (gate)
+            nativeStopped = true;
+    }
+
+    /// <summary>True once <see cref="StopNative"/> ran: the save must not copy or convert another file.</summary>
+    internal bool NativeStopped
+    {
+        get
+        {
+            lock (gate)
+                return nativeStopped;
+        }
     }
 
     private bool Keep(FileStream? stream)
@@ -260,6 +282,7 @@ public static class HumanBc7Gate
     private static bool reserved;
     private static bool closed;
     private static Task? keeper;
+    private static TaskCompletionSource? reservation;
 
     /// <summary>True when this game process detached a BC7 lease at an earlier (or this) unload: BC7 waits for a game restart.</summary>
     public static bool DetachedInThisProcess => AppDomain.CurrentDomain.GetData(DetachedKey) is true;
@@ -272,38 +295,58 @@ public static class HumanBc7Gate
             if (reserved || closed)
                 return false;
             reserved = true;
+            // Codex's review of 08d2832: the reservation itself is protected from here, before any folder work, until its
+            // lease takes over (Attach) or the save ends without one (Free). Unload waits for it through UnloadKeeper.
+            reservation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             return true;
         }
     }
 
     /// <summary>
-    /// The reservation's lease, once created. After unload has closed the gate
-    /// (a save reserved before unload and still creating its lease), the lease
-    /// is detached at once: it is never settled, closed or imported after unload.
+    /// The reservation's lease, once created: protection passes from the
+    /// reservation to the lease. After unload has closed the gate (a save
+    /// reserved before unload and still creating its lease, while unload's
+    /// keeper waits for the reservation), no native writer may start, and the
+    /// reservation ends only when the lease has settled: its workspace is
+    /// cleaned up under the root that unload keeps until then.
     /// </summary>
     internal static void Attach(HumanBc7Lease lease)
     {
         ArgumentNullException.ThrowIfNull(lease);
         bool late;
+        TaskCompletionSource? reserving;
         lock (Gate)
         {
             active = lease;
             late = closed;
+            reserving = reservation;
         }
-        if (late)
-            DetachLease(lease);
+        if (!late)
+        {
+            reserving?.TrySetResult();
+            return;
+        }
+        lease.StopNative();
+        _ = lease.Settlement.ContinueWith(static (_, state) => ((TaskCompletionSource?)state)?.TrySetResult(), reserving,
+            CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
     /// <summary>Ends the reservation: when the lease is settled, or when a save ends before creating one.</summary>
     internal static void Free(HumanBc7Lease? lease)
     {
+        TaskCompletionSource? reserving = null;
         lock (Gate)
         {
             if (lease is not null && !ReferenceEquals(active, lease))
                 return;
             active = null;
             reserved = false;
+            // A save that ends before creating a lease ends its reservation's protection here (a lease's ends at Attach,
+            // or, when attached after unload, when it has settled).
+            if (lease is null)
+                reserving = reservation;
         }
+        reserving?.TrySetResult();
     }
 
     /// <summary>
@@ -320,6 +363,13 @@ public static class HumanBc7Gate
         {
             closed = true;
             lease = active;
+            // Codex's review of 08d2832: a reservation with no lease yet (sweeping, or creating its workspace) is work in
+            // progress, not nothing: unload keeps the storage holds until it has handed over to a settled lease or ended.
+            if (lease is null && reservation is { Task.IsCompleted: false } reserving)
+            {
+                keeper = reserving.Task;
+                return HumanBc7DetachResult.Reserving;
+            }
         }
         if (lease is null)
             return HumanBc7DetachResult.Settled;
@@ -363,6 +413,7 @@ public static class HumanBc7Gate
             reserved = false;
             closed = false;
             keeper = null;
+            reservation = null;
         }
         AppDomain.CurrentDomain.SetData(DetachedKey, null);
     }
@@ -382,6 +433,25 @@ public enum HumanBc7DetachResult
 
     /// <summary>Nothing to do: no lease, or it has settled.</summary>
     Settled,
+
+    /// <summary>
+    /// A reservation had no lease yet (sweeping or creating its workspace): nothing was detached; the storage holds wait
+    /// for it to end, or, if its lease is attached after unload, for that lease to settle (no conversion starts).
+    /// </summary>
+    Reserving,
+}
+
+/// <summary>Test seam: the points of a reservation's construction a test may pause at.</summary>
+public enum HumanBc7ConstructionStep
+{
+    /// <summary>Right after the reservation, before any folder work (convert/, the sweep).</summary>
+    Reserved,
+
+    /// <summary>In the lease's creation: the lock and the session use taken, before the workspace folder and owner.json.</summary>
+    WorkspaceCreating,
+
+    /// <summary>The lease created (its workspace published), before it is attached.</summary>
+    BeforeAttach,
 }
 
 /// <summary>Test seam: the points of a settlement a test may pause at.</summary>

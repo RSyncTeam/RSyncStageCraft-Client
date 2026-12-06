@@ -50,6 +50,9 @@ public sealed record HumanBc7Context(
     /// <summary>Test seam only: handed to the lease, called at each settlement step on the settling thread (production: null).</summary>
     internal Action<HumanBc7Lease, HumanBc7SettleStep>? SettleStep { get; init; }
 
+    /// <summary>Test seam only: called at each construction step on the saving thread (production: null).</summary>
+    internal Action<HumanBc7ConstructionStep>? ConstructionStep { get; init; }
+
     public override string ToString() => "BC7 context";
 }
 
@@ -86,6 +89,8 @@ public static class HumanBc7Conversion
     public const string ReloadRefusal =
         "a texture conversion from before RSC was reloaded may still hold files; BC7 is available again after the game restarts";
 
+    public const string StoppedRefusal = "the conversion was stopped";
+
     public const string FreeSpaceUnknown = "the free disk space could not be read; nothing was converted";
 
     private const int BufferBytes = 81920;
@@ -111,6 +116,9 @@ public static class HumanBc7Conversion
             return null;
         }
     }
+
+    /// <summary>The start of every BC7 workspace report line (path-free), which a refused save's caller shows.</summary>
+    public const string WorkspaceLinePrefix = "BC7 workspace: ";
 
     /// <summary>The lines a BC7 save reports beside its outcome (counts and bytes only, never a path).</summary>
     public static IEnumerable<string> Report(HumanBc7Result result)
@@ -200,6 +208,7 @@ public static class HumanBc7Conversion
         var handedOver = false;
         try
         {
+            context.ConstructionStep?.Invoke(HumanBc7ConstructionStep.Reserved);
             var convertFolder = HumanBc7Workspaces.Folder(context.CatalogueRoot);
             if (StorageFiles.LinkInPath(context.CatalogueRoot) || !StorageFiles.IsPlainFolder(context.CatalogueRoot))
                 return Refuse("the saved looks folder is not a plain folder");
@@ -215,13 +224,17 @@ public static class HumanBc7Conversion
             if (lease is null)
                 return Refuse("the conversion workspace could not be created");
             attempt.Lease = lease;
+            context.ConstructionStep?.Invoke(HumanBc7ConstructionStep.BeforeAttach);
             HumanBc7Gate.Attach(lease);
 
             var converted = new Dictionary<ContentHash, (AppearanceBlobRef Blob, string Output)>();
             for (var index = 0; index < candidates.Count; index++)
             {
-                // Cancel stops before the next file.
+                // Cancel stops before the next file; so does an unload that began before the lease was attached (no copy,
+                // no conversion: the lease settles once this save releases it).
                 cancellationToken.ThrowIfCancellationRequested();
+                if (lease.NativeStopped)
+                    return Refuse(StoppedRefusal);
                 var (blob, source, header, name) = candidates[index];
                 context.Progress?.Report(new HumanBc7Progress(name, index, candidates.Count));
                 // Note 4: the budget and free space, before the next copy and output are written (kept workspaces included).
@@ -245,7 +258,7 @@ public static class HumanBc7Conversion
 
                 // Note 1: the native writer's hold is taken before the converter is invoked.
                 if (lease.TryAddNative() is not { } native)
-                    return Refuse("the conversion was stopped");
+                    return Refuse(StoppedRefusal);
                 Task task;
                 try
                 {
@@ -358,6 +371,7 @@ public static class HumanBc7Conversion
                 hold.Dispose();
                 return null;
             }
+            context.ConstructionStep?.Invoke(HumanBc7ConstructionStep.WorkspaceCreating);
             Directory.CreateDirectory(workspace);
             HumanBc7Workspaces.WriteOwnerState(workspace, new HumanBc7OwnerState(HumanBc7OwnerState.CurrentFormat, id, context.CatalogueId,
                 context.Process.Id, context.Process.StartTicksUtc, HumanBc7OwnerState.Converting));

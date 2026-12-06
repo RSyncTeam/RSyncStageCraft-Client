@@ -514,6 +514,9 @@ internal sealed class HumanCatalogueRun
             // the storage run's deferred release waits for it (HumanBc7Gate.UnloadKeeper) before it closes any root hold.
             switch (HumanBc7Gate.DetachAtUnload())
             {
+                case HumanBc7DetachResult.Reserving:
+                    log("RSC HV-5 unload: a texture conversion was starting; the storage holds are kept until it has stopped.");
+                    break;
                 case HumanBc7DetachResult.DetachedNotKept:
                     log("RSC HV-5 unload: a texture conversion's files could not be kept protected until the game exits; restart the game before saving with BC7.");
                     break;
@@ -707,6 +710,9 @@ internal sealed class HumanCatalogueRun
             if (result.Entry is not { } entry)
             {
                 ended = $"{AppearanceSaveOutcome.CaptureRefusedPrefix}{result.Refusal}. No entry was written.";
+                // Codex's review of 08d2832: a refused BC7 save's workspace lines (bounded, path-free), once, before the outcome.
+                foreach (var line in result.RefusalDiagnostics)
+                    Say(LogPrefix + line);
                 Say(ended);
                 Debug.SaveEnded(ticket, false, null, ended);
                 return;

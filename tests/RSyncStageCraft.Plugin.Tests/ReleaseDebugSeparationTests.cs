@@ -1450,6 +1450,12 @@ public sealed class ReleaseDebugSeparationTests
         Assert.All(reporters, caller => Assert.True(caller.Type.StartsWith(Hv5RunType, StringComparison.Ordinal), caller.ToString()));
         Assert.Contains(reporters, caller => caller.Type == Hv5RunType && caller.Name == "RequestStep");
         Assert.Contains(reporters, caller => caller.Type.StartsWith(Hv5RunType + "+<CaptureAsync>", StringComparison.Ordinal));
+        // BC7 (Codex's review of 08d2832, finding 2; an added expectation): a refused save's BC7 workspace lines are shown by
+        // the capture's own end, and only there (once, with the refusal).
+        var diagnostics = Plugin.ReferenceCallers(target => target.Type == "RSyncStageCraft.Core.Actors.Humans.HumanCatalogueCaptureResult" &&
+            target.Name == "get_RefusalDiagnostics").Distinct().ToArray();
+        Assert.NotEmpty(diagnostics);
+        Assert.All(diagnostics, caller => Assert.True(caller.Type.StartsWith(Hv5RunType + "+<CaptureAsync>", StringComparison.Ordinal), caller.ToString()));
         foreach (var text in new[] { "Save a look...", "Saved looks", "Shared looks", "Move" })
             Assert.Contains(text, Plugin.UserStrings);
     }

@@ -702,33 +702,31 @@ public sealed class HumanBc7Tests : IDisposable
     }
 
     [Fact]
-    public async Task AnUnloadBeforeTheLeaseIsAttachedDetachesItAtOnceAndRefusesBc7OnAnyRoot()
+    public async Task AnUnloadBeforeTheLeaseIsAttachedKeepsTheReservationUntilTheLateLeaseHasSettled()
     {
-        // Review finding: a save reserved the gate, then unload ran before its lease existed. The lease attached later
-        // is detached at once: never settled, closed or used after unload.
+        // Changed expectation (Codex's review of 08d2832): a lease attached after unload is no longer detached (its session's
+        // root hold may already be gone). Unload keeps the storage holds for the reservation; the late lease starts no
+        // conversion and settles normally when the save releases it, and only then does the reservation end.
         var settled = 0;
         Assert.True(HumanBc7Gate.TryReserve());
-        Assert.Equal(HumanBc7DetachResult.Settled, HumanBc7Gate.DetachAtUnload());
+        Assert.Equal(HumanBc7DetachResult.Reserving, HumanBc7Gate.DetachAtUnload());
+        var keeper = HumanBc7Gate.UnloadKeeper;
+        Assert.NotNull(keeper);
         var lease = NewLease(Id(17), _ => settled++, Keep);
 
         HumanBc7Gate.Attach(lease);
 
-        Assert.True(lease.IsDetached);
+        Assert.False(lease.IsDetached);
         Assert.Null(lease.TryAddNative());
+        Assert.False(keeper!.IsCompleted);
         lease.Consumer.Dispose();
-        Assert.False(lease.IsSettled);
-        Assert.Equal(0, settled);
+        Assert.True(lease.IsSettled);
+        Assert.Equal(1, settled);
+        await keeper.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Null(HumanBc7Gate.UnloadKeeper);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(convert));
+        Assert.False(HumanBc7Gate.DetachedInThisProcess);
         Assert.False(HumanBc7Gate.TryReserve());
-        // A later load (a fresh gate) on another root: the process-wide record still refuses BC7 before any sweep.
-        Assert.True(HumanBc7Gate.DetachedInThisProcess);
-        var otherRoot = Path.Combine(root, "other-catalogue");
-        Directory.CreateDirectory(otherRoot);
-        var plan = await Plan(Local(Write("base.tex", Tex(HumanTexFile.FormatB8G8R8A8, 64, 64, 1)), Base));
-        var converter = new FakeConverter();
-        var result = await HumanBc7Conversion.ConvertAsync(plan, Context(converter) with { CatalogueRoot = otherRoot }, CancellationToken.None);
-        Assert.Equal(HumanBc7Conversion.ReloadRefusal, result.Refusal);
-        Assert.Equal(0, converter.Started);
-        Assert.False(Directory.Exists(HumanBc7Workspaces.Folder(otherRoot)));
     }
 
     [Fact]
@@ -746,6 +744,15 @@ public sealed class HumanBc7Tests : IDisposable
         Assert.Null(result.Refusal);
         Assert.DoesNotContain(result.Lines, line => line.StartsWith("BC7", StringComparison.Ordinal));
         Assert.True(Directory.Exists(lease.Workspace));
+        // Another root (as a later load would use): the process-wide record refuses BC7 first, before the gate or any folder work.
+        var otherRoot = Path.Combine(root, "other-catalogue");
+        Directory.CreateDirectory(otherRoot);
+        var plan = await Plan(Local(Write("other.tex", Tex(HumanTexFile.FormatB8G8R8A8, 64, 64, 1)), Base));
+        var converter = new FakeConverter();
+        var refused = await HumanBc7Conversion.ConvertAsync(plan, Context(converter) with { CatalogueRoot = otherRoot }, CancellationToken.None);
+        Assert.Equal(HumanBc7Conversion.ReloadRefusal, refused.Refusal);
+        Assert.Equal(0, converter.Started);
+        Assert.False(Directory.Exists(HumanBc7Workspaces.Folder(otherRoot)));
     }
 
     [Fact]
@@ -1017,6 +1024,87 @@ public sealed class HumanBc7Tests : IDisposable
         Assert.Empty(Directory.EnumerateFileSystemEntries(convert));
     }
 
+    // ---------- the reservation's construction (Codex's review of 08d2832, finding 1) ----------
+
+    [Theory]
+    [InlineData(HumanBc7ConstructionStep.Reserved, null)]
+    [InlineData(HumanBc7ConstructionStep.WorkspaceCreating, null)]
+    [InlineData(HumanBc7ConstructionStep.BeforeAttach, null)]
+    [InlineData(HumanBc7ConstructionStep.Reserved, "convert-blocked")]
+    [InlineData(HumanBc7ConstructionStep.WorkspaceCreating, "workspace-blocked")]
+    public async Task AnUnloadDuringConstructionKeepsTheRealRootUntilTheReservationHasEnded(HumanBc7ConstructionStep pauseAt, string? failure)
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+        var (a, dataA) = RealSession("a");
+        var source = new StorageSessionSource();
+        source.MakeCurrent(a);
+        var folder = HumanBc7Workspaces.Folder(a.CatalogueRoot);
+        // "convert-blocked": a file stands where convert/ goes, so its creation throws and the save refuses before any lease.
+        if (failure == "convert-blocked")
+            File.WriteAllBytes(folder, [9]);
+        string? blocker = null;
+        using var paused = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        var converter = new FakeConverter();
+        var context = SessionContext(a, converter) with
+        {
+            ConstructionStep = step =>
+            {
+                if (step != pauseAt)
+                    return;
+                // "workspace-blocked": the lease's lock and session use are taken; its workspace's creation then throws.
+                if (failure == "workspace-blocked")
+                {
+                    blocker = Path.Combine(folder, Path.GetFileNameWithoutExtension(Assert.Single(Directory.EnumerateFiles(folder, "*.lock"))));
+                    File.WriteAllBytes(blocker, [9]);
+                }
+                paused.Set();
+                Assert.True(resume.Wait(TimeSpan.FromSeconds(10)));
+            },
+        };
+        var plan = await Plan(Local(Write("base.tex", Tex(HumanTexFile.FormatB8G8R8A8, 64, 64, 1)), Base));
+        using var cancel = new CancellationTokenSource();
+        var saving = Task.Run(() => HumanBc7Conversion.ConvertAsync(plan, context, cancel.Token));
+        Assert.True(paused.Wait(TimeSpan.FromSeconds(10)));
+
+        // Unload while the save is constructing (no lease attached yet): the save is cancelled, and the reservation is the
+        // keeper; the real deferred release waits, so the session is not disposed and its root hold stays.
+        cancel.Cancel();
+        Assert.Equal(HumanBc7DetachResult.Reserving, HumanBc7Gate.DetachAtUnload());
+        var keeper = HumanBc7Gate.UnloadKeeper;
+        Assert.NotNull(keeper);
+        Assert.True(StorageDeferredRelease.After([keeper], () => ReleaseSessions(source)));
+        Assert.False(a.Disposed);
+        Assert.False(RootFree(dataA));
+
+        resume.Set();
+        if (failure is null)
+        {
+            // The lease is attached after unload: no copy and no conversion start, and it settles (cleanup under the kept root).
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => saving);
+        }
+        else
+        {
+            // The construction refusal ends the reservation: its protection does not leak, and nothing unproven is removed.
+            var refused = await saving;
+            Assert.Equal(failure == "convert-blocked" ? "the conversion workspace could not be used (IOException)"
+                : "the conversion workspace could not be created", refused.Refusal);
+            Assert.Null(refused.Lease);
+            Assert.True(File.Exists(failure == "convert-blocked" ? folder : blocker));
+        }
+        await keeper!.WaitAsync(TimeSpan.FromSeconds(10));
+        await WaitUntil(() => a.Disposed);
+        if (failure is null)
+            Assert.Empty(Directory.EnumerateFileSystemEntries(folder));
+        Assert.Equal(0, converter.Started);
+        Assert.Equal(0, a.Uses);
+        Assert.True(RootFree(dataA));
+        Assert.Null(HumanBc7Gate.UnloadKeeper);
+        Assert.False(HumanBc7Gate.DetachedInThisProcess);
+        Assert.False(HumanBc7Gate.TryReserve());
+    }
+
     // ---------- the whole save ----------
 
     [Fact]
@@ -1037,6 +1125,32 @@ public sealed class HumanBc7Tests : IDisposable
         Assert.Contains("1 not proven RSC's own", line, StringComparison.Ordinal);
         Assert.DoesNotContain(root, line, StringComparison.Ordinal);
         Assert.True(File.Exists(Path.Combine(unproven, "in-0.tex")));
+        // A written entry's lines are all shown by its caller: no separate refusal lines.
+        Assert.Empty(result.RefusalDiagnostics);
+    }
+
+    [Fact]
+    public async Task ARefusedBc7SaveCarriesItsWorkspaceLinesForTheCallerToShowOnce()
+    {
+        // Codex's review of 08d2832, finding 2: the plugin shows a refused save's BC7 workspace lines (RefusalDiagnostics) once.
+        Directory.CreateDirectory(convert);
+        var unproven = HumanBc7Workspaces.WorkspacePath(convert, Id(21));
+        Directory.CreateDirectory(unproven);
+        File.WriteAllBytes(Path.Combine(unproven, "in-0.tex"), [1, 2, 3]);
+        var read = Read(Local(Write("base.tex", Tex(HumanTexFile.FormatB8G8R8A8, 64, 64, 1)), Base));
+
+        var result = await HumanCatalogueCapture.CaptureAsync("Rsc One", new HumanCatalogueStore(catalogue),
+            _ => Task.FromResult(new HumanCatalogueReadResult(read, null)), () => Now, CancellationToken.None,
+            bc7: Context(new FakeConverter { Fault = true }));
+
+        Assert.Null(result.Entry);
+        Assert.StartsWith("BC7 conversion: Penumbra could not convert a texture", result.Refusal, StringComparison.Ordinal);
+        // The sweep's finding, once; this save's own workspace was removed at once, so it adds no line. No path is shown.
+        var line = Assert.Single(result.RefusalDiagnostics);
+        Assert.StartsWith(HumanBc7Conversion.WorkspaceLinePrefix, line, StringComparison.Ordinal);
+        Assert.Contains("1 not proven RSC's own", line, StringComparison.Ordinal);
+        Assert.DoesNotContain(root, line, StringComparison.Ordinal);
+        Assert.Equal(result.RefusalDiagnostics, result.Lines.Where(text => text.StartsWith("BC7 workspace:", StringComparison.Ordinal)));
     }
 
     [Fact]

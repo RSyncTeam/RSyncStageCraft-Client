@@ -462,7 +462,15 @@ public static class HumanCatalogueCaptureCommand
 }
 
 /// <summary>How one capture ended: the written entry, or the refusal; and the log lines (no local path, no stored data).</summary>
-public sealed record HumanCatalogueCaptureResult(HumanCatalogueEntry? Entry, string? Refusal, IReadOnlyList<string> Lines);
+public sealed record HumanCatalogueCaptureResult(HumanCatalogueEntry? Entry, string? Refusal, IReadOnlyList<string> Lines)
+{
+    /// <summary>
+    /// A refused save's BC7 workspace lines (bounded and path-free: <see cref="HumanBc7Conversion.WorkspaceLinePrefix"/>),
+    /// which the caller shows once with the refusal; empty for a written entry (its caller shows every line) or when there are none.
+    /// </summary>
+    public IReadOnlyList<string> RefusalDiagnostics =>
+        Entry is null ? Lines.Where(line => line.StartsWith(HumanBc7Conversion.WorkspaceLinePrefix, StringComparison.Ordinal)).ToList() : [];
+}
 
 /// <summary>
 /// HV-5 M1: one capture, from the label to the written entry.
