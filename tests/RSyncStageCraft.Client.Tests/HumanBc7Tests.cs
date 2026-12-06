@@ -1030,6 +1030,7 @@ public sealed class HumanBc7Tests : IDisposable
     [InlineData(HumanBc7ConstructionStep.Reserved, null)]
     [InlineData(HumanBc7ConstructionStep.WorkspaceCreating, null)]
     [InlineData(HumanBc7ConstructionStep.BeforeAttach, null)]
+    [InlineData(HumanBc7ConstructionStep.BeforeAttach, "not-cancelled")]
     [InlineData(HumanBc7ConstructionStep.Reserved, "convert-blocked")]
     [InlineData(HumanBc7ConstructionStep.WorkspaceCreating, "workspace-blocked")]
     public async Task AnUnloadDuringConstructionKeepsTheRealRootUntilTheReservationHasEnded(HumanBc7ConstructionStep pauseAt, string? failure)
@@ -1070,7 +1071,9 @@ public sealed class HumanBc7Tests : IDisposable
 
         // Unload while the save is constructing (no lease attached yet): the save is cancelled, and the reservation is the
         // keeper; the real deferred release waits, so the session is not disposed and its root hold stays.
-        cancel.Cancel();
+        // "not-cancelled": the unload alone (no cancellation) must stop the late lease before any copy or conversion.
+        if (failure != "not-cancelled")
+            cancel.Cancel();
         Assert.Equal(HumanBc7DetachResult.Reserving, HumanBc7Gate.DetachAtUnload());
         var keeper = HumanBc7Gate.UnloadKeeper;
         Assert.NotNull(keeper);
@@ -1084,6 +1087,13 @@ public sealed class HumanBc7Tests : IDisposable
             // The lease is attached after unload: no copy and no conversion start, and it settles (cleanup under the kept root).
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => saving);
         }
+        else if (failure == "not-cancelled")
+        {
+            var stopped = await saving;
+            Assert.Equal(HumanBc7Conversion.StoppedRefusal, stopped.Refusal);
+            Assert.Null(stopped.Lease);
+            Assert.Equal(HumanBc7CleanupOutcome.Deleted, stopped.Cleanup);
+        }
         else
         {
             // The construction refusal ends the reservation: its protection does not leak, and nothing unproven is removed.
@@ -1095,7 +1105,7 @@ public sealed class HumanBc7Tests : IDisposable
         }
         await keeper!.WaitAsync(TimeSpan.FromSeconds(10));
         await WaitUntil(() => a.Disposed);
-        if (failure is null)
+        if (failure is null or "not-cancelled")
             Assert.Empty(Directory.EnumerateFileSystemEntries(folder));
         Assert.Equal(0, converter.Started);
         Assert.Equal(0, a.Uses);

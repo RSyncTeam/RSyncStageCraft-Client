@@ -350,8 +350,8 @@ public static class HumanBc7Gate
     }
 
     /// <summary>
-    /// Unload: closes the gate (no new reservation, and a lease attached later
-    /// is detached at once), then detaches the active lease unless its
+    /// Unload: closes the gate (no new reservation; a lease attached later
+    /// starts no conversion and settles under the kept holds), then detaches the active lease unless its
     /// settlement is claimed. A settlement already claimed is never detached:
     /// it is <see cref="UnloadKeeper"/>, which the storage run's deferred
     /// release waits for before it closes any session's root hold. Never waits.

@@ -205,6 +205,7 @@ public static class HumanBc7Conversion
         if (!HumanBc7Gate.TryReserve())
             return Refuse(BusyRefusal);
         HumanBc7Lease? lease = null;
+        var attached = false;
         var handedOver = false;
         try
         {
@@ -226,6 +227,7 @@ public static class HumanBc7Conversion
             attempt.Lease = lease;
             context.ConstructionStep?.Invoke(HumanBc7ConstructionStep.BeforeAttach);
             HumanBc7Gate.Attach(lease);
+            attached = true;
 
             var converted = new Dictionary<ContentHash, (AppearanceBlobRef Blob, string Output)>();
             for (var index = 0; index < candidates.Count; index++)
@@ -327,8 +329,15 @@ public static class HumanBc7Conversion
                 HumanBc7Gate.Free(null);
             // A refusal, a cancellation or a failure here: nothing reads the workspace any more, so the consumer's hold ends.
             // A running native writer keeps the lease until its task ends. On success the caller releases it after the entry write.
-            else if (!handedOver)
-                lease.Consumer.Dispose();
+            else
+            {
+                if (!handedOver)
+                    lease.Consumer.Dispose();
+                // A lease created but never attached (an exception before Attach): its settlement cannot end the reservation,
+                // so the reservation ends here, after the lease has been released.
+                if (!attached)
+                    HumanBc7Gate.Free(null);
+            }
         }
     }
 
