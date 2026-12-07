@@ -620,6 +620,20 @@ internal sealed class HumanCatalogueRun
     private HumanCatalogueStore Store() =>
         sessions.Current?.Store() ?? throw new InvalidOperationException("No storage session is current.");
 
+    /// <summary>
+    /// BC7 r4: each kept texture's reason (bounded, path-free), in a Debug build only. A Release build keeps the save's one
+    /// summary line, whose groups already say why textures were kept.
+    /// </summary>
+    private void SayBc7Details(HumanCatalogueCaptureResult result)
+    {
+#if RSC_DEVELOPMENT
+        foreach (var line in result.Bc7Details)
+            Say(LogPrefix + line);
+#else
+        _ = result;
+#endif
+    }
+
     /// <summary>Logs a line unless unloading has begun.</summary>
     private void Say(string line)
     {
@@ -713,12 +727,14 @@ internal sealed class HumanCatalogueRun
                 // Codex's review of 08d2832: a refused BC7 save's workspace lines (bounded, path-free), once, before the outcome.
                 foreach (var line in result.RefusalDiagnostics)
                     Say(LogPrefix + line);
+                SayBc7Details(result);
                 Say(ended);
                 Debug.SaveEnded(ticket, false, null, ended);
                 return;
             }
             foreach (var line in result.Lines)
                 Say(LogPrefix + line);
+            SayBc7Details(result);
             // T-1 r1: the entry is written whatever the reload does; a failed reload is its own result, never "not saved".
             var listed = ticket != 0 && List();
             Debug.SaveEnded(ticket, true, entry.ShortId, AppearanceSaveOutcome.SavedText(entry.Label, entry.ShortId, listed), listed);

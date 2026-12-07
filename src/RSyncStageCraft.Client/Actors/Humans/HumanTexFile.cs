@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using RSyncStageCraft.Core.Appearance;
 
 namespace RSyncStageCraft.Core.Actors.Humans;
 
@@ -26,15 +27,50 @@ public sealed record HumanTexHeader(
     IReadOnlyList<uint> SurfaceOffsets);
 
 /// <summary>
-/// BC7 brief r4, "TEX validation": the header parse and the structure rules
-/// for an eligible source and for Penumbra's BC7 output. Format codes and
-/// attribute bits are Lumina 8.0.1's (<c>TexFile.TextureFormat</c>,
-/// <c>TexFile.Attribute</c>). A source that fails a rule is not eligible (kept
-/// as it is); an output that fails one refuses the save.
+/// BC7 r4 (owner and Codex review r2, 2026-12-06): why a texture is kept as it is. The groups are reported as counts,
+/// with each texture's own reason in the details.
+/// </summary>
+public enum HumanBc7SkipKind
+{
+    /// <summary>Already block-compressed (BC1 to BC7, BC4 and BC6H included): never converted again.</summary>
+    AlreadyCompressed,
+
+    /// <summary>A format, layout or use this revision does not convert to BC7 (an index map, a float or 8-bit format, a cube...).</summary>
+    Unsupported,
+
+    /// <summary>A malformed texture: its header, mips or length do not agree.</summary>
+    Invalid,
+
+    /// <summary>Over a stated resource bound (a side above <see cref="HumanTexFile.MaximumSide"/>).</summary>
+    ResourceBound,
+}
+
+/// <summary>A kept texture's group and its own reason (path-free: the game path's file name only).</summary>
+public sealed record HumanBc7Skip(string Name, HumanBc7SkipKind Kind, string Reason);
+
+/// <summary>
+/// BC7 brief r4, "TEX validation", as revised by BC7 r4: the header parse and
+/// the structure rules for a source and for Penumbra's BC7 output. Format
+/// codes and attribute bits are Lumina 8.0.1's (<c>TexFile.TextureFormat</c>,
+/// <c>TexFile.Attribute</c>, read from its metadata). A source that fails a
+/// rule is kept as it is, with its reason; an output that fails one refuses
+/// the save.
 /// </summary>
 public static class HumanTexFile
 {
     public const int HeaderBytes = 80;
+
+    /// <summary>Lumina <c>TextureFormat.L8</c>: one byte per pixel.</summary>
+    public const uint FormatL8 = 0x1130;
+
+    /// <summary>Lumina <c>TextureFormat.A8</c>: one byte per pixel.</summary>
+    public const uint FormatA8 = 0x1131;
+
+    /// <summary>Lumina <c>TextureFormat.B4G4R4A4</c> (also named R4G4B4A4): 16-bit colour.</summary>
+    public const uint FormatB4G4R4A4 = 0x1440;
+
+    /// <summary>Lumina <c>TextureFormat.B5G5R5A1</c> (also named R5G5B5A1): 16-bit colour.</summary>
+    public const uint FormatB5G5R5A1 = 0x1441;
 
     /// <summary>Lumina <c>TextureFormat.B8G8R8A8</c> (also named A8R8G8B8).</summary>
     public const uint FormatB8G8R8A8 = 0x1450;
@@ -45,6 +81,18 @@ public static class HumanTexFile
     /// <summary>Lumina <c>TextureFormat.BC7</c>.</summary>
     public const uint FormatBc7 = 0x6432;
 
+    /// <summary>Lumina <c>TextureFormat.TypeMask</c>: the format code's type nibble.</summary>
+    public const uint FormatTypeMask = 0xf000;
+
+    /// <summary>Lumina <c>TextureFormat.TypeFloat</c> (R32F, R16G16F, R32G32F, R16G16B16A16F, R32G32B32A32F).</summary>
+    public const uint FormatTypeFloat = 0x2000;
+
+    /// <summary>Lumina <c>TextureFormat.TypeBc123</c> (BC1, BC2, BC3; also named DXT1, DXT3, DXT5).</summary>
+    public const uint FormatTypeBc123 = 0x3000;
+
+    /// <summary>Lumina <c>TextureFormat.TypeBc57</c> (BC4, BC5, BC6H, BC7; BC5 is also named ATI2).</summary>
+    public const uint FormatTypeBc57 = 0x6000;
+
     /// <summary>Lumina <c>Attribute.TextureType2D</c>.</summary>
     public const uint TextureType2D = 0x800000;
 
@@ -54,11 +102,16 @@ public static class HumanTexFile
     /// <summary>Lumina: at most 13 mips (the length of the surface offset table).</summary>
     public const int MaximumMips = 13;
 
-    /// <summary>E1: the largest side converted.</summary>
-    public const int MaximumSide = 4096;
+    /// <summary>
+    /// BC7 r4's resource bound on a side (was E1's 4096). The real input bound is P256 (256 MiB a file); this cap keeps the
+    /// worst admitted workspace need, a 256 MiB copy plus the largest BC7 output (<see cref="MaximumOutputBytes"/>, about
+    /// 85.3 MiB at 8192 with every mip), inside the unchanged 512 MiB conversion budget. At 16384 the output bound alone
+    /// would be about 341 MiB, and the two would not fit.
+    /// </summary>
+    public const int MaximumSide = 8192;
 
-    /// <summary>E1: the smallest side converted (one BC7 block).</summary>
-    public const int MinimumSide = 4;
+    /// <summary>A BC7 block's side: the top level of a block-compressed texture is a whole number of 4 x 4 blocks.</summary>
+    public const int BlockSide = 4;
 
     private const int LodCount = 3;
     private const int SurfaceCount = 13;
@@ -102,19 +155,30 @@ public static class HumanTexFile
         };
     }
 
+    /// <summary>True for every block-compressed format: Lumina's BC1-3 and BC4-7 types (BC4 and BC6H included).</summary>
+    public static bool IsBlockCompressed(uint format) => (format & FormatTypeMask) is FormatTypeBc123 or FormatTypeBc57;
+
     /// <summary>
-    /// Null when <paramref name="header"/> describes an eligible source of
-    /// <paramref name="fileLength"/> bytes; otherwise why not. Only the 32-bit
-    /// colour formats are sources: every block-compressed format (BC1 to BC7,
-    /// BC4 and BC6H included) and every unknown one is kept as it is.
+    /// Null when <paramref name="header"/> describes a source BC7 converts, <paramref name="fileLength"/> bytes long;
+    /// otherwise its group and reason. The format decides first (so a compressed texture is always "already compressed"),
+    /// then the layout, then the structure.
     /// </summary>
-    public static string? SourceProblem(HumanTexHeader header, long fileLength)
+    public static (HumanBc7SkipKind Kind, string Reason)? Classify(HumanTexHeader header, long fileLength)
     {
         ArgumentNullException.ThrowIfNull(header);
+        if (IsBlockCompressed(header.Format))
+            return (HumanBc7SkipKind.AlreadyCompressed, $"already block-compressed ({FormatName(header.Format)})");
         if (header.Format is not (FormatB8G8R8A8 or FormatB8G8R8X8))
-            return "not an uncompressed 32-bit colour texture";
-        return Structure(header, fileLength, header.Format);
+            return (HumanBc7SkipKind.Unsupported, FormatReason(header.Format));
+        if (fileLength < HeaderBytes)
+            return (HumanBc7SkipKind.Invalid, "the file is shorter than a texture header");
+        if (Layout(header) is { } layout)
+            return layout;
+        return Structure(header, fileLength, header.Format) is { } problem ? (HumanBc7SkipKind.Invalid, problem) : null;
     }
+
+    /// <summary>The reason alone (null when the source is converted): see <see cref="Classify"/>.</summary>
+    public static string? SourceProblem(HumanTexHeader header, long fileLength) => Classify(header, fileLength)?.Reason;
 
     /// <summary>
     /// Null when <paramref name="output"/> is a valid BC7 conversion of
@@ -129,23 +193,31 @@ public static class HumanTexFile
             return "the converted texture is not BC7";
         if (output.Width != source.Width || output.Height != source.Height)
             return "the converted texture's size differs from the original's";
+        if (fileLength < HeaderBytes)
+            return "the file is shorter than a texture header";
+        if (Layout(output) is { } layout)
+            return layout.Reason;
         return Structure(output, fileLength, FormatBc7);
     }
 
-    /// <summary>The structure rules shared by sources and outputs.</summary>
+    /// <summary>The kinds of texture and sizes BC7 r4 converts: plain 2D, with sides in whole 4 x 4 blocks, up to <see cref="MaximumSide"/>.</summary>
+    private static (HumanBc7SkipKind Kind, string Reason)? Layout(HumanTexHeader header)
+    {
+        // Lumina: depth is 1 unless 3D, array size 0 unless a 2D array. 0 and 1 are both accepted for each, as writers differ.
+        if ((header.Attributes & TextureTypeMask) != TextureType2D || header.Depth > 1 || header.ArraySize > 1)
+            return (HumanBc7SkipKind.Unsupported, "not a plain 2D texture (a cube, volume, array or 1D texture)");
+        if (header.Width < 1 || header.Height < 1)
+            return (HumanBc7SkipKind.Invalid, "a side is zero");
+        if (header.Width > MaximumSide || header.Height > MaximumSide)
+            return (HumanBc7SkipKind.ResourceBound, $"a side is larger than {MaximumSide} pixels, RSC's conversion bound");
+        if (header.Width % BlockSide != 0 || header.Height % BlockSide != 0)
+            return (HumanBc7SkipKind.Unsupported, $"its sides are not whole {BlockSide} x {BlockSide} blocks, which a BC7 texture's top level needs");
+        return null;
+    }
+
+    /// <summary>The structure rules shared by sources and outputs (after <see cref="Layout"/>): mips, levels of detail and length.</summary>
     private static string? Structure(HumanTexHeader header, long fileLength, uint format)
     {
-        if (fileLength < HeaderBytes)
-            return "the file is shorter than a texture header";
-        if ((header.Attributes & TextureTypeMask) != TextureType2D)
-            return "not a plain 2D texture";
-        if (!IsSide(header.Width) || !IsSide(header.Height))
-            return $"its sides are not powers of two from {MinimumSide} to {MaximumSide}";
-        // Lumina: depth is 1 unless 3D, array size 0 unless a 2D array. 0 and 1 are both accepted for each, as writers differ.
-        if (header.Depth > 1)
-            return "it has depth";
-        if (header.ArraySize > 1)
-            return "it is a texture array";
         var largestMips = MipLimit(Math.Max(header.Width, header.Height));
         if (header.MipCount < 1 || header.MipCount > largestMips)
             return "its mip count is out of range";
@@ -172,9 +244,41 @@ public static class HumanTexFile
         return fileLength == expected ? null : "the file's length does not match its mips";
     }
 
-    private static bool IsSide(int side) => side is >= MinimumSide and <= MaximumSide && (side & (side - 1)) == 0;
+    /// <summary>The kept reason for a format that is neither block-compressed nor 32-bit colour.</summary>
+    private static string FormatReason(uint format) => format switch
+    {
+        FormatL8 or FormatA8 => $"one byte per pixel already ({FormatName(format)}), so BC7 would not make it smaller",
+        FormatB4G4R4A4 or FormatB5G5R5A1 => $"16-bit colour ({FormatName(format)}), which this revision does not convert",
+        _ when (format & FormatTypeMask) == FormatTypeFloat =>
+            $"a floating-point format ({FormatName(format)}) for high-range or data values, which BC7 cannot hold; it would need a different target",
+        _ => $"a format this revision does not convert ({FormatName(format)})",
+    };
 
-    /// <summary>log2(<paramref name="largest"/>) + 1, capped at the table's 13 entries.</summary>
+    /// <summary>Lumina's name for <paramref name="format"/>, or its code.</summary>
+    public static string FormatName(uint format) => format switch
+    {
+        FormatL8 => "L8",
+        FormatA8 => "A8",
+        FormatB4G4R4A4 => "B4G4R4A4",
+        FormatB5G5R5A1 => "B5G5R5A1",
+        FormatB8G8R8A8 => "B8G8R8A8",
+        FormatB8G8R8X8 => "B8G8R8X8",
+        0x2150 => "R32F",
+        0x2250 => "R16G16F",
+        0x2260 => "R32G32F",
+        0x2460 => "R16G16B16A16F",
+        0x2470 => "R32G32B32A32F",
+        0x3420 => "BC1",
+        0x3430 => "BC2",
+        0x3431 => "BC3",
+        0x6120 => "BC4",
+        0x6230 => "BC5",
+        0x6330 => "BC6H",
+        FormatBc7 => "BC7",
+        _ => $"0x{format:x4}",
+    };
+
+    /// <summary>floor(log2(<paramref name="largest"/>)) + 1, capped at the table's 13 entries.</summary>
     private static int MipLimit(int largest)
     {
         var count = 1;
@@ -186,18 +290,13 @@ public static class HumanTexFile
         return Math.Min(count, MaximumMips);
     }
 
-    /// <summary>The largest eligible source: 4096 x 4096 x 4 bytes, with every mip, plus the header.</summary>
-    public static long MaximumSourceBytes { get; } = SourceBytesAtCap();
+    /// <summary>
+    /// The largest source BC7 r4 can convert: P256's 256 MiB a file binds before the side cap does (a 32-bit 8192 x 8192
+    /// top level alone is 256 MiB, and the header makes it larger).
+    /// </summary>
+    public static long MaximumSourceBytes => AppearanceLimits.MaximumBlobBytes;
 
-    private static long SourceBytesAtCap()
-    {
-        long total = HeaderBytes;
-        for (var level = 0; level < MaximumMips; level++)
-            total += LevelBytes(FormatB8G8R8A8, Math.Max(1, MaximumSide >> level), Math.Max(1, MaximumSide >> level))!.Value;
-        return total;
-    }
-
-    /// <summary>The largest valid BC7 output: the same cap, with every mip.</summary>
+    /// <summary>The largest valid BC7 output: <see cref="MaximumSide"/> square, with every mip the table holds, plus the header.</summary>
     public static long MaximumOutputBytes { get; } = OutputBytesAtCap();
 
     private static long OutputBytesAtCap()

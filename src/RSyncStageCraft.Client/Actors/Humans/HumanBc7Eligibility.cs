@@ -1,46 +1,88 @@
-using System.Text.RegularExpressions;
 using RSyncStageCraft.Core.Appearance;
 
 namespace RSyncStageCraft.Core.Actors.Humans;
 
+/// <summary>One stored file's uses, from every game path that maps it: whether it is a texture, and a use that keeps it as it is.</summary>
+/// <param name="Name">The first texture game path's file name (path-free), for progress and the details.</param>
+/// <param name="UseProblem">Null when every use accepts BC7 bytes; otherwise the concrete conflicting use.</param>
+public sealed record HumanBc7Use(string Name, string? UseProblem);
+
 /// <summary>
-/// BC7 brief r4, decision E1 (owner, 2026-12-06 07:29:01Z): the narrow
-/// game-path list. Only gear and accessory diffuse or base-colour maps:
-/// <c>chara/equipment/e####/texture/…_base.tex</c> or <c>…_d.tex</c>, and the
-/// same under <c>chara/accessory/a####/texture/</c>. Never <c>chara/human/</c>,
-/// and never an ID, normal, mask or specular map (their names end otherwise).
-/// Lowercase only, as the game's paths are.
+/// BC7 r4 (owner and Codex review r2, 2026-12-06): which stored files are
+/// textures, and which of their uses rule BC7 out. It replaces E1's narrow
+/// list (gear and accessory <c>_base</c>/<c>_d</c> maps directly under
+/// <c>texture/</c>), which rejected creator subfolders, body, hair and other
+/// human textures, and any file with one mapping outside that pattern.
+/// <list type="bullet">
+/// <item>A texture is a file every one of whose game paths ends in
+/// <c>.tex</c>. A file also mapped to a non-texture path is kept, with that
+/// reason (a defence only: the planner already refuses a mod file whose type
+/// differs from a game path's). A file with no <c>.tex</c> path is not a
+/// texture at all.</item>
+/// <item>No folder, category or name is required: the format and structure
+/// are decided from the file's own header (<see cref="HumanTexFile.Classify"/>).</item>
+/// <item>The one use ruled out by name is the game's index map
+/// (<c>…_id.tex</c>): its values select colour-table rows, and lossy
+/// compression would change them. A file shared with an index map is kept,
+/// with that reason. A custom-named index map cannot be recognised without
+/// its material's sampler bindings, which this revision does not read.</item>
+/// <item>A file shared by several texture uses converts once, and every one
+/// of its game paths then names the converted bytes.</item>
+/// </list>
+/// Game paths are compared ignoring case.
 /// </summary>
 public static class HumanBc7Eligibility
 {
-    private static readonly Regex GamePathPattern = new(
-        @"\Achara/(?:equipment/e[0-9]{4}|accessory/a[0-9]{4})/texture/[a-z0-9_]+_(?:base|d)\.tex\z",
-        RegexOptions.CultureInvariant | RegexOptions.Compiled, TimeSpan.FromSeconds(1));
+    public const string TextureExtension = ".tex";
 
-    /// <summary>True when <paramref name="gamePath"/> is on E1's list.</summary>
-    public static bool IsEligibleGamePath(string? gamePath) => gamePath is not null && GamePathPattern.IsMatch(gamePath);
+    /// <summary>The game's index-map suffix, before the extension.</summary>
+    public const string IndexMapSuffix = "_id";
+
+    public const string NotOnlyTexture = "also mapped to a game path that is not a texture";
+
+    public const string IndexMap = "used as an index map (_id): lossy compression would change its index values";
+
+    public const string SharedWithIndexMap = "shared with an index map (_id): lossy compression would change its index values";
+
+    /// <summary>True when <paramref name="gamePath"/> names a texture.</summary>
+    public static bool IsTextureGamePath(string? gamePath) =>
+        gamePath is not null && gamePath.EndsWith(TextureExtension, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>True when <paramref name="gamePath"/> is a texture whose name ends in the index-map suffix.</summary>
+    public static bool IsIndexMapGamePath(string? gamePath) =>
+        IsTextureGamePath(gamePath) && gamePath![..^TextureExtension.Length].EndsWith(IndexMapSuffix, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
-    /// The stored files a BC7 save may convert: each file whose
-    /// <b>every</b> game path in <paramref name="paths"/> is eligible. A file
-    /// also stored under any other game path (a mixed mapping) is not. The
-    /// format and size are decided later, from the file's own header.
+    /// The uses of every stored file in <paramref name="paths"/> that has at
+    /// least one texture game path, by its hash. A file with none is absent
+    /// (it is not a texture).
     /// </summary>
-    public static IReadOnlySet<ContentHash> PathEligibleFiles(IReadOnlyList<HumanCataloguePath> paths)
+    public static IReadOnlyDictionary<ContentHash, HumanBc7Use> TextureUses(IReadOnlyList<HumanCataloguePath> paths)
     {
         ArgumentNullException.ThrowIfNull(paths);
-        var eligible = new HashSet<ContentHash>();
-        var mixed = new HashSet<ContentHash>();
+        var byFile = new Dictionary<ContentHash, List<string>>();
         foreach (var path in paths)
         {
             if (path.Blob is not { } text || !ContentHash.TryParse(text, out var hash))
                 continue;
-            if (IsEligibleGamePath(path.GamePath))
-                eligible.Add(hash);
-            else
-                mixed.Add(hash);
+            if (!byFile.TryGetValue(hash, out var list))
+                byFile[hash] = list = [];
+            list.Add(path.GamePath);
         }
-        eligible.ExceptWith(mixed);
-        return eligible;
+        var uses = new Dictionary<ContentHash, HumanBc7Use>();
+        foreach (var (hash, gamePaths) in byFile)
+        {
+            var textures = gamePaths.Where(IsTextureGamePath).Order(StringComparer.Ordinal).ToList();
+            if (textures.Count == 0)
+                continue;
+            var name = textures[0][(textures[0].LastIndexOf('/') + 1)..];
+            string? problem = null;
+            if (textures.Count != gamePaths.Count)
+                problem = NotOnlyTexture;
+            else if (textures.Any(IsIndexMapGamePath))
+                problem = textures.All(IsIndexMapGamePath) ? IndexMap : SharedWithIndexMap;
+            uses[hash] = new HumanBc7Use(name, problem);
+        }
+        return uses;
     }
 }

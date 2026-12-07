@@ -65,9 +65,15 @@ public sealed record HumanBc7Context(
 /// <param name="Cleanup">A refused save's own workspace: its cleanup's outcome once settled; null when there was none, or it is still held.</param>
 /// <param name="StillHeld">A refused save's own workspace is still held (a Penumbra conversion still running): kept, cleaned when it ends.</param>
 /// <param name="KeptUntilExit">A refused save's own lease was detached at unload: its files are kept until the game exits.</param>
+/// <param name="Skipped">BC7 r4: each texture kept as it is, with its group and reason (a decided save only; empty on a refusal).</param>
+/// <param name="OtherFiles">BC7 r4: the stored files that are not textures, unchanged. <c>Kept</c> is these plus <c>Skipped</c>.</param>
 public sealed record HumanBc7Result(HumanCataloguePlan? Plan, string? Refusal, int Converted, int Kept, HumanBc7Lease? Lease,
-    HumanBc7SweepResult? Swept = null, HumanBc7CleanupOutcome? Cleanup = null, bool StillHeld = false, bool KeptUntilExit = false)
+    HumanBc7SweepResult? Swept = null, HumanBc7CleanupOutcome? Cleanup = null, bool StillHeld = false, bool KeptUntilExit = false,
+    IReadOnlyList<HumanBc7Skip>? Skipped = null, int OtherFiles = 0)
 {
+    /// <summary>The kept textures in <paramref name="kind"/>'s group.</summary>
+    public int SkippedOf(HumanBc7SkipKind kind) => Skipped?.Count(skip => skip.Kind == kind) ?? 0;
+
     public override string ToString() => Refusal is null ? $"BC7: {Converted} converted, {Kept} kept" : "BC7 refused";
 }
 
@@ -94,6 +100,37 @@ public static class HumanBc7Conversion
     public const string FreeSpaceUnknown = "the free disk space could not be read; nothing was converted";
 
     private const int BufferBytes = 81920;
+
+    /// <summary>BC7 r4: the most per-texture detail lines a save reports; the rest are counted in one closing line.</summary>
+    public const int MaximumDetailLines = 32;
+
+    /// <summary>
+    /// BC7 r4, the save's one summary line: the converted count, the kept textures by group, and the other files. The
+    /// groups answer "why was nothing converted" without a per-file list (<see cref="Details"/> has that).
+    /// </summary>
+    public static string Summary(HumanBc7Result result)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+        var kept = result.Skipped?.Count ?? 0;
+        return $"BC7: {result.Converted} texture(s) converted; {kept} texture(s) kept as they are " +
+            $"({result.SkippedOf(HumanBc7SkipKind.AlreadyCompressed)} already compressed, {result.SkippedOf(HumanBc7SkipKind.Unsupported)} unsupported " +
+            $"format or use, {result.SkippedOf(HumanBc7SkipKind.Invalid)} invalid, {result.SkippedOf(HumanBc7SkipKind.ResourceBound)} over a resource bound); " +
+            $"{result.OtherFiles} other file(s) unchanged";
+    }
+
+    /// <summary>
+    /// BC7 r4: each kept texture's own reason (the game path's file name only, never a local path), at most
+    /// <see cref="MaximumDetailLines"/>, then one line counting the rest. Ordered by name, then reason.
+    /// </summary>
+    public static IReadOnlyList<string> Details(HumanBc7Result result)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+        var skipped = (result.Skipped ?? []).OrderBy(skip => skip.Name, StringComparer.Ordinal).ThenBy(skip => skip.Reason, StringComparer.Ordinal).ToList();
+        var lines = skipped.Take(MaximumDetailLines).Select(skip => $"BC7 kept {skip.Name}: {skip.Reason}").ToList();
+        if (skipped.Count > MaximumDetailLines)
+            lines.Add($"BC7 kept {skipped.Count - MaximumDetailLines} more texture(s), not listed");
+        return lines;
+    }
 
     /// <summary>
     /// The budget refusal, with what is kept. A workspace still in use is released when its conversion ends (or, if kept
@@ -182,19 +219,38 @@ public static class HumanBc7Conversion
         HumanBc7SweepResult? swept = null;
         HumanBc7Result Refuse(string refusal) => new(null, refusal, 0, 0, null, swept);
 
-        // Step 1: E1, by every game path, then by each file's own header.
-        var pathEligible = HumanBc7Eligibility.PathEligibleFiles(plan.Paths);
+        // Step 1, BC7 r4: each stored file's uses (every game path that maps it), then its own header. A kept texture is
+        // never a refusal: it keeps its group and reason.
+        var uses = HumanBc7Eligibility.TextureUses(plan.Paths);
         var candidates = new List<(AppearanceBlobRef Blob, string Source, HumanTexHeader Header, string Name)>();
+        var skipped = new List<HumanBc7Skip>();
+        var otherFiles = 0;
         foreach (var (blob, source) in plan.Files)
         {
-            if (!pathEligible.Contains(blob.Hash))
+            if (!uses.TryGetValue(blob.Hash, out var use))
+            {
+                otherFiles++;
                 continue;
-            if (ReadHeader(source, out var length) is { } header && length == blob.Size && HumanTexFile.SourceProblem(header, length) is null)
-                candidates.Add((blob, source, header, ShortName(plan, blob)));
+            }
+            if (ReadHeader(source, out var length) is not { } header || length != blob.Size)
+            {
+                skipped.Add(new HumanBc7Skip(use.Name, HumanBc7SkipKind.Invalid, "its header could not be read, or its length is not the captured file's"));
+                continue;
+            }
+            var kept = HumanTexFile.Classify(header, length);
+            // An already compressed texture says so, whatever its use; otherwise a conflicting use comes before the layout.
+            if (kept is { Kind: HumanBc7SkipKind.AlreadyCompressed } compressed)
+                skipped.Add(new HumanBc7Skip(use.Name, compressed.Kind, compressed.Reason));
+            else if (use.UseProblem is { } problem)
+                skipped.Add(new HumanBc7Skip(use.Name, HumanBc7SkipKind.Unsupported, problem));
+            else if (kept is { } other)
+                skipped.Add(new HumanBc7Skip(use.Name, other.Kind, other.Reason));
+            else
+                candidates.Add((blob, source, header, use.Name));
         }
         var notConverted = plan.Files.Count - candidates.Count;
         if (candidates.Count == 0)
-            return new HumanBc7Result(plan, null, 0, notConverted, null);
+            return new HumanBc7Result(plan, null, 0, notConverted, null, Skipped: skipped, OtherFiles: otherFiles);
 
         // P1: a required conversion that cannot run refuses the save.
         if (context.Converter.Unavailable() is { } unavailable)
@@ -316,7 +372,7 @@ public static class HumanBc7Conversion
                     return Refuse("a mod file changed during the capture");
             }
             handedOver = true;
-            return new HumanBc7Result(Converted(plan, converted), null, converted.Count, notConverted, lease, swept);
+            return new HumanBc7Result(Converted(plan, converted), null, converted.Count, notConverted, lease, swept, Skipped: skipped, OtherFiles: otherFiles);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -404,13 +460,6 @@ public static class HumanBc7Conversion
             .DistinctBy(file => file.Blob.Hash).OrderBy(file => file.Blob.Hash.Value, StringComparer.Ordinal).ToList();
         var counts = plan.Counts with { Files = files.Count, Bytes = files.Sum(file => file.Blob.Size) };
         return plan with { Paths = paths, Files = files, Counts = counts };
-    }
-
-    /// <summary>The first eligible game path's file name, for progress (never a local path).</summary>
-    private static string ShortName(HumanCataloguePlan plan, AppearanceBlobRef blob)
-    {
-        var gamePath = plan.Paths.Where(path => path.Blob == blob.Hash.Value).Select(path => path.GamePath).Order(StringComparer.Ordinal).FirstOrDefault();
-        return gamePath is null ? blob.Hash.Value[..8] : gamePath[(gamePath.LastIndexOf('/') + 1)..];
     }
 
     /// <summary>The header of <paramref name="file"/> and its length, or null when it cannot be read.</summary>

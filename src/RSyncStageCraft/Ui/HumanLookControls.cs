@@ -114,10 +114,11 @@ internal sealed class HumanLookControls
     internal const string SavingNote = "Saving... The result appears here. Close waits for it.";
     internal const string Bc7Label = "Convert textures to BC7 (lossy, smaller)";
     internal const string Bc7Note =
-        "For this save only. Gear and accessory colour textures (_base and _d) that are uncompressed are converted to BC7 by Penumbra, " +
-        "into RSC's own folder. Penumbra's mod files are never changed: save again without this option to keep the original look. " +
-        "BC7 is lossy, so the converted look can differ visibly, and an upload shares the converted files. Textures that are already " +
-        "compressed, or used for anything else, are kept as they are. If a conversion cannot run or fails, the save is refused.";
+        "For this save only. Uncompressed 32-bit textures (gear, body, hair and others, in any mod folder) are converted to BC7 by " +
+        "Penumbra, into RSC's own folder. Penumbra's mod files are never changed: save again without this option to keep the original " +
+        "look. BC7 is lossy, so the converted look can differ visibly, and an upload shares the converted files. Textures that are " +
+        "already compressed, index maps (_id), and unsupported formats or sizes are kept as they are; the save's log line counts them " +
+        "by reason. If a conversion cannot run or fails, the save is refused.";
     internal const string Bc7CancelNote =
         "Stops before the next texture and refuses the save. A conversion Penumbra is already running is not interrupted, and its result is not used.";
     internal const string RenameNote =

@@ -465,6 +465,12 @@ public static class HumanCatalogueCaptureCommand
 public sealed record HumanCatalogueCaptureResult(HumanCatalogueEntry? Entry, string? Refusal, IReadOnlyList<string> Lines)
 {
     /// <summary>
+    /// BC7 r4: each kept texture's own reason, bounded and path-free (<see cref="HumanBc7Conversion.Details"/>), for a
+    /// diagnostics view; not part of <see cref="Lines"/>, whose BC7 summary line gives the groups. Empty without BC7.
+    /// </summary>
+    public IReadOnlyList<string> Bc7Details { get; init; } = [];
+
+    /// <summary>
     /// A refused save's BC7 workspace lines (bounded and path-free: <see cref="HumanBc7Conversion.WorkspaceLinePrefix"/>),
     /// which the caller shows once with the refusal; empty for a written entry (its caller shows every line) or when there are none.
     /// </summary>
@@ -516,7 +522,8 @@ public static class HumanCatalogueCapture
             throw new ArgumentException("a capture's profile is required or current, not both", nameof(currentProfile));
         using var use = await store.UseAsync(cancellationToken).ConfigureAwait(false);
         var lines = new List<string>();
-        HumanCatalogueCaptureResult Refuse(string refusal) => new(null, refusal, lines);
+        IReadOnlyList<string> bc7Details = [];
+        HumanCatalogueCaptureResult Refuse(string refusal) => new(null, refusal, lines) { Bc7Details = bc7Details };
 
         if (HumanCatalogueLabel.Normalize(labelText, out var labelRefusal) is not { } label)
             return Refuse(labelRefusal!);
@@ -557,7 +564,7 @@ public static class HumanCatalogueCapture
         if (!fits)
             return Refuse($"the catalogue is full: {missing} new byte(s) do not fit within {store.LimitBytes} bytes, and nothing is evicted");
 
-        // BC7 brief r4 (E1, P1): with the option, the eligible textures are converted into the lease's workspace and every
+        // BC7 brief r4 (P1), with BC7 r4's eligibility: with the option, the eligible textures are converted into the lease's workspace and every
         // converted original is re-hashed before anything is imported. The consumer's hold on the lease is released only
         // after the last read of the workspace: the entry write, or a refusal and its unwind (the finally below).
         HumanBc7Lease? lease = null;
@@ -572,8 +579,9 @@ public static class HumanCatalogueCapture
                     return Refuse($"BC7 conversion: {conversion.Refusal}");
                 lease = conversion.Lease;
                 plan = convertedPlan;
-                lines.Add($"BC7: {conversion.Converted} texture(s) converted, {conversion.Kept} file(s) kept as they are " +
-                    "(already compressed, or not eligible)");
+                // BC7 r4: the groups in one line; each kept texture's reason is in the details.
+                lines.Add(HumanBc7Conversion.Summary(conversion));
+                bc7Details = HumanBc7Conversion.Details(conversion);
                 // The real sizes: checked again before any copy.
                 (fits, missing) = store.Room(plan.Files.Select(file => file.Blob), entryEstimate);
                 if (!fits)
@@ -671,7 +679,7 @@ public static class HumanCatalogueCapture
             else if (currentProfile)
                 lines.Add($"profile: none stored ({snapshot.ProfileAbsent}, in both reads); " +
                     "temporary profiles, the editor and the global default profile cannot be read");
-            return new HumanCatalogueCaptureResult(entry, null, lines);
+            return new HumanCatalogueCaptureResult(entry, null, lines) { Bc7Details = bc7Details };
         }
         finally
         {

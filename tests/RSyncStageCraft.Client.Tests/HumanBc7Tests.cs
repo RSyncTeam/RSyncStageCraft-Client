@@ -23,6 +23,7 @@ public sealed class HumanBc7Tests : IDisposable
     private const string Diffuse = "chara/accessory/a0001/texture/v01_c0101a0001_ear_d.tex";
     private const string Normal = "chara/equipment/e0001/texture/v01_c0101e0001_top_norm.tex";
     private const string Model = "chara/equipment/e0001/model/c0101e0001_top.mdl";
+    private const string IndexMap = "chara/equipment/e0001/texture/v01_c0101e0001_top_id.tex";
     private const string CatalogueId = "0123456789abcdef0123456789abcdef";
 
     private static readonly HumanCatalogueProcess ThisProcess = new(Environment.ProcessId, 638_000_000_000_000_000);
@@ -59,43 +60,67 @@ public sealed class HumanBc7Tests : IDisposable
         }
     }
 
-    // ---------- E1: game paths ----------
+    // ---------- BC7 r4: uses, from the game paths ----------
 
+    // Changed expectation (BC7 r4, owner and Codex review r2): E1's narrow list is gone. Every texture path is a texture use,
+    // whatever its folder, category or name (gear, accessory, human body and hair, weapons, creator subfolders, upper case);
+    // only the index map is ruled out by its use. The format and structure are then the file's own header's.
     [Theory]
-    [InlineData(Base, true)]
-    [InlineData(Diffuse, true)]
-    [InlineData("chara/equipment/e9999/texture/v01_c1801e9999_dwn_d.tex", true)]
-    [InlineData(Normal, false)]
-    [InlineData("chara/equipment/e0001/texture/v01_c0101e0001_top_mask.tex", false)]
-    [InlineData("chara/equipment/e0001/texture/v01_c0101e0001_top_id.tex", false)]
-    [InlineData("chara/equipment/e0001/texture/v01_c0101e0001_top_s.tex", false)]
-    [InlineData("chara/human/c0101/obj/body/b0001/texture/c0101b0001_base.tex", false)]
-    [InlineData("chara/weapon/w0101/obj/body/b0001/texture/v01_w0101b0001_d.tex", false)]
-    [InlineData("chara/equipment/e0001/texture/V01_C0101E0001_TOP_BASE.TEX", false)]
-    [InlineData("chara/equipment/e001/texture/v01_c0101e0001_top_base.tex", false)]
-    [InlineData("chara/equipment/e0001/texture/sub/v01_top_base.tex", false)]
-    [InlineData("chara/equipment/e0001/texture/v01_c0101e0001_top_base.tex.bak", false)]
-    [InlineData("", false)]
-    [InlineData(null, false)]
-    public void OnlyGearAndAccessoryColourMapsAreEligibleGamePaths(string? gamePath, bool eligible) =>
-        Assert.Equal(eligible, HumanBc7Eligibility.IsEligibleGamePath(gamePath));
+    [InlineData(Base, true, false)]
+    [InlineData(Diffuse, true, false)]
+    [InlineData(Normal, true, false)]
+    [InlineData("chara/equipment/e0001/texture/v01_c0101e0001_top_mask.tex", true, false)]
+    [InlineData("chara/equipment/e0001/texture/v01_c0101e0001_top_s.tex", true, false)]
+    [InlineData(IndexMap, true, true)]
+    [InlineData("chara/equipment/e0001/texture/creator/sub/top_id.tex", true, true)]
+    [InlineData("chara/human/c0101/obj/body/b0001/texture/c0101b0001_base.tex", true, false)]
+    [InlineData("chara/human/c0101/obj/hair/h0001/texture/c0101h0001_hir_norm.tex", true, false)]
+    [InlineData("chara/weapon/w0101/obj/body/b0001/texture/v01_w0101b0001_d.tex", true, false)]
+    [InlineData("chara/equipment/e0001/texture/V01_C0101E0001_TOP_BASE.TEX", true, false)]
+    [InlineData("chara/equipment/e001/texture/v01_c0101e0001_top_base.tex", true, false)]
+    [InlineData("chara/equipment/e0001/texture/sub/v01_top_base.tex", true, false)]
+    [InlineData("chara/equipment/e0001/texture/v01_top_identity.tex", true, false)]
+    [InlineData("chara/equipment/e0001/texture/v01_c0101e0001_top_base.tex.bak", false, false)]
+    [InlineData(Model, false, false)]
+    [InlineData("", false, false)]
+    [InlineData(null, false, false)]
+    public void EveryTexturePathIsATextureUseAndOnlyTheIndexMapIsRuledOutByName(string? gamePath, bool texture, bool indexMap)
+    {
+        Assert.Equal(texture, HumanBc7Eligibility.IsTextureGamePath(gamePath));
+        Assert.Equal(indexMap, HumanBc7Eligibility.IsIndexMapGamePath(gamePath));
+    }
 
     [Fact]
-    public void AFileAlsoMappedToAnIneligibleGamePathIsNotEligible()
+    public void AFileSharedByTextureUsesConvertsAndOnlyAConflictingUseKeepsIt()
     {
+        // Changed expectation (BC7 r4): a file mapped to a colour map and a normal or mask path is no longer kept for that.
         var shared = new string('a', 64);
         var alone = new string('b', 64);
+        var withIndex = new string('c', 64);
+        var withModel = new string('d', 64);
+        var index = new string('e', 64);
         var paths = new List<HumanCataloguePath>
         {
             new(Base, shared, null),
             new(Normal, shared, null),
             new(Diffuse, alone, null),
+            new("chara/equipment/e0002/texture/v01_c0101e0002_top_d.tex", withIndex, null),
+            new("chara/equipment/e0002/texture/v01_c0101e0002_top_id.tex", withIndex, null),
+            new("chara/equipment/e0003/texture/v01_c0101e0003_top_d.tex", withModel, null),
+            new("chara/equipment/e0003/model/c0101e0003_top.mdl", withModel, null),
+            new(IndexMap, index, null),
             new(Model, null, "chara/equipment/e0002/model/c0101e0002_top.mdl"),
+            new("chara/equipment/e0004/model/c0101e0004_top.mdl", new string('f', 64), null),
         };
 
-        var eligible = HumanBc7Eligibility.PathEligibleFiles(paths);
+        var uses = HumanBc7Eligibility.TextureUses(paths).ToDictionary(pair => pair.Key.Value, pair => pair.Value);
 
-        Assert.Equal(new[] { alone }, eligible.Select(hash => hash.Value).ToArray());
+        Assert.Equal(new[] { shared, alone, withIndex, withModel, index }.Order(StringComparer.Ordinal), uses.Keys.Order(StringComparer.Ordinal));
+        Assert.Equal(new HumanBc7Use("v01_c0101e0001_top_base.tex", null), uses[shared]);
+        Assert.Equal(new HumanBc7Use("v01_c0101a0001_ear_d.tex", null), uses[alone]);
+        Assert.Equal(HumanBc7Eligibility.SharedWithIndexMap, uses[withIndex].UseProblem);
+        Assert.Equal(HumanBc7Eligibility.NotOnlyTexture, uses[withModel].UseProblem);
+        Assert.Equal(HumanBc7Eligibility.IndexMap, uses[index].UseProblem);
     }
 
     // ---------- TEX validation ----------
@@ -105,26 +130,41 @@ public sealed class HumanBc7Tests : IDisposable
     [InlineData(HumanTexFile.FormatB8G8R8X8, 512, 128, 1)]
     [InlineData(HumanTexFile.FormatB8G8R8A8, 4096, 4096, 13)]
     [InlineData(HumanTexFile.FormatB8G8R8A8, 4, 4, 3)]
+    // BC7 r4: sides in whole 4 x 4 blocks, not only powers of two, up to 8192.
+    [InlineData(HumanTexFile.FormatB8G8R8A8, 96, 64, 7)]
+    [InlineData(HumanTexFile.FormatB8G8R8X8, 1000, 12, 1)]
+    [InlineData(HumanTexFile.FormatB8G8R8A8, 8192, 4, 1)]
     public void AnUncompressedPlain2DTextureIsAnEligibleSource(uint format, int width, int height, int mips)
     {
         var bytes = Tex(format, width, height, mips);
         Assert.Null(HumanTexFile.SourceProblem(HumanTexFile.ReadHeader(bytes)!, bytes.LongLength));
     }
 
+    // Changed expectation (BC7 r4): one reason for every kept format became a group and a reason naming the format.
     [Theory]
-    [InlineData(0x3420u)] // BC1
-    [InlineData(0x3431u)] // BC3
-    [InlineData(0x6120u)] // BC4
-    [InlineData(0x6230u)] // BC5
-    [InlineData(0x6330u)] // BC6H
-    [InlineData(HumanTexFile.FormatBc7)]
-    [InlineData(0x2460u)] // R16G16B16A16F
-    [InlineData(0x1130u)] // L8
-    [InlineData(0x0u)]
-    public void ABlockCompressedOrUnknownFormatIsKeptAsItIs(uint format)
+    [InlineData(0x3420u, HumanBc7SkipKind.AlreadyCompressed, "already block-compressed (BC1)")]
+    [InlineData(0x3430u, HumanBc7SkipKind.AlreadyCompressed, "already block-compressed (BC2)")]
+    [InlineData(0x3431u, HumanBc7SkipKind.AlreadyCompressed, "already block-compressed (BC3)")]
+    [InlineData(0x6120u, HumanBc7SkipKind.AlreadyCompressed, "already block-compressed (BC4)")]
+    [InlineData(0x6230u, HumanBc7SkipKind.AlreadyCompressed, "already block-compressed (BC5)")]
+    [InlineData(0x6330u, HumanBc7SkipKind.AlreadyCompressed, "already block-compressed (BC6H)")]
+    [InlineData(HumanTexFile.FormatBc7, HumanBc7SkipKind.AlreadyCompressed, "already block-compressed (BC7)")]
+    [InlineData(0x2460u, HumanBc7SkipKind.Unsupported,
+        "a floating-point format (R16G16B16A16F) for high-range or data values, which BC7 cannot hold; it would need a different target")]
+    [InlineData(0x2150u, HumanBc7SkipKind.Unsupported,
+        "a floating-point format (R32F) for high-range or data values, which BC7 cannot hold; it would need a different target")]
+    [InlineData(0x1130u, HumanBc7SkipKind.Unsupported, "one byte per pixel already (L8), so BC7 would not make it smaller")]
+    [InlineData(0x1131u, HumanBc7SkipKind.Unsupported, "one byte per pixel already (A8), so BC7 would not make it smaller")]
+    [InlineData(0x1440u, HumanBc7SkipKind.Unsupported, "16-bit colour (B4G4R4A4), which this revision does not convert")]
+    [InlineData(0x1441u, HumanBc7SkipKind.Unsupported, "16-bit colour (B5G5R5A1), which this revision does not convert")]
+    [InlineData(0x1452u, HumanBc7SkipKind.Unsupported, "a format this revision does not convert (0x1452)")]
+    [InlineData(0x4250u, HumanBc7SkipKind.Unsupported, "a format this revision does not convert (0x4250)")]
+    [InlineData(0x0u, HumanBc7SkipKind.Unsupported, "a format this revision does not convert (0x0000)")]
+    public void ABlockCompressedOrUnsupportedFormatIsKeptWithItsGroupAndReason(uint format, HumanBc7SkipKind kind, string reason)
     {
         var header = Header(HumanTexFile.TextureType2D, format, 64, 64, 1, 1, 0, [0, 0, 0], [80]);
-        Assert.Equal("not an uncompressed 32-bit colour texture", HumanTexFile.SourceProblem(HumanTexFile.ReadHeader(header)!, 80 + 64 * 64 * 4));
+        Assert.Equal(((HumanBc7SkipKind, string)?)(kind, reason), HumanTexFile.Classify(HumanTexFile.ReadHeader(header)!, 80 + 64 * 64 * 4));
+        Assert.Equal(reason, HumanTexFile.SourceProblem(HumanTexFile.ReadHeader(header)!, 80 + 64 * 64 * 4));
     }
 
     [Fact]
@@ -158,8 +198,10 @@ public sealed class HumanBc7Tests : IDisposable
     {
         var (width, height, mips) = flaw switch
         {
-            "not-power" => (96, 64, 1),
-            "too-large" => (8192, 4, 1),
+            // Changed expectation (BC7 r4): 96 x 64 and 8192 x 4 are converted now; the flaws are a side that is not a
+            // whole block, a side over the 8192 bound, and a side smaller than one block.
+            "not-power" => (98, 64, 1),
+            "too-large" => (8196, 4, 1),
             "too-small" => (2, 2, 1),
             "too-many-mips" => (16, 16, 6),
             _ => (16, 16, 2),
@@ -240,11 +282,17 @@ public sealed class HumanBc7Tests : IDisposable
     }
 
     [Fact]
-    public void TheSizeBoundsAreTheCapsWithEveryMip()
+    public void TheSizeBoundsAreP256AndTheSideCapWithEveryMip()
     {
-        // 4096 x 4096 x 4 bytes with all 13 mips (down to 1 x 1) is 89,478,484 bytes of levels; BC7 stores each 4x4 block (or smaller tail mip) in 16 bytes: 22,369,648.
-        Assert.Equal(80 + 89_478_484L, HumanTexFile.MaximumSourceBytes);
-        Assert.Equal(80 + 22_369_648L, HumanTexFile.MaximumOutputBytes);
+        // Changed expectation (BC7 r4): the side cap is 8192. A source is bounded by P256 (256 MiB a file) before the cap.
+        // BC7 at 8192 x 8192 with the 13 mips the table holds (down to 2 x 2) is 89,478,496 bytes of levels: each 4 x 4
+        // block (or smaller tail mip) in 16 bytes. With a 256 MiB copy, that worst case (about 341 MiB) fits the 512 MiB
+        // workspace budget; at 16384 the levels alone would be 357,913,936 bytes, and it would not.
+        Assert.Equal(268_435_456L, HumanTexFile.MaximumSourceBytes);
+        Assert.Equal(AppearanceLimits.MaximumBlobBytes, HumanTexFile.MaximumSourceBytes);
+        Assert.Equal(80 + 89_478_496L, HumanTexFile.MaximumOutputBytes);
+        Assert.True(HumanTexFile.MaximumSourceBytes + HumanTexFile.MaximumOutputBytes <= HumanBc7Conversion.DefaultBudgetBytes);
+        Assert.Equal(8192, HumanTexFile.MaximumSide);
     }
 
     // ---------- the lease lock: real files, real sharing ----------
@@ -507,7 +555,8 @@ public sealed class HumanBc7Tests : IDisposable
     [Fact]
     public async Task WithNothingEligibleThePlanIsUnchangedAndTheConverterIsNeverAsked()
     {
-        var plan = await Plan(Local(Write("top.mdl", Bytes(64)), Model), Local(Write("norm.tex", Tex(HumanTexFile.FormatB8G8R8A8, 16, 16, 1)), Normal),
+        // Changed fixture (BC7 r4): an uncompressed normal map is converted now, so the kept texture is an index map.
+        var plan = await Plan(Local(Write("top.mdl", Bytes(64)), Model), Local(Write("id.tex", Tex(HumanTexFile.FormatB8G8R8A8, 16, 16, 1)), IndexMap),
             Local(Write("bc5.tex", Tex(0x6230, 16, 16, 1)), Base));
         var converter = new FakeConverter { Refusal = "must not be asked" };
 
@@ -516,6 +565,9 @@ public sealed class HumanBc7Tests : IDisposable
         Assert.Same(plan, result.Plan);
         Assert.Null(result.Lease);
         Assert.Equal((0, 3), (result.Converted, result.Kept));
+        Assert.Equal(1, result.OtherFiles);
+        Assert.Equal(new[] { HumanBc7SkipKind.AlreadyCompressed, HumanBc7SkipKind.Unsupported },
+            result.Skipped!.Select(skip => skip.Kind).Order().ToArray());
         Assert.Equal(0, converter.Asked + converter.Started);
         Assert.False(Directory.Exists(convert));
     }
@@ -1191,7 +1243,10 @@ public sealed class HumanBc7Tests : IDisposable
         var stored = entry.Paths.Single(path => path.GamePath == Base).Blob!;
         Assert.NotEqual(Hash(original), stored);
         Assert.True(File.Exists(Path.Combine(catalogue, "blobs", stored + ".blob")));
-        Assert.Contains(result.Lines, line => line.StartsWith("BC7: 1 texture(s) converted, 1 file(s) kept as they are", StringComparison.Ordinal));
+        // Changed wording (BC7 r4): the kept files are split into textures by group and other files.
+        Assert.Contains("BC7: 1 texture(s) converted; 0 texture(s) kept as they are (0 already compressed, 0 unsupported format or use, " +
+            "0 invalid, 0 over a resource bound); 1 other file(s) unchanged", result.Lines);
+        Assert.Empty(result.Bc7Details);
         Assert.Equal(original, File.ReadAllBytes(source));
         Assert.Empty(Directory.EnumerateFileSystemEntries(convert));
     }
@@ -1199,7 +1254,8 @@ public sealed class HumanBc7Tests : IDisposable
     [Fact]
     public async Task ASaveWithBc7AndNothingEligibleStoresWhatASaveWithoutItStores()
     {
-        var read = Read(Local(Write("top.mdl", Bytes(64)), Model), Local(Write("norm.tex", Tex(HumanTexFile.FormatB8G8R8A8, 16, 16, 1)), Normal));
+        // Changed fixture (BC7 r4): an uncompressed normal map is converted now, so the kept texture is an index map.
+        var read = Read(Local(Write("top.mdl", Bytes(64)), Model), Local(Write("id.tex", Tex(HumanTexFile.FormatB8G8R8A8, 16, 16, 1)), IndexMap));
         var converter = new FakeConverter();
 
         var with = await HumanCatalogueCapture.CaptureAsync("With", new HumanCatalogueStore(catalogue), _ => Task.FromResult(new HumanCatalogueReadResult(read, null)),
@@ -1211,7 +1267,9 @@ public sealed class HumanBc7Tests : IDisposable
         Assert.Equal(without.Entry!.Paths, with.Entry!.Paths);
         Assert.Equal(without.Entry.Blobs, with.Entry.Blobs);
         Assert.Equal(without.Entry.Counts, with.Entry.Counts);
-        Assert.Contains(with.Lines, line => line.StartsWith("BC7: 0 texture(s) converted", StringComparison.Ordinal));
+        Assert.Contains(with.Lines, line => line.StartsWith("BC7: 0 texture(s) converted; 1 texture(s) kept as they are (0 already compressed, 1 unsupported", StringComparison.Ordinal));
+        Assert.Equal(new[] { "BC7 kept v01_c0101e0001_top_id.tex: " + HumanBc7Eligibility.IndexMap }, with.Bc7Details);
+        Assert.Empty(without.Bc7Details);
     }
 
     [Fact]
