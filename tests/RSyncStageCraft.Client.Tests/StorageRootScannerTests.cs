@@ -55,6 +55,23 @@ public sealed class StorageRootScannerTests : IDisposable
     }
 
     [Fact]
+    public void AScanAtTheDefaultCacheLimitStatesTheOwnersTwentyGiB()
+    {
+        // Settings' scan, a switch's preview and the prospective session all pass AppearanceBlobCache.DefaultLimitBytes.
+        var data = Data("default-limit");
+        Directory.CreateDirectory(data);
+        var before = Snapshot(data);
+
+        var result = Scanner().Scan(data, AppearanceBlobCache.DefaultLimitBytes, claimed: false, StorageRootScanner.DefaultBound, CancellationToken.None);
+
+        Assert.True(result.Complete);
+        Assert.Equal(21_474_836_480L, result.CacheLimitBytes);
+        Assert.False(result.OverLimit);
+        Assert.Contains("within the 20.0 GiB limit", result.Describe(), StringComparison.Ordinal);
+        Assert.Equal(before, Snapshot(data));
+    }
+
+    [Fact]
     public async Task RscsOwnEmptyLayoutIsNotOwnerContent()
     {
         var data = Data("layout");

@@ -14,7 +14,7 @@ public sealed record StorageClearDownloadsRequest(string Format, string Catalogu
 
 /// <summary>
 /// r6 (design section 5.1): "Clear old downloads". An old root keeps its
-/// download cache (up to 10 GiB) after a redirect; this deletes that cache's
+/// download cache (up to its limit, 20 GiB by default) after a redirect; this deletes that cache's
 /// files. It deletes files, so it is guarded like a move:
 /// <list type="bullet">
 /// <item>it is recorded now and carried out only at a load, under the

@@ -277,8 +277,9 @@ public sealed class AppearanceCacheReservation : IDisposable
 /// blob's lock so a verified download can take its place.</item>
 /// <item>Validation, removal and publication of a hash are serialized by a
 /// per-hash lock (one cache instance per folder).</item>
-/// <item>Size limit: 10 GiB by default,
-/// adjustable from 2 to 64 GiB. Stored entries plus the space reserved for
+/// <item>Size limit: 20 GiB by default (owner decision 2026-12-06; a
+/// capacity, never preallocated, and separate from the saved looks' own
+/// budget), adjustable from 2 to 64 GiB. Stored entries plus the space reserved for
 /// temporary files never exceed it: every temporary file is written only
 /// within a reservation of its bound. To make room the least recently used
 /// entries are evicted (an entry's modification time records its last
@@ -301,7 +302,8 @@ public sealed class AppearanceBlobCache
     public const string BlobsFolder = "blobs";
     public const string TemporaryFolder = "tmp";
 
-    public const long DefaultLimitBytes = 10L * 1024 * 1024 * 1024;
+    /// <summary>The owner's 20 GiB (21,474,836,480 bytes) of 2026-12-06, which replaced 10 GiB. Logical stored bytes, as before.</summary>
+    public const long DefaultLimitBytes = 20L * 1024 * 1024 * 1024;
     public const long MinimumLimitBytes = 2L * 1024 * 1024 * 1024;
     public const long MaximumLimitBytes = 64L * 1024 * 1024 * 1024;
 
