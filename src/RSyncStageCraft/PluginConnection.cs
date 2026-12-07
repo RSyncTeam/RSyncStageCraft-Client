@@ -552,7 +552,7 @@ internal sealed class PluginConnection
                 freed = onFramework.Wait(ShutdownWait) ? onFramework.Result : 0;
             }
             if (freed > 0)
-                log($"RSC freed {freed} scene object(s) on unload.");
+                log.Routine($"RSC freed {freed} scene object(s) on unload.");
             ReportAbandonedActors();
 
             // Dalamud disposes on the framework thread, which the bounded wait
@@ -789,7 +789,7 @@ internal sealed class PluginConnection
         if (suppressed == actorsWereSuppressed)
             return;
         actorsWereSuppressed = suppressed;
-        log(suppressed
+        log.Routine(suppressed
             ? $"RSC actors hidden on this client: {state.Describe()}."
             : "RSC actors shown again (no GPose or cutscene).");
         if (suppressed)
@@ -834,7 +834,7 @@ internal sealed class PluginConnection
         try
         {
             var catalog = DalamudFurnitureData.LoadCatalog(data);
-            log($"RSC furniture catalogue: {catalog.Count} items.");
+            log.Routine($"RSC furniture catalogue: {catalog.Count} items.");
             return catalog;
         }
         catch (Exception exception)
@@ -851,7 +851,7 @@ internal sealed class PluginConnection
         {
             var links = DalamudActorData.LoadNameLinks();
             var catalog = ActorCatalog.Build(data, resolver, links, data.NameOf);
-            log($"RSC actor catalogue: {catalog.Count} creatures ({links.BaseCount} named rows linked).");
+            log.Routine($"RSC actor catalogue: {catalog.Count} creatures ({links.BaseCount} named rows linked).");
             return catalog;
         }
         catch (Exception exception)
@@ -868,7 +868,7 @@ internal sealed class PluginConnection
         try
         {
             var stains = DalamudFurnitureData.LoadStains(data);
-            log($"RSC housing stains: {stains.Entries.Count}.");
+            log.Routine($"RSC housing stains: {stains.Entries.Count}.");
             return stains;
         }
         catch (Exception exception)

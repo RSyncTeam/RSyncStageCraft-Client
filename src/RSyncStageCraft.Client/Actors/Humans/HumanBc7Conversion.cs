@@ -104,6 +104,13 @@ public static class HumanBc7Conversion
     /// <summary>BC7 r4: the most per-texture detail lines a save reports; the rest are counted in one closing line.</summary>
     public const int MaximumDetailLines = 32;
 
+    /// <summary>Grouped revision C7: the compact result for the Saved looks panel: the converted and kept texture counts.</summary>
+    public static string Compact(HumanBc7Result result)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+        return $"BC7: {result.Converted} texture(s) converted, {result.Skipped?.Count ?? 0} kept";
+    }
+
     /// <summary>
     /// BC7 r4, the save's one summary line: the converted count, the kept textures by group, and the other files. The
     /// groups answer "why was nothing converted" without a per-file list (<see cref="Details"/> has that).

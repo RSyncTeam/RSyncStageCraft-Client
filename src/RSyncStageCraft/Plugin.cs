@@ -27,6 +27,14 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static ICommandManager CommandManager { get; private set; } = null!;
 #endif
 
+    /// <summary>
+    /// Grouped revision C2: the game log sink. A Release build logs a problem
+    /// as a warning and routine status at Debug (hidden at the default
+    /// level); a development build logs both at Information, as before.
+    /// </summary>
+    internal static readonly RscLogSink LogSink = new(
+        message => Log.Information(message), message => Log.Warning(message), message => Log.Debug(message), DevelopmentBuild.Enabled);
+
     public Plugin()
     {
         Observations = new RuntimeObservationTrace(PublishObservation);
@@ -58,7 +66,7 @@ public sealed class Plugin : IDalamudPlugin
 #if RSC_DEVELOPMENT
                 CommandManager,
 #endif
-                message => Log.Information(message));
+                LogSink.Problem);
             Connection = connection;
             Observations.Record("bootstrap.connection-ready");
             ui = new PluginUi(
@@ -69,10 +77,11 @@ public sealed class Plugin : IDalamudPlugin
                 TextureProvider,
                 () => Location.Current,
                 () => Location.Pose,
-                message => Log.Information(message));
+                LogSink.Problem);
             Ui = ui;
             Observations.Record("bootstrap.complete");
-            Log.Information(
+            // C2 (D2): no routine Information line in Release; the run id is also in Settings ("Copy diagnostic id").
+            LogSink.Routine(
                 $"RSyncStageCraft production bootstrap loaded; observation run " +
                 $"{Observations.RunId:N}.");
         }
@@ -108,7 +117,7 @@ public sealed class Plugin : IDalamudPlugin
     }
 
     private static void PublishObservation(RuntimeObservation observation) =>
-        Log.Information(
+        LogSink.Routine(
             $"RSyncStageCraft observation run={observation.RunId:N} " +
             $"sequence={observation.Sequence} " +
             $"thread={observation.ManagedThreadId} " +

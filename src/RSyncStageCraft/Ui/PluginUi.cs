@@ -465,6 +465,10 @@ internal sealed class PluginUi : IDisposable
 
         // ---- Settings ------------------------------------------------------
 
+        internal const string CopyDiagnosticIdLabel = "Copy diagnostic id##about-run-id";
+        internal const string CopyDiagnosticIdNote =
+            "Copies this load's diagnostic id, for a problem report. It names this plugin load only, not you or your PC.";
+
         private void DrawSettings()
         {
             // Exactly the sections in PluginNavigation; Release has no Development section.
@@ -492,6 +496,13 @@ internal sealed class PluginUi : IDisposable
                     case SettingsSection.About:
                         foreach (var line in AboutLines.For(typeof(PluginUi).Assembly.GetName().Version))
                             ImGui.TextUnformatted(line);
+                        // C2 (D2): the run id is no longer logged at the default level; it is copied here when a report needs it.
+                        if (status.RunId is { } runId)
+                        {
+                            if (ImGui.Button(CopyDiagnosticIdLabel))
+                                ImGui.SetClipboardText(runId.ToString("N"));
+                            HumanLookControls.ItemTooltip(CopyDiagnosticIdNote);
+                        }
                         break;
                 }
                 ImGui.Spacing();

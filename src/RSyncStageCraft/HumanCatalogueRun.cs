@@ -156,7 +156,8 @@ internal sealed class HumanCatalogueRun
         this.objects = objects ?? throw new ArgumentNullException(nameof(objects));
         this.creaturePlaces = creaturePlaces ?? throw new ArgumentNullException(nameof(creaturePlaces));
         ArgumentNullException.ThrowIfNull(log);
-        this.log = line => { Debug.Record(line); log(line); };
+        // C2: every line is still recorded for the diagnostics view, and routine lines stay routine on the way to the game log.
+        this.log = RscLog.Wrap(log, line => Debug.Record(line));
         ArgumentException.ThrowIfNullOrWhiteSpace(configDirectory);
         // Live data root: the saved looks' folder, store and refusal are the current session's; the shared humans' journal stays in
         // the settings folder. A session's data-root journal (retained.json) and the same-process marker are read when the session
@@ -200,7 +201,7 @@ internal sealed class HumanCatalogueRun
                 GameStateExit, sharedServices, () => shared?.Busy == true, creaturePlaces, configDirectory, process, journalRefusal, admission, this.log);
         }
 #endif
-        log("RSC HV-5 runner loaded: human looks are available in Appearances." +
+        log.Routine("RSC HV-5 runner loaded: human looks are available in Appearances." +
             (shared is null ? " Shared humans are unavailable." : string.Empty));
         if (journalRefusal is not null)
             log("RSC HV-5: " + journalRefusal + ".");
@@ -313,7 +314,7 @@ internal sealed class HumanCatalogueRun
             // The automatic list's refusal is silent: it is asked again later (RequestQuietList).
             if (quiet)
                 return;
-            log(line);
+            log.Routine(line);
             Debug.SaveEnded(ticket, false, null, line);
         }
 
@@ -331,7 +332,7 @@ internal sealed class HumanCatalogueRun
         // Candidate S: the redraw runs here, on the framework thread, once, with its own gates.
         if (chosen == HumanCatalogueManageCommand.Redraw)
         {
-            log(LogPrefix + HumanPlayerRedraw.Request(RedrawRefusal, () => locator.LocalPlayer() is { } player && locator.IsStill(player)
+            log.Routine(LogPrefix + HumanPlayerRedraw.Request(RedrawRefusal, () => locator.LocalPlayer() is { } player && locator.IsStill(player)
                 ? player.ObjectIndex : null, index => redraw.Redraw(index)));
             return;
         }
@@ -584,7 +585,7 @@ internal sealed class HumanCatalogueRun
 #else
         const string waiting = "RSC HV-5 refused: a step is already waiting for the next update.";
 #endif
-        log(waiting);
+        log.Routine(waiting);
         Debug.SaveEnded(ticket, false, null, waiting);
         return false;
     }
@@ -620,6 +621,10 @@ internal sealed class HumanCatalogueRun
     private HumanCatalogueStore Store() =>
         sessions.Current?.Store() ?? throw new InvalidOperationException("No storage session is current.");
 
+    /// <summary>C7: the save's BC7 result for the Saved looks panel (compact line and full summary); null for a save without BC7.</summary>
+    private static AppearanceBc7Outcome? Bc7Outcome(HumanCatalogueCaptureResult result) =>
+        result.Bc7Summary is { } summary && result.Bc7Short is { } compact ? new AppearanceBc7Outcome(compact, summary) : null;
+
     /// <summary>
     /// BC7 r4: each kept texture's reason (bounded, path-free), in a Debug build only. A Release build keeps the save's one
     /// summary line, whose groups already say why textures were kept.
@@ -628,7 +633,7 @@ internal sealed class HumanCatalogueRun
     {
 #if RSC_DEVELOPMENT
         foreach (var line in result.Bc7Details)
-            Say(LogPrefix + line);
+            SayRoutine(LogPrefix + line);
 #else
         _ = result;
 #endif
@@ -639,6 +644,13 @@ internal sealed class HumanCatalogueRun
     {
         if (!shutDown)
             log(line);
+    }
+
+    /// <summary>C2: a routine line (a listing, a save's own lines, a refusal the Save popup shows), unless unloading has begun.</summary>
+    private void SayRoutine(string line)
+    {
+        if (!shutDown)
+            log.Routine(line);
     }
 
     /// <summary>
@@ -662,11 +674,11 @@ internal sealed class HumanCatalogueRun
             quietListLog.Clear();
             if (quiet)
                 return true;
-            Say($"RSC HV-5 catalogue: {list.Entries.Count} entr{(list.Entries.Count == 1 ? "y" : "ies")}, {list.UnreadableEntries} unreadable, " +
+            SayRoutine($"RSC HV-5 catalogue: {list.Entries.Count} entr{(list.Entries.Count == 1 ? "y" : "ies")}, {list.UnreadableEntries} unreadable, " +
                 $"{list.OrphanFiles} unreferenced file(s), {list.UsedBytes} of {list.LimitBytes} byte(s) used.");
             foreach (var entry in list.Entries)
             {
-                Say($"RSC HV-5 \"{entry.Label}\" {entry.ShortId}: captured {entry.CapturedUtc:u}, {entry.GamePaths} game path(s), {entry.Files} file(s), " +
+                SayRoutine($"RSC HV-5 \"{entry.Label}\" {entry.ShortId}: captured {entry.CapturedUtc:u}, {entry.GamePaths} game path(s), {entry.Files} file(s), " +
                     $"{entry.Bytes} byte(s), {entry.Outside} outside the mod folder left out, {(entry.Complete ? "complete" : "INCOMPLETE")}, " +
                     (entry.Skeleton is { } group ? $"skeleton c{group.RaceCode:D4} ({group.Members.Count}, deformer {(group.Deformer ? "yes" : "no")})" : "no skeleton group") +
                     $", game {entry.Versions.Game ?? "unknown"}, Penumbra {entry.Versions.Penumbra ?? "unknown"}, Glamourer {entry.Versions.Glamourer ?? "unknown"}, " +
@@ -728,21 +740,25 @@ internal sealed class HumanCatalogueRun
                 foreach (var line in result.RefusalDiagnostics)
                     Say(LogPrefix + line);
                 SayBc7Details(result);
-                Say(ended);
-                Debug.SaveEnded(ticket, false, null, ended);
+                // C2: the refusal itself is shown in the Save popup; its BC7 workspace lines above stay problems.
+                SayRoutine(ended);
+                Debug.SaveEnded(ticket, false, null, ended, bc7: Bc7Outcome(result));
                 return;
             }
             foreach (var line in result.Lines)
-                Say(LogPrefix + line);
+                SayRoutine(LogPrefix + line);
             SayBc7Details(result);
             // T-1 r1: the entry is written whatever the reload does; a failed reload is its own result, never "not saved".
             var listed = ticket != 0 && List();
-            Debug.SaveEnded(ticket, true, entry.ShortId, AppearanceSaveOutcome.SavedText(entry.Label, entry.ShortId, listed), listed);
+            Debug.SaveEnded(ticket, true, entry.ShortId, AppearanceSaveOutcome.SavedText(entry.Label, entry.ShortId, listed), listed, Bc7Outcome(result));
             return;
         }
         catch (OperationCanceledException)
         {
             ended = "RSC HV-5 capture cancelled; no entry was written.";
+            SayRoutine(ended);
+            Debug.SaveEnded(ticket, false, null, ended);
+            return;
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {

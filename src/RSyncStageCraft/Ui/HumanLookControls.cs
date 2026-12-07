@@ -60,6 +60,8 @@ internal sealed class HumanLookControls
     private string? revealId;
     private string? saveNotice;
     private string? lastSave;
+    // Grouped revision C7: the last save's BC7 result (compact line, full summary on its marker); null without BC7.
+    private AppearanceBc7Outcome? lastSaveBc7;
     private bool closeSavePopup;
     // BC7 brief r4: the Save popup's option, for the next save only (cleared each time the popup opens; never remembered).
     private bool saveBc7;
@@ -185,6 +187,7 @@ internal sealed class HumanLookControls
         {
             saveTicket = 0;
             lastSave = outcome.Text;
+            lastSaveBc7 = outcome.Bc7;
             switch (step)
             {
                 case AppearanceSaveStep.Revealed:
@@ -234,6 +237,12 @@ internal sealed class HumanLookControls
             ImGui.PushTextWrapPos(0f);
             ImGui.TextUnformatted("Last save: " + saved);
             ImGui.PopTextWrapPos();
+            // C7: a BC7 save's counts in one short line; the groups (why textures were kept) on its marker. Not logged in Release.
+            if (lastSaveBc7 is { } bc7)
+            {
+                ImGui.TextDisabled(bc7.Compact);
+                Info(bc7.Summary);
+            }
         }
 
         // T-1: a modal popup with no close button of its own; Close is disabled while its save runs.

@@ -1,5 +1,6 @@
 using System.Numerics;
 using RSyncStageCraft.Core.Appearance;
+using RSyncStageCraft.Core.Diagnostics;
 
 namespace RSyncStageCraft.Core.Actors.Humans;
 
@@ -590,7 +591,7 @@ public sealed class HumanActorBaseline
             return Lost(lostAfterCopies);
         var copied = backend.ReadFacts(address);
         var customizeFilled = copied.Customize is { Length: HumanPuppetFacts.CustomizeLength } bytes && bytes[0] != 0;
-        log(prefix + $"after the copies: kind {ActorObjectKinds.Describe(copied.RawKind)} (created {ActorObjectKinds.Describe(created.RawKind)}), " +
+        log.Routine(prefix + $"after the copies: kind {ActorObjectKinds.Describe(copied.RawKind)} (created {ActorObjectKinds.Describe(created.RawKind)}), " +
             $"name kept {(string.Equals(copied.Name, name, StringComparison.Ordinal) && copied.NameTerminated ? "yes" : "no")}, " +
             $"customize filled {customizeFilled}, human model {copied.HasHumanModel} (no draw object before the draw)" +
             (plan is null ? "." : $"; player {Bytes(backend.ReadFacts(player).Customize)}, actor {Bytes(copied.Customize)}, entry {Bytes(plan)}."));
@@ -627,13 +628,13 @@ public sealed class HumanActorBaseline
                 if (!string.Equals(initialized.Name, name, StringComparison.Ordinal) || !initialized.NameTerminated ||
                     initialized.RawKind != PlayerKind || initialized.HasHumanModel)
                     return Halt("identity", "the name, the kind or the undrawn state did not read back after the customization", candidate);
-                log(prefix + $"customization: all 26 bytes written to the hidden, undrawn actor and read back (25 bytes and byte 7's Highlights bit from the entry's export) " +
+                log.Routine(prefix + $"customization: all 26 bytes written to the hidden, undrawn actor and read back (25 bytes and byte 7's Highlights bit from the entry's export) " +
                     $"({Bytes(afterCopies)} after the copies; {Bytes(read)} now); byte 7's unexported bits: policy " +
                     $"{HumanCustomizeInitialization.Policy}, the receiver's own kept, not the saved look's; the player was only read.");
             }
             else
             {
-                log(prefix + $"customization: the copies already carry every byte ({Bytes(plan)}); nothing written; byte 7's unexported bits: " +
+                log.Routine(prefix + $"customization: the copies already carry every byte ({Bytes(plan)}); nothing written; byte 7's unexported bits: " +
                     $"policy {HumanCustomizeInitialization.Policy}.");
             }
             candidate.Initialized = expected;
@@ -642,7 +643,7 @@ public sealed class HumanActorBaseline
             candidate.Plan = plan;
             // No Customize+ apply unless the test scale (D14) or the entry's profile (M3) was asked for; the detach still runs.
             candidate.CustomizePlusTried = !plan.AppliesProfile;
-            log(prefix + "match: the actor's race, clan, gender and body type are the entry's.");
+            log.Routine(prefix + "match: the actor's race, clan, gender and body type are the entry's.");
         }
 
         // 4b. HV-4 only: the home world alone, on the proven actor, after the copies and before the
@@ -669,7 +670,7 @@ public sealed class HumanActorBaseline
                 _ when copied.HomeWorld == backend.ReadFacts(player).HomeWorld => "the player's world",
                 _ => "another world",
             };
-            log(prefix + $"home world: after the copies {left}, written {HumanActorW3.WorldId} (W-3), read back {worlded.HomeWorld}.");
+            log.Routine(prefix + $"home world: after the copies {left}, written {HumanActorW3.WorldId} (W-3), read back {worlded.HomeWorld}.");
         }
 
         // 5. Beside the player, facing them (HV-6: at the plan's placement instead); untargetable.
@@ -686,7 +687,7 @@ public sealed class HumanActorBaseline
 
         // HV-6 G8 r1: a spawn from an entry assigns its collection before the first draw; HV-1 to HV-4 draw first, as before.
         candidate.Phase = plan is null ? HumanActorPhase.WaitingForReady : HumanActorPhase.AssigningBeforeDraw;
-        log(prefix + $"spawned at global index {candidate.GlobalIndex}: named, player kind, {(plan?.Placement is null ? "placed beside you" : "placed where it was shared")}, untargetable, " +
+        log.Routine(prefix + $"spawned at global index {candidate.GlobalIndex}: named, player kind, {(plan?.Placement is null ? "placed beside you" : "placed where it was shared")}, untargetable, " +
             (plan is null ? "alpha 0; waiting to draw." : "alpha 0; its collection is assigned before the first draw."));
         return true;
     }
@@ -829,7 +830,7 @@ public sealed class HumanActorBaseline
                     backend.EnableDraw(current.Address);
                     current.DrawUpdate = current.Updates;
                     current.Phase = HumanActorPhase.WaitingForModel;
-                    log(prefix + $"ready to draw after {current.Updates} update(s); draw requested at alpha 0" +
+                    log.Routine(prefix + $"ready to draw after {current.Updates} update(s); draw requested at alpha 0" +
                         (current.AssignedBeforeDraw ? ", under the assigned collection." : "."));
                 }
                 else if (current.Updates - readyFrom > ReadyLimit)
@@ -842,7 +843,7 @@ public sealed class HumanActorBaseline
                 {
                     if (penumbra is not null)
                     {
-                        log(prefix + $"drawn: human model after {current.Updates - current.DrawUpdate} update(s), still alpha 0.");
+                        log.Routine(prefix + $"drawn: human model after {current.Updates - current.DrawUpdate} update(s), still alpha 0.");
                         // G8 r1: the explicit already-assigned path. Penumbra is never applied a second time.
                         if (current.AssignedBeforeDraw)
                         {
@@ -869,7 +870,7 @@ public sealed class HumanActorBaseline
                     }
                     backend.SetAlpha(current.Address, 1f);
                     current.Phase = HumanActorPhase.Visible;
-                    log(prefix + $"visible: human model after {current.Updates - current.DrawUpdate} update(s), alpha 1.");
+                    log.Routine(prefix + $"visible: human model after {current.Updates - current.DrawUpdate} update(s), alpha 1.");
                 }
                 else if (current.Updates - current.DrawUpdate > ModelLimit)
                 {
@@ -888,7 +889,7 @@ public sealed class HumanActorBaseline
                     current.RebuildUpdate = current.Updates;
                     current.RebuiltUpdate = -1;
                     current.Phase = HumanActorPhase.WaitingForRebuild;
-                    log(prefix + $"undrawn: no human draw object after the undraw, ready again after {current.Updates - current.UndrawUpdate} " +
+                    log.Routine(prefix + $"undrawn: no human draw object after the undraw, ready again after {current.Updates - current.UndrawUpdate} " +
                         "update(s); draw requested again at alpha 0.");
                 }
                 else if (current.Updates - current.UndrawUpdate > RedrawLimit)
@@ -933,7 +934,7 @@ public sealed class HumanActorBaseline
                     }
                     backend.SetAlpha(current.Address, 1f);
                     current.Phase = HumanActorPhase.Visible;
-                    log(prefix + $"visible: redrawn after {current.Updates - current.UndrawUpdate} update(s), alpha 1.");
+                    log.Routine(prefix + $"visible: redrawn after {current.Updates - current.UndrawUpdate} update(s), alpha 1.");
                 }
                 else if (current.Updates - current.RebuildUpdate > RedrawLimit)
                 {
@@ -1007,7 +1008,7 @@ public sealed class HumanActorBaseline
             return Lost(lost);
         if (Delete(current) is not { } empty)
             return false;
-        log(prefix + $"removed: deleted, slot empty {(empty ? "yes" : "no")}.");
+        log.Routine(prefix + $"removed: deleted, slot empty {(empty ? "yes" : "no")}.");
         if (!empty)
             Stop ??= "the slot did not read back empty after the delete";
         return empty;
@@ -1019,21 +1020,21 @@ public sealed class HumanActorBaseline
         if (actor is not { } current)
         {
             ReleasePenumbra(-1);
-            log(prefix + $"unload: no actor, residue {Residue}.");
+            log.Report(Residue != 0, prefix + $"unload: no actor, residue {Residue}.");
             return;
         }
         if (OwnershipMismatch(current) is { } lost)
         {
             Lost(lost);
-            log(prefix + $"unload: residue {Residue}.");
+            log.Report(Residue != 0, prefix + $"unload: residue {Residue}.");
             return;
         }
         if (Delete(current) is not { } empty)
         {
-            log(prefix + $"unload: residue {Residue}.");
+            log.Report(Residue != 0, prefix + $"unload: residue {Residue}.");
             return;
         }
-        log(prefix + $"unload: deleted, slot empty {(empty ? "yes" : "no")}, residue {Residue}.");
+        log.Report(Residue != 0 || !empty, prefix + $"unload: deleted, slot empty {(empty ? "yes" : "no")}, residue {Residue}.");
     }
 
     public string Status() => prefix + $"status: {Phase}, stop {(Stop is null ? "none" : "latched")}, residue {Residue}" +
@@ -1090,7 +1091,7 @@ public sealed class HumanActorBaseline
         current.AssignedBeforeDraw = true;
         current.AssignedUpdate = current.Updates;
         current.Phase = HumanActorPhase.WaitingForReady;
-        log(prefix + "assigned before the first draw: the hidden actor has never been drawn; its first draw object is built under " +
+        log.Routine(prefix + "assigned before the first draw: the hidden actor has never been drawn; its first draw object is built under " +
             "the collection.");
     }
 
@@ -1160,7 +1161,7 @@ public sealed class HumanActorBaseline
             Halt("first draw", $"customize byte {changed} changed during the first draw", current);
             return;
         }
-        log(prefix + "first draw: built under the assigned collection with the initialized customization; no Glamourer state appeared " +
+        log.Routine(prefix + "first draw: built under the assigned collection with the initialized customization; no Glamourer state appeared " +
             "(the spawn's key and plugin generation); all 26 bytes read back; rebuilding under the same collection.");
         BeginRebuild(current);
     }
@@ -1206,7 +1207,7 @@ public sealed class HumanActorBaseline
                 Halt("skeleton", skeleton, current);
             return;
         }
-        log(prefix + "phase 1: the actor's base skeleton equals the entry's; the rest of the look is checked after Glamourer; still alpha 0; " +
+        log.Routine(prefix + "phase 1: the actor's base skeleton equals the entry's; the rest of the look is checked after Glamourer; still alpha 0; " +
             "Glamourer next.");
         current.Phase = HumanActorPhase.Dressing;
     }
@@ -1385,14 +1386,14 @@ public sealed class HumanActorBaseline
         current.ShownUpdate = current.Updates;
         if (again)
         {
-            log(prefix + $"visible again: reconfirmation {current.Reconfirmations} held on the current draw object " +
+            log.Routine(prefix + $"visible again: reconfirmation {current.Reconfirmations} held on the current draw object " +
                 $"{current.Updates - current.RedrawnUpdate} update(s) after the redraw was seen (phase 2, " +
                 (current.SkeletonWarnedOn != 0 ? "the base skeleton with the other partials logged as a warning, " : "the whole skeleton, ") +
                 (plan.ShowCheck is not null ? "the deformer re-check, " : "") +
                 "identity, parents, home world, plugin generations and the Glamourer readback); nothing applied again; alpha 1.");
             return;
         }
-        log(prefix + $"visible: shown last, {current.Updates - current.UndrawUpdate} update(s) after the undraw, alpha 1. " +
+        log.Routine(prefix + $"visible: shown last, {current.Updates - current.UndrawUpdate} update(s) after the undraw, alpha 1. " +
             (plan.Deformer
                 ? $"{Matched(current)}; deformer resolved for its collection and equal to the player's" +
                     (plan.ShowCheck is not null ? ", checked again before the show; " : "; not checked again before the show; ") +
@@ -1415,7 +1416,7 @@ public sealed class HumanActorBaseline
         }
         current.Reconfirmations++;
         current.RedrawnUpdate = current.Updates;
-        log(prefix + $"redraw seen while visible: the human draw object was {(seen == 0 ? "lost" : "replaced")} " +
+        log.Routine(prefix + $"redraw seen while visible: the human draw object was {(seen == 0 ? "lost" : "replaced")} " +
             $"{current.Updates - current.ShownUpdate} update(s) after the show; alpha 0 on the update it was seen (a new draw object " +
             "may have been drawn unconfirmed for the frames before it); reconfirming before any show; nothing is applied again.");
         current.Phase = HumanActorPhase.Reconfirming;

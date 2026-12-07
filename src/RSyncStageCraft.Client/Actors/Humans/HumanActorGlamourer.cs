@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using RSyncStageCraft.Core.Diagnostics;
 
 namespace RSyncStageCraft.Core.Actors.Humans;
 
@@ -352,7 +353,7 @@ public sealed class HumanActorGlamourerStage
             if (matching != Slots.Count)
                 return $"glamourer: the readback matched {matching} of {Slots.Count} slot(s); the state is uncertain";
             State = HumanGlamourerState.Applied;
-            log(prefix + $"glamourer: API {glamourer.ApiVersion?.Major}.{glamourer.ApiVersion?.Minor}, Glamourer {RequiredGlamourerVersion}, " +
+            log.Routine(prefix + $"glamourer: API {glamourer.ApiVersion?.Major}.{glamourer.ApiVersion?.Minor}, Glamourer {RequiredGlamourerVersion}, " +
                 $"Penumbra {RequiredPenumbraVersion}; parent -1; probe: no state (twice); apply Success (equipment only, unlocked); " +
                 $"readback {matching} of {Slots.Count} slot(s).");
             return null;
@@ -410,7 +411,7 @@ public sealed class HumanActorGlamourerStage
             if (State is HumanGlamourerState.None)
             {
                 if (key != 0)
-                    log(prefix + "glamourer cleanup: nothing applied; no Glamourer state created by RSC.");
+                    log.Routine(prefix + "glamourer cleanup: nothing applied; no Glamourer state created by RSC.");
                 return null;
             }
             if (State is not (HumanGlamourerState.Applied or HumanGlamourerState.Uncertain))
@@ -446,9 +447,9 @@ public sealed class HumanActorGlamourerStage
             var wasUncertain = State is HumanGlamourerState.Uncertain;
             State = HumanGlamourerState.Reverted;
             RevertedStates++;
-            log(prefix + "glamourer cleanup: revert Success; locked no.");
+            log.Routine(prefix + "glamourer cleanup: revert Success; locked no.");
             // The equipment sources are not readable through the API: "reverted" is RevertState's Success answer.
-            log(prefix + "glamourer residue: 1 in-memory state for this spawn's synthetic name, unlocked, reverted (revert answered Success); " +
+            log.Routine(prefix + "glamourer residue: 1 in-memory state for this spawn's synthetic name, unlocked, reverted (revert answered Success); " +
                 $"{RevertedStates} this load; cleared when Glamourer unloads; nothing deleted.");
             if (wasUncertain)
                 return Fail("the apply's outcome was uncertain; the state was reverted, but the run is not clean");
@@ -499,19 +500,19 @@ public sealed class HumanActorGlamourerStage
             return unlocked;
         if (again)
         {
-            log(prefix + $"glamourer: read back again after the redraw (no apply): equal to the stored reference in every applied field " +
+            log.Routine(prefix + $"glamourer: read back again after the redraw (no apply): equal to the stored reference in every applied field " +
                 $"({HumanGlamourerComparison.Components(read.Json)}; {compared.Unapplied} field(s) the entry does not apply not compared); " +
                 "still locked under this spawn's key; " + WeaponScope(compared));
-            log(prefix + "glamourer: weapon read back again (Equipment.Weapon only): " + HumanGlamourerComparison.WeaponReadback(entry.Reference, read.Json) + ".");
+            log.Routine(prefix + "glamourer: weapon read back again (Equipment.Weapon only): " + HumanGlamourerComparison.WeaponReadback(entry.Reference, read.Json) + ".");
             return null;
         }
-        log(prefix + $"glamourer: API {glamourer.ApiVersion?.Major}.{glamourer.ApiVersion?.Minor}, Glamourer {RequiredGlamourerVersion}, " +
+        log.Routine(prefix + $"glamourer: API {glamourer.ApiVersion?.Major}.{glamourer.ApiVersion?.Minor}, Glamourer {RequiredGlamourerVersion}, " +
             $"Penumbra {RequiredPenumbraVersion}; parent -1; probe: no state (twice); apply Success (flags 0x{(entry.Flags | Lock):X2}: " +
             $"the entry's 0x{entry.Flags:X2} and Glamourer's cooperative lock under this spawn's key); " +
             $"readback equal to the stored reference in every applied field ({HumanGlamourerComparison.Components(read.Json)}; " +
             $"{compared.Unapplied} field(s) the entry does not apply not compared); lock confirmed; " + WeaponScope(compared));
         // Protocol 8: the scoped read-back of the sheathed weapon, after Glamourer's apply (Show and Apply only).
-        log(prefix + "glamourer: weapon read back (Equipment.Weapon only): " + HumanGlamourerComparison.WeaponReadback(entry.Reference, read.Json) + ".");
+        log.Routine(prefix + "glamourer: weapon read back (Equipment.Weapon only): " + HumanGlamourerComparison.WeaponReadback(entry.Reference, read.Json) + ".");
         return null;
     }
 

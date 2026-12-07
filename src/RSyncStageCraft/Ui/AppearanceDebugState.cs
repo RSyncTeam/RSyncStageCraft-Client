@@ -20,7 +20,8 @@ internal sealed record AppearanceDebugSnapshot(
 /// T-1 r1: <see cref="Listed"/> is true only when the reload after the save
 /// replaced the shown list; a save whose reload failed is still saved.
 /// </summary>
-internal sealed record AppearanceSaveOutcome(long Ticket, bool Saved, string? ShortId, string Text, bool Listed = false)
+internal sealed record AppearanceSaveOutcome(long Ticket, bool Saved, string? ShortId, string Text, bool Listed = false,
+    AppearanceBc7Outcome? Bc7 = null)
 {
     internal const string ReloadUnavailable = "saved, list reload unavailable";
 
@@ -46,6 +47,15 @@ internal sealed record AppearanceSaveOutcome(long Ticket, bool Saved, string? Sh
         return char.ToUpperInvariant(reason[0]) + reason[1..];
     }
 }
+
+/// <summary>
+/// Grouped revision C7: a save's BC7 result for the Saved looks panel, so a
+/// Release build shows it without logging it: <see cref="Compact"/> (the
+/// converted and kept texture counts) on the "Last save" line, and
+/// <see cref="Summary"/> (the kept textures by group, and the other files)
+/// on its info marker. No path; the per-texture reasons stay Debug-only.
+/// </summary>
+internal sealed record AppearanceBc7Outcome(string Compact, string Summary);
 
 /// <summary>T-1 r1: what the Save popup does with the last outcome.</summary>
 internal enum AppearanceSaveStep
@@ -132,12 +142,12 @@ internal sealed class AppearanceDebugState
     /// T-1: how the save with <paramref name="ticket"/> ended. Only the last
     /// outcome is kept; the UI acts on it only when the ticket is its own.
     /// </summary>
-    internal void SaveEnded(long ticket, bool saved, string? shortId, string text, bool listed = false)
+    internal void SaveEnded(long ticket, bool saved, string? shortId, string text, bool listed = false, AppearanceBc7Outcome? bc7 = null)
     {
         if (ticket == 0)
             return;
         lock (gate)
-            state = state with { LastSave = new AppearanceSaveOutcome(ticket, saved, saved ? shortId : null, text, saved && listed) };
+            state = state with { LastSave = new AppearanceSaveOutcome(ticket, saved, saved ? shortId : null, text, saved && listed, bc7) };
     }
 
     /// <summary>

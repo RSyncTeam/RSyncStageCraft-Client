@@ -1,4 +1,5 @@
 using RSyncStageCraft.Core.Appearance;
+using RSyncStageCraft.Core.Diagnostics;
 
 namespace RSyncStageCraft.Core.Actors.Humans;
 
@@ -300,7 +301,7 @@ public sealed class HumanActorPenumbraStage
         if (Split)
         {
             pending = step;
-            log(prefix + $"Penumbra: parent {(parent == -1 ? "-1" : $"{parent}, now -1")}, package {package.Redirects} redirect(s), " +
+            log.Routine(prefix + $"Penumbra: parent {(parent == -1 ? "-1" : $"{parent}, now -1")}, package {package.Redirects} redirect(s), " +
                 $"{package.Swaps} swap(s); the collection, the mod and the assignment follow, one per update.");
             return null;
         }
@@ -376,7 +377,7 @@ public sealed class HumanActorPenumbraStage
         if (Safe(() => penumbra.CollectionFor(step.ActorIndex), null) is not { ObjectValid: true } after || after.EffectiveCollection != id)
             return Undo("the actor does not resolve to the temporary collection");
         var package = step.Package;
-        log(prefix + $"Penumbra: parent {(step.Parent == -1 ? "-1" : $"{step.Parent}, now -1")}, package {package.Redirects} redirect(s), " +
+        log.Routine(prefix + $"Penumbra: parent {(step.Parent == -1 ? "-1" : $"{step.Parent}, now -1")}, package {package.Redirects} redirect(s), " +
             $"{package.Swaps} swap(s), {package.Vanilla} vanilla, {package.Outside} outside the mod folder left out, manipulations " +
             $"{(step.Meta.Length == 0 ? "none" : "yes")}; temporary collection assigned to this actor only, player's collection unchanged; " +
             (step.BeforeFirstDraw ? "the actor is undrawn; drawing under it." : "undrawing to rebuild under it."));
@@ -499,7 +500,7 @@ public sealed class HumanActorPenumbraStage
                 return $"{missingRequired} of {requiredCount} required redirect(s) were not reported for the actor after the redraw" +
                     (byFolder ? $" (missing by folder: {FolderCounts(requiredPaths)})" : "");
             }
-            log(prefix + $"{label}: {requiredCount} of {requiredCount} required redirect(s) reported, {seen.Count} of {holding.Package.Paths.Count} " +
+            log.Routine(prefix + $"{label}: {requiredCount} of {requiredCount} required redirect(s) reported, {seen.Count} of {holding.Package.Paths.Count} " +
                 $"packaged path(s) resolved to the package, 0 elsewhere, {deferred} redirect(s) not yet reported (checked again after Glamourer), " +
                 $"{missingSwaps} swap(s) not reported, {other} other redirect(s); parent -1, temporary collection effective, player's collection unchanged" +
                 (byFolder && deferred > 0 ? $"; not yet reported by folder: {FolderCounts(deferredPaths)}." : "."));
@@ -511,7 +512,7 @@ public sealed class HumanActorPenumbraStage
             return $"{missingRedirects} of {holding.Package.Redirects} packaged redirect(s) were not reported for the actor after the redraw " +
                 $"({missingSwaps} swap(s) not reported" + (byFolder ? $"; missing by folder: {FolderCounts(missingPaths)})" : ")");
         }
-        log(prefix + $"{label}: {seen.Count} of {holding.Package.Paths.Count} packaged path(s) resolved to the package, 0 elsewhere, " +
+        log.Routine(prefix + $"{label}: {seen.Count} of {holding.Package.Paths.Count} packaged path(s) resolved to the package, 0 elsewhere, " +
             $"0 redirect(s) missing, {missingSwaps} swap(s) not reported, {other} other redirect(s); parent -1, temporary collection effective, " +
             "player's collection unchanged.");
         return null;
@@ -545,7 +546,7 @@ public sealed class HumanActorPenumbraStage
         var playerSame = Safe(() => penumbra.CollectionFor(holding.PlayerIndex), null) == holding.Player;
         if (!deleted)
             Residue++;
-        log(prefix + $"Penumbra released: mod removed {(modRemoved ? removal == HumanModRemoval.Removed ? "yes" : "none present" : "no")}, " +
+        log.Report(!deleted || !modRemoved || !playerSame, prefix + $"Penumbra released: mod removed {(modRemoved ? removal == HumanModRemoval.Removed ? "yes" : "none present" : "no")}, " +
             $"collection deleted {(deleted ? "yes" : "no")}, actor off it {actorOff}, player's collection unchanged {(playerSame ? "yes" : "no")}.");
         if (!deleted)
             return "the temporary collection's deletion was not confirmed";
@@ -588,7 +589,7 @@ public sealed class HumanActorPenumbraStage
         if (!deleted)
             Residue++;
         var mod = !holding.ModAdded ? "none added" : !deleted ? "no" : assignedSeen ? "with the collection" : "with the collection only if it was still assigned (not provable)";
-        log(prefix + $"Penumbra released: mod removed {mod}, collection deleted {(deleted ? "yes" : "no")}, actor off it {actorOff}, " +
+        log.Report(!deleted || !playerSame, prefix + $"Penumbra released: mod removed {mod}, collection deleted {(deleted ? "yes" : "no")}, actor off it {actorOff}, " +
             $"player's collection unchanged {(playerSame ? "yes" : "no")}.");
         if (!deleted)
             return "the temporary collection's deletion was not confirmed";

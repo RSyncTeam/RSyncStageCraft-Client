@@ -470,6 +470,12 @@ public sealed record HumanCatalogueCaptureResult(HumanCatalogueEntry? Entry, str
     /// </summary>
     public IReadOnlyList<string> Bc7Details { get; init; } = [];
 
+    /// <summary>Grouped revision C7: the BC7 summary line (also in <see cref="Lines"/>), for the UI; null without a decided BC7 conversion.</summary>
+    public string? Bc7Summary { get; init; }
+
+    /// <summary>Grouped revision C7: the compact BC7 result ("BC7: n texture(s) converted, k kept"), for the UI; null as <see cref="Bc7Summary"/>.</summary>
+    public string? Bc7Short { get; init; }
+
     /// <summary>
     /// A refused save's BC7 workspace lines (bounded and path-free: <see cref="HumanBc7Conversion.WorkspaceLinePrefix"/>),
     /// which the caller shows once with the refusal; empty for a written entry (its caller shows every line) or when there are none.
@@ -523,7 +529,9 @@ public static class HumanCatalogueCapture
         using var use = await store.UseAsync(cancellationToken).ConfigureAwait(false);
         var lines = new List<string>();
         IReadOnlyList<string> bc7Details = [];
-        HumanCatalogueCaptureResult Refuse(string refusal) => new(null, refusal, lines) { Bc7Details = bc7Details };
+        string? bc7Summary = null;
+        string? bc7Short = null;
+        HumanCatalogueCaptureResult Refuse(string refusal) => new(null, refusal, lines) { Bc7Details = bc7Details, Bc7Summary = bc7Summary, Bc7Short = bc7Short };
 
         if (HumanCatalogueLabel.Normalize(labelText, out var labelRefusal) is not { } label)
             return Refuse(labelRefusal!);
@@ -580,7 +588,9 @@ public static class HumanCatalogueCapture
                 lease = conversion.Lease;
                 plan = convertedPlan;
                 // BC7 r4: the groups in one line; each kept texture's reason is in the details.
-                lines.Add(HumanBc7Conversion.Summary(conversion));
+                bc7Summary = HumanBc7Conversion.Summary(conversion);
+                bc7Short = HumanBc7Conversion.Compact(conversion);
+                lines.Add(bc7Summary);
                 bc7Details = HumanBc7Conversion.Details(conversion);
                 // The real sizes: checked again before any copy.
                 (fits, missing) = store.Room(plan.Files.Select(file => file.Blob), entryEstimate);
@@ -679,7 +689,7 @@ public static class HumanCatalogueCapture
             else if (currentProfile)
                 lines.Add($"profile: none stored ({snapshot.ProfileAbsent}, in both reads); " +
                     "temporary profiles, the editor and the global default profile cannot be read");
-            return new HumanCatalogueCaptureResult(entry, null, lines) { Bc7Details = bc7Details };
+            return new HumanCatalogueCaptureResult(entry, null, lines) { Bc7Details = bc7Details, Bc7Summary = bc7Summary, Bc7Short = bc7Short };
         }
         finally
         {

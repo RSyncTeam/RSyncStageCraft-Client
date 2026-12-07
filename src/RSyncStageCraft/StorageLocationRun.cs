@@ -3,6 +3,7 @@ using RSyncStageCraft.Adapters;
 using RSyncStageCraft.Core.Actors.Humans;
 using RSyncStageCraft.Core.Appearance;
 using RSyncStageCraft.Core.Storage;
+using RSyncStageCraft.Core.Diagnostics;
 
 namespace RSyncStageCraft;
 
@@ -147,8 +148,8 @@ internal sealed class StorageLocationRun
                 {
                     startup.Hold?.Dispose();
                     startup.RootHold?.Dispose();
-                    startup.Notes.ToList().ForEach(note => log("RSC storage: " + note));
-                    log("RSC storage: the data root changed while this load started; it is resolved again.");
+                    startup.Notes.ToList().ForEach(note => log.Routine("RSC storage: " + note));
+                    log.Routine("RSC storage: the data root changed while this load started; it is resolved again.");
                     continue;
                 }
             }
@@ -193,7 +194,7 @@ internal sealed class StorageLocationRun
         pendingRoot = startup.PendingRoot;
         hasPending = startup.HasPending;
         foreach (var note in startup.Notes)
-            log("RSC storage: " + note);
+            log.Routine("RSC storage: " + note);
         if (startup is { Kind: StorageStartupKind.MoveStarting, Plan: { } plan })
         {
             var begun = StorageMoveWorker.Begin(layout, plan, lease, process, Guid.NewGuid().ToString("N"), out var refusal);
@@ -203,7 +204,7 @@ internal sealed class StorageLocationRun
                 startup.RootHold?.Dispose();
                 startup.Hold?.Dispose();
                 moveText = $"The move was not started: {refusal}.";
-                log("RSC storage: " + moveText);
+                log.Routine("RSC storage: " + moveText);
             }
             else
             {
@@ -978,7 +979,7 @@ internal sealed class StorageLocationRun
         if (logRepeatedNotes || !notes.SequenceEqual(before))
         {
             foreach (var note in notes)
-                log("RSC storage: " + note);
+                log.Routine("RSC storage: " + note);
         }
         return !notes.Contains(StorageCompressionFolders.LockBusyNote);
     }

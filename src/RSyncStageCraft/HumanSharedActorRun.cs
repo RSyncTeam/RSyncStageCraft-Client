@@ -12,6 +12,7 @@ using RSyncStageCraft.Core.Location;
 using RSyncStageCraft.Core.Protocol;
 using RSyncStageCraft.Core.Receiver;
 using RSyncStageCraft.Core.Storage;
+using RSyncStageCraft.Core.Diagnostics;
 
 namespace RSyncStageCraft;
 
@@ -944,7 +945,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             return;
         waitingReason = reason;
         if (reason is not null)
-            log(LogPrefix + $"shared humans wait: {reason}.");
+            log.Routine(LogPrefix + $"shared humans wait: {reason}.");
     }
 
     /// <summary>
@@ -963,7 +964,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             pipelines[target.ObjectId] = pipeline;
             count = pipelines.Count;
         }
-        log(LogPrefix + $"shared human {pipeline.Short} (bundle {ShortBundle(target.AppearanceBundleId)}): admitted ({count} human pipeline(s)), " +
+        log.Routine(LogPrefix + $"shared human {pipeline.Short} (bundle {ShortBundle(target.AppearanceBundleId)}): admitted ({count} human pipeline(s)), " +
             $"weapon {Weapon(pipeline.Visibility)}; waiting for a download slot.");
     }
 
@@ -998,7 +999,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             }
             lock (gate)
                 preparing++;
-            log(LogPrefix + $"shared human {next.Short}: fetching and preparing ({PreparationSlots} at a time).");
+            log.Routine(LogPrefix + $"shared human {next.Short}: fetching and preparing ({PreparationSlots} at a time).");
             var pipeline = next;
             var token = pipeline.Cancel.Token;
             ports.Background(() => PrepareAsync(pipeline, pipeline.State, pipeline.Visibility, read, token));
@@ -1177,7 +1178,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         }
         var plan = ports.Plan(ready, glamourer, PlacementOf(target), profile, ReadNow, pipeline.Cancel.Token);
         var counts = entry.Counts;
-        log(LogPrefix + $"spawning shared human {pipeline.Short}: versions as recorded; {ready.Holds.Count} file(s) held and verified in the cache; " +
+        log.Routine(LogPrefix + $"spawning shared human {pipeline.Short}: versions as recorded; {ready.Holds.Count} file(s) held and verified in the cache; " +
             $"package {ready.Package.Redirects} redirect(s); skeleton group " +
             (entry.Skeleton is { } group ? $"c{group.RaceCode:D4} ({group.Members.Count}, deformer {(group.Deformer ? "yes" : "no")})" : "none") +
             $"; deformer {(ready.Deformer ? "equal to the player's current one" : "none, on the bundle or the player")}; " +
@@ -1209,7 +1210,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             return;
         pipeline.State = target;
         if (pipeline.Baseline.Move(PlacementOf(target)))
-            log(LogPrefix + $"shared human {pipeline.Short} moved to revision {target.Revision.Value}.");
+            log.Routine(LogPrefix + $"shared human {pipeline.Short} moved to revision {target.Revision.Value}.");
     }
 
     /// <summary>
@@ -1225,7 +1226,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             pipeline.Session.Settle();
             Retire(pipeline);
             Redraw(pipeline);
-            log(LogPrefix + $"shared human {pipeline.Short} {(pipeline.Started ? "removed" : "no longer prepared")}: {pipeline.Leaving}.");
+            log.Routine(LogPrefix + $"shared human {pipeline.Short} {(pipeline.Started ? "removed" : "no longer prepared")}: {pipeline.Leaving}.");
             return;
         }
         // Its baseline's per-update checks keep running while it waits; it takes no progress step.
@@ -1239,7 +1240,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         pipeline.Session.Settle();
         Retire(pipeline);
         Redraw(pipeline);
-        log(LogPrefix + $"shared human {pipeline.Short} removed: {pipeline.Leaving}.");
+        log.Routine(LogPrefix + $"shared human {pipeline.Short} removed: {pipeline.Leaving}.");
     }
 
     /// <summary>Protocol 8, game thread: a pipeline that left for a new weapon setting is admitted again first.</summary>
@@ -1350,7 +1351,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         }
     }
 
-    private void Status() => log(StatusText);
+    private void Status() => log.Routine(StatusText);
 
     /// <summary>The caller's own shared humans in the player's current scene (from the latest desired view), in object-id order.</summary>
     private IReadOnlyList<HumanActorState> OwnHumans(RscUserId self)
@@ -1422,11 +1423,12 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
                 Say($"share refused: {refusal}. Nothing was uploaded.");
                 return;
             }
-            Say((await HumanSharedPublisher.ShareAsync(package, looks, session.Cache, session.Transfer, cancellationToken).ConfigureAwait(false)).Line);
+            var shared = await HumanSharedPublisher.ShareAsync(package, looks, session.Cache, session.Transfer, cancellationToken).ConfigureAwait(false);
+            SayResult(!shared.Shared, shared.Line);
         }
         catch (OperationCanceledException)
         {
-            Say("share cancelled; nothing was published.");
+            SayResult(false, "share cancelled; nothing was published.");
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
@@ -1518,7 +1520,8 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     /// <summary>I1 r1: logs an Upload entry's outcome and publishes it for Appearances (which then refreshes once).</summary>
     private void Uploaded(string line)
     {
-        Say(line);
+        // C2: the outcome is shown in the upload view (uploadView.End), so its line is routine here.
+        SayResult(false, line);
         // TP: the stage is cleared and the outcome set in one write; the count follows, as before.
         uploadView.End(line);
         Interlocked.Increment(ref uploadsEnded);
@@ -1543,7 +1546,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             return result;
         }
         var bundle = bundleId is { Length: >= 8 } ? bundleId[..8] : "?";
-        Say(result.Completed ? $"place (Actors): placed a shared human from bundle {bundle}." : $"place (Actors) refused: {Describe(result)}.");
+        SayResult(!result.Completed, result.Completed ? $"place (Actors): placed a shared human from bundle {bundle}." : $"place (Actors) refused: {Describe(result)}.");
         return result;
     }
 
@@ -1554,7 +1557,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         if (shutDown)
             return new ServerCommandResult(ServerCommandStatus.Invalid, Detail: "The plugin is unloading.");
         var result = await CountedAsync(() => services.Editor.SetHumanTransformAsync(basis, position, yaw, stopping.Token)).ConfigureAwait(false);
-        Say(result.Completed ? $"move (Actors): shared human {ShortId(basis.ObjectId)} done." : $"move (Actors) refused: {Describe(result)}.");
+        SayResult(!result.Completed, result.Completed ? $"move (Actors): shared human {ShortId(basis.ObjectId)} done." : $"move (Actors) refused: {Describe(result)}.");
         return result;
     }
 
@@ -1569,7 +1572,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         if (shutDown)
             return new ServerCommandResult(ServerCommandStatus.Invalid, Detail: "The plugin is unloading.");
         var result = await CountedAsync(() => services.Editor.SetHumanDisplayAsync(basis, visibility, stopping.Token)).ConfigureAwait(false);
-        Say(result.Completed
+        SayResult(!result.Completed, result.Completed
             ? $"weapon (Actors): shared human {ShortId(basis.ObjectId)} set to {Weapon(visibility)}."
             : $"weapon (Actors) refused: {Describe(result)}.");
         return result;
@@ -1582,7 +1585,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         if (shutDown)
             return new ServerCommandResult(ServerCommandStatus.Invalid, Detail: "The plugin is unloading.");
         var result = await CountedAsync(() => services.Editor.DeleteAsync(human, stopping.Token)).ConfigureAwait(false);
-        Say(result.Completed ? $"remove (Actors): shared human {ShortId(human.ObjectId)} done." : $"remove (Actors) refused: {Describe(result)}.");
+        SayResult(!result.Completed, result.Completed ? $"remove (Actors): shared human {ShortId(human.ObjectId)} done." : $"remove (Actors) refused: {Describe(result)}.");
         return result;
     }
 
@@ -1601,11 +1604,12 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
                 Say($"unshare refused: {refusal}.");
                 return;
             }
-            Say((await HumanSharedPublisher.UnshareAsync(package.Manifest.BundleId, session.Transfer, cancellationToken).ConfigureAwait(false)).Line);
+            var unshared = await HumanSharedPublisher.UnshareAsync(package.Manifest.BundleId, session.Transfer, cancellationToken).ConfigureAwait(false);
+            SayResult(!unshared.Unshared, unshared.Line);
         }
         catch (OperationCanceledException)
         {
-            Say("unshare cancelled.");
+            SayResult(false, "unshare cancelled.");
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
@@ -1631,13 +1635,13 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             }
             var result = await services.Editor.PlaceHumanAsync(here, package.Manifest.BundleId.Value, placement.Position, placement.Rotation, cancellationToken)
                 .ConfigureAwait(false);
-            Say(result.Completed
+            SayResult(!result.Completed, result.Completed
                 ? $"placed a shared human from bundle {package.Manifest.BundleId.Value[..8]}."
                 : $"place refused: {Describe(result)}.");
         }
         catch (OperationCanceledException)
         {
-            Say("place cancelled.");
+            SayResult(false, "place cancelled.");
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
@@ -1650,11 +1654,11 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         try
         {
             var result = await send.ConfigureAwait(false);
-            Say(result.Completed ? $"{what}: shared human {ShortId(objectId)} done." : $"{what} refused: {Describe(result)}.");
+            SayResult(!result.Completed, result.Completed ? $"{what}: shared human {ShortId(objectId)} done." : $"{what} refused: {Describe(result)}.");
         }
         catch (OperationCanceledException)
         {
-            Say($"{what} cancelled.");
+            SayResult(false, $"{what} cancelled.");
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
@@ -1724,6 +1728,13 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     {
         if (!shutDown)
             log(LogPrefix + line);
+    }
+
+    /// <summary>C2: a step's outcome: routine when it completed (or was cancelled by the owner), a problem otherwise.</summary>
+    private void SayResult(bool problem, string line)
+    {
+        if (!shutDown)
+            log.Report(problem, LogPrefix + line);
     }
 
     /// <summary>

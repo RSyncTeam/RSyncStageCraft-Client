@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using RSyncStageCraft.Core.Appearance;
 using RSyncStageCraft.Core.Storage;
+using RSyncStageCraft.Core.Diagnostics;
 
 namespace RSyncStageCraft.Core.Actors.Humans;
 
@@ -507,7 +508,7 @@ public sealed class HumanCatalogueHoldSet
                 Close(hold);
             active.Clear();
             coordinator?.Released(this);
-            log(prefix + $"holds released last: {count} file(s), after the actor's deletion and the collection's removal were confirmed.");
+            log.Routine(prefix + $"holds released last: {count} file(s), after the actor's deletion and the collection's removal were confirmed.");
         }
     }
 

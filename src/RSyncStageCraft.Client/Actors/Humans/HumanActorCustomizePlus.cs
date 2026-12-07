@@ -1,3 +1,5 @@
+using RSyncStageCraft.Core.Diagnostics;
+
 namespace RSyncStageCraft.Core.Actors.Humans;
 
 /// <summary>
@@ -178,7 +180,7 @@ public sealed class HumanActorCustomizePlusStage
                 if (absent.Length > 0)
                     return "customize+: " + absent;
                 Absent = true;
-                log(prefix + "customize+: not loaded; no copy-parent entry to clear; nothing is applied, and the actor is halted if " +
+                log.Routine(prefix + "customize+: not loaded; no copy-parent entry to clear; nothing is applied, and the actor is halted if " +
                     "any plugin loads or unloads before it is shown or while it exists.");
                 return null;
             }
@@ -201,7 +203,7 @@ public sealed class HumanActorCustomizePlusStage
                 return $"customize+: the parent could not be read or cleared ({exception.GetType().Name})";
             }
             detached = true;
-            log(prefix + $"customize+: Customize+ {RequiredVersion}, API {RequiredApiMajor}.{RequiredApiMinor}, valid; " +
+            log.Routine(prefix + $"customize+: Customize+ {RequiredVersion}, API {RequiredApiMajor}.{RequiredApiMinor}, valid; " +
                 $"parent {(parent == -1 ? "-1" : $"{parent}, now -1")}.");
             return null;
         }
@@ -311,7 +313,7 @@ public sealed class HumanActorCustomizePlusStage
             State = HumanCustomizePlusState.Applied;
             if (!ParentDetached(objectIndex))
                 return "customize+: the actor's Customize+ parent no longer reads -1 after the apply";
-            log(prefix + (payload is null
+            log.Routine(prefix + (payload is null
                 ? $"customize+: temporary profile Success, receipt {Tag(receipt)}; parent -1; "
                 : $"customize+: entry profile applied, receipt {Tag(receipt)}, {payload.Description}; parent -1; ") +
                 (ownerBefore is null ? "owner's normal profiles not read (diagnostic only)." : "owner's normal profiles read (temporary profiles cannot be read)."));
@@ -339,7 +341,7 @@ public sealed class HumanActorCustomizePlusStage
             {
                 case HumanCustomizePlusState.None:
                     if (detached || Absent)
-                        log(prefix + "customize+ cleanup: nothing applied; no Customize+ profile requested by RSC.");
+                        log.Routine(prefix + "customize+ cleanup: nothing applied; no Customize+ profile requested by RSC.");
                     detached = false;
                     Absent = false;
                     return null;
@@ -367,13 +369,13 @@ public sealed class HumanActorCustomizePlusStage
                 {
                     State = HumanCustomizePlusState.Gone;
                     detached = false;
-                    log(prefix + $"customize+ cleanup: Customize+ not loaded; its in-memory temporary profile (receipt {Tag(receipt)}) ended with it; " +
+                    log.Routine(prefix + $"customize+ cleanup: Customize+ not loaded; its in-memory temporary profile (receipt {Tag(receipt)}) ended with it; " +
                         "no call made.");
                     return null;
                 }
                 if (Gate() is { } refused)
                     return Leave("no deletion after a plugin change: " + refused, "CLEANUP FAILURE");
-                log(prefix + "customize+ cleanup: a plugin loaded or unloaded since the gate; Customize+ gated again.");
+                log.Routine(prefix + "customize+ cleanup: a plugin loaded or unloaded since the gate; Customize+ gated again.");
             }
             int answer;
             try
@@ -389,13 +391,13 @@ public sealed class HumanActorCustomizePlusStage
             {
                 State = HumanCustomizePlusState.Removed;
                 RemovedProfiles++;
-                log(prefix + $"customize+ cleanup: removed by receipt {Tag(receipt)} (Success).");
+                log.Routine(prefix + $"customize+ cleanup: removed by receipt {Tag(receipt)} (Success).");
             }
             else if (answer == ProfileNotFound)
             {
                 // Replaced, reloaded or removed by Customize+ itself: nothing of RSC's remains, and nothing else is touched.
                 State = HumanCustomizePlusState.Gone;
-                log(prefix + $"customize+ cleanup: receipt {Tag(receipt)} already gone (ProfileNotFound); no other call.");
+                log.Routine(prefix + $"customize+ cleanup: receipt {Tag(receipt)} already gone (ProfileNotFound); no other call.");
             }
             else
             {
@@ -423,7 +425,7 @@ public sealed class HumanActorCustomizePlusStage
     {
         if (ownerBefore is null)
         {
-            log(prefix + "customize+ note: the owner's normal profiles were not compared (not read before the apply; diagnostic only).");
+            log.Routine(prefix + "customize+ note: the owner's normal profiles were not compared (not read before the apply; diagnostic only).");
             return;
         }
         string after;
@@ -439,10 +441,10 @@ public sealed class HumanActorCustomizePlusStage
         }
         if (string.Equals(after, ownerBefore, StringComparison.Ordinal))
         {
-            log(prefix + "customize+: owner's normal profiles unchanged (temporary profiles cannot be read).");
+            log.Routine(prefix + "customize+: owner's normal profiles unchanged (temporary profiles cannot be read).");
             return;
         }
-        log(prefix + "customize+ note: the owner's normal profiles changed between the apply and the removal (diagnostic only, not a stop); " +
+        log.Routine(prefix + "customize+ note: the owner's normal profiles changed between the apply and the removal (diagnostic only, not a stop); " +
             "nothing corrected.");
     }
 
