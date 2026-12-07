@@ -1014,9 +1014,10 @@ public sealed class StorageR6Tests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task AQueuedDecompressionIsNotRedirectedToTheSessionADataRootSwitchStarted(bool duringRetry)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task AQueuedDecompressionIsNotRedirectedToTheSessionADataRootSwitchStarted(bool duringRetry, bool afterState)
     {
         // r2 review (R2-3): the request stays bound to the location the owner confirmed; after a switch nothing is requested.
         var files = Prepare(1);
@@ -1025,7 +1026,26 @@ public sealed class StorageR6Tests : IDisposable
         var switched = confirmed with { Generation = confirmed.Generation + 1 };
         var host = new PreferenceHost(this);
         var coordinator = Coordinator(host);
-        if (duringRetry)
+        IDisposable? held = null;
+        if (afterState)
+        {
+            // Review of the r2 fixes: the Off is applied at the confirmed location; the request meets a held record lock, and the
+            // switch completes while the next attempt waits for the latch (the steps already done are carried).
+            coordinator.Checkpoint = at =>
+            {
+                if (at != AfterState || held is not null)
+                    return;
+                held = Locks().TryRecord();
+                Assert.NotNull(held);
+                host.RefuseOperations = 1;
+                host.WhileRefused = () =>
+                {
+                    host.CommitOverride = switched;
+                    held?.Dispose();
+                };
+            };
+        }
+        else if (duringRetry)
         {
             // The switch holds the latch at the first attempt and completes meanwhile.
             host.RefuseOperations = 1;
@@ -1041,6 +1061,9 @@ public sealed class StorageR6Tests : IDisposable
         }
         coordinator.Decompress(confirmed);
         await Settle(coordinator);
+        Assert.Equal(afterState, held is not null);
+        if (afterState)
+            Assert.Contains(StoragePreferenceCoordinator.SwitchWait, host.Lines);
 
         // The Off is saved and applied; no decompression was requested at the new session's location.
         Assert.False(StoragePreferences.Current(layout).On);
@@ -1129,13 +1152,16 @@ public sealed class StorageR6Tests : IDisposable
         compression.Compressed.Add(added);
         for (var step = 0; step < 20; step++)
             worker.Step();
-        // The round did not end while the writer was inside: the request stands.
+        // The round did not end while the writer was inside: the request stands, and the end waits for the gate.
         Assert.Equal(StorageWorkMode.Decompress, State().Wanted);
+        Assert.Equal("Stored-file work is paused while appearances are in use.", worker.Progress);
         Interlocked.Increment(ref changes);
         entry!.Dispose();
 
         Drain(worker);
-        Assert.True(roundEnds >= 2);
+        // Review of the r2 fixes (a corrected count): the round that missed the writer's file never reached its end (its count
+        // had changed); only the next round, which covered that file, ended.
+        Assert.Equal(1, roundEnds);
         Assert.Equal(0, admittedAtAnEnd);
         Assert.DoesNotContain(added, compression.Compressed);
         Assert.Equal(StorageWorkMode.None, State().Wanted);
