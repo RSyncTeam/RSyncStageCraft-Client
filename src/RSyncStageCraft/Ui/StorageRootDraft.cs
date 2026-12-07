@@ -167,3 +167,46 @@ internal static class StorageUsageText
     internal static string DownloadCache(long totalBytes, long limitBytes, int entries) =>
         $"{AppearanceCaptureText.Size(totalBytes)} of {AppearanceCaptureText.Size(limitBytes)} · {entries} file(s)";
 }
+
+/// <summary>
+/// Grouped revision C1 (the owner's request of 2026-12-05): "Restore
+/// default" asks first. The first click only arms this confirmation; it
+/// changes no draft, no data root and no file. It is bound to what was shown
+/// at that click (the data root in use, the catalogue id and generation, and
+/// the draft's text) and is dropped as soon as any of them changes, a storage
+/// step starts, the default is no longer offered, or the section was not
+/// drawn on the previous frame (Settings closed or Storage hidden): a
+/// dropped confirmation never comes back, and Confirm after it does nothing.
+/// </summary>
+internal sealed class StorageDefaultConfirmation
+{
+    /// <summary>What the confirmation is bound to.</summary>
+    internal readonly record struct Binding(string? ActiveRoot, string? CatalogueId, long? Generation, string DraftText);
+
+    private Binding? armed;
+
+    internal bool Armed => armed is not null;
+
+    /// <summary>The first click: armed against what is shown now (nothing else changes).</summary>
+    internal void Arm(Binding now) => armed = now;
+
+    /// <summary>Cancel, or any other step that makes the question stale.</summary>
+    internal void Cancel() => armed = null;
+
+    /// <summary>Each frame, before it is drawn: dropped unless still bound to exactly what is shown, offered and idle.</summary>
+    internal void Observe(Binding now, bool offered, bool idle)
+    {
+        if (armed is { } bound && (bound != now || !offered || !idle))
+            armed = null;
+    }
+
+    /// <summary>Confirm: true (and disarmed) only when the confirmation is still armed and bound; then the checked switch runs.</summary>
+    internal bool TryConfirm(Binding now, bool offered, bool idle)
+    {
+        Observe(now, offered, idle);
+        if (armed is null)
+            return false;
+        armed = null;
+        return true;
+    }
+}

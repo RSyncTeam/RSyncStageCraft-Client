@@ -54,7 +54,9 @@ internal sealed class StorageSection
         "Configuration and credentials always stay in the plugin's settings folder. After a data root change or a copy, do not go back " +
         "to an older RSyncStageCraft build: it does not know about the new data root.";
     internal const string PickerTip = "Choose Storage Directory: browse to a folder. It only fills Root directory; press Use folder to apply it.";
-    internal const string DefaultTip = "Use " + StorageLayout.NewInstallationRoot + ", checked and scanned first like any other folder.";
+    internal const string DefaultTip = "Use " + StorageLayout.NewInstallationRoot + ", checked and scanned first like any other folder. You confirm first.";
+    internal const string DefaultQuestion =
+        "Switch the data root to " + StorageLayout.NewInstallationRoot + "? It is checked and scanned first. Nothing is moved or copied.";
     internal const string ManagedNote =
         "RSC keeps the downloads here within their limit and removes its own leftover and damaged files on its own.";
     internal const string HandsOffNote =
@@ -89,6 +91,8 @@ internal sealed class StorageSection
 
     private readonly StorageFolderPicker picker;
     private readonly StorageRootDraft draft = new();
+    // Grouped revision C1: Restore default -> Confirm -> switch.
+    private readonly StorageDefaultConfirmation restoreDefault = new();
     private string? message;
     private string? locationMessage;
     private string? compressionMessage;
@@ -121,7 +125,10 @@ internal sealed class StorageSection
         // never starts a switch (a scan still running is cancelled; a switch already running is left to finish).
         var frame = ImGui.GetFrameCount();
         if (StorageRootDraft.MissedFrames(lastDrawnFrame, frame))
+        {
             DropPendingScan();
+            restoreDefault.Cancel();
+        }
         lastDrawnFrame = frame;
         TakeFinished();
         TakePicked();
@@ -153,6 +160,7 @@ internal sealed class StorageSection
             return;
         if (picker.TryTake(pickerOpen, out var folder))
         {
+            restoreDefault.Cancel();
             draft.Text = folder;
             pickerOpen = 0;
             return;
@@ -259,18 +267,32 @@ internal sealed class StorageSection
             }
             HumanLookControls.ItemTooltip("Recounts the downloads and scans the data root, read only; nothing is deleted.");
         }
-        if (StorageRootDraft.OffersDefault(canChoose, activeRoot))
+        // C1: the first click only asks; Confirm runs the same checked path as Use folder. The question is bound to what is
+        // shown now and dropped when that changes (see StorageDefaultConfirmation).
+        var offered = StorageRootDraft.OffersDefault(canChoose, activeRoot);
+        var bound = new StorageDefaultConfirmation.Binding(activeRoot, storage.Commit?.CatalogueId, storage.Commit?.Generation, draft.Text);
+        restoreDefault.Observe(bound, offered, idle);
+        if (offered && !restoreDefault.Armed)
         {
             ImGui.SameLine();
             using (ImRaii.Disabled(!idle))
             {
                 if (ImGui.Button("Restore default##storage-default"))
-                {
-                    draft.Text = StorageRootDraft.DefaultRoot;
-                    Apply(storage, StorageRootDraft.Check(draft.Text, activeRoot, storage.Layout.ConfigDirectory));
-                }
+                    restoreDefault.Arm(bound);
             }
             HumanLookControls.ItemTooltip(DefaultTip);
+        }
+        if (restoreDefault.Armed)
+        {
+            ImGui.TextColored(Waiting, DefaultQuestion);
+            if (ImGui.Button("Confirm##storage-default-confirm") && restoreDefault.TryConfirm(bound, offered, idle))
+            {
+                draft.Text = StorageRootDraft.DefaultRoot;
+                Apply(storage, StorageRootDraft.Check(draft.Text, activeRoot, storage.Layout.ConfigDirectory));
+            }
+            ImGui.SameLine();
+            if (ImGui.Button("Cancel##storage-default-cancel"))
+                restoreDefault.Cancel();
         }
         if (message is { } opened)
             ImGui.TextColored(Waiting, opened);
@@ -348,6 +370,7 @@ internal sealed class StorageSection
     /// <summary>Opens the picker at the draft (only recorded here: its folders are read at its own draw, outside every ImGui scope).</summary>
     private void OpenPicker()
     {
+        restoreDefault.Cancel();
         pickerOpen = picker.Open(draft.Text);
         // Only a failure replaces the status line; a refusal or result shown now stays.
         if (pickerOpen == 0)
@@ -357,6 +380,7 @@ internal sealed class StorageSection
     /// <summary>Use folder, Enter or Restore default: a ready draft goes through the full check, the scan and the switch.</summary>
     private void Apply(StorageLocationRun storage, StorageDraftCheck check)
     {
+        restoreDefault.Cancel();
         if (check.State == StorageDraftState.Invalid)
         {
             locationMessage = check.Refusal;
