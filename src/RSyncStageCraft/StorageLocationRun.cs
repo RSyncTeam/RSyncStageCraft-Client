@@ -767,9 +767,10 @@ internal sealed class StorageLocationRun : IStoragePreferenceHost
     /// </summary>
     internal string? DecompressStoredFiles()
     {
-        if (!Ready)
+        // r2 review (R2-3): a decompression is bound to the location confirmed now, so none is queued without one.
+        if (!Ready || Commit is not { } confirmed)
             return NotReady;
-        Preferences.Decompress(Commit);
+        Preferences.Decompress(confirmed);
         preferenceView.Reset();
         return null;
     }

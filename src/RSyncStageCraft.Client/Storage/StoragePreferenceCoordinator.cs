@@ -393,13 +393,6 @@ public sealed class StoragePreferenceCoordinator
                     host.Show(NoLocationRecord);
                 return true;
             }
-            // r2 review (R2-3): checked in each attempt, inside its operation (a switch cannot complete meanwhile). After a switch
-            // the Off is still applied here, as the setting is the same for every location, but the request is not recorded.
-            if (!requested && !SameScope(location, request.Scope))
-            {
-                requested = true;
-                scopeChanged = true;
-            }
             try
             {
                 if (!stateDone)
@@ -422,6 +415,14 @@ public sealed class StoragePreferenceCoordinator
                         host.Show(on ? OnDone : OffDone);
                     else if (!decompress && shown is not null)
                         host.Show(null, line => line == shown);
+                }
+                // r2 review (R2-3): checked in each attempt, inside its operation (a switch cannot complete meanwhile), just before
+                // the request. After a switch the Off is still applied (the setting is the same for every location), but the
+                // request is not recorded; a refusal the state step showed is left as it is.
+                if (!requested && !SameScope(location, request.Scope))
+                {
+                    requested = true;
+                    scopeChanged = true;
                 }
                 if (!requested)
                 {
