@@ -303,6 +303,62 @@ public sealed class StoragePreferenceTests : IDisposable
     }
 
     [Fact]
+    public void ARepeatedChoiceAfterAFailedPublicationReusesItsCopyAndOtherBytesStayProtected()
+    {
+        Load(out _);
+        var original = "{\"broken\":"u8.ToArray();
+        File.WriteAllBytes(AuthorityPath, original);
+        string[] Preserved() => Directory.GetFiles(layout.ConfigDirectory, StoragePreferences.PreservedPrefix + "*");
+
+        // r1 review (finding 5): the publication fails after the copy was made; the copy stays.
+        Assert.Throws<Crash>(() => StoragePreferences.Choose(layout, Locks(), on: false, CrashAt("recovery:receipt:written")));
+        var copy = Assert.Single(Preserved());
+        Assert.Equal(original, File.ReadAllBytes(copy));
+
+        // Each repeated choice reuses that copy (the same bytes): nothing is copied again, also when it fails once more.
+        var points = new List<string>();
+        Assert.Throws<Crash>(() => StoragePreferences.Choose(layout, Locks(), on: false, at =>
+        {
+            points.Add(at);
+            if (at == "recovery:authority:written")
+                throw new Crash();
+        }));
+        Assert.Contains("recovery:reused", points);
+        Assert.DoesNotContain("recovery:preserved", points);
+        Assert.Equal(copy, Assert.Single(Preserved()));
+        var chosen = StoragePreferences.Choose(layout, Locks(), on: false);
+        Assert.Equal(StoragePreferenceCommitKind.Committed, chosen.Kind);
+        Assert.Equal(copy, Assert.Single(Preserved()));
+        Assert.Equal(Path.GetFileName(copy), Receipt().PreservedName);
+        Assert.Equal(original, File.ReadAllBytes(copy));
+
+        // Changed bytes get a copy of their own; a copy of other bytes (even one in RSC's own grammar) is never reused or changed.
+        var foreign = Path.Combine(layout.ConfigDirectory, StoragePreferences.PreservedPrefix + "20200101T000000Z-0123456789a0.json");
+        File.WriteAllBytes(foreign, new byte[] { 7, 7, 7 });
+        var changed = "{\"other\":"u8.ToArray();
+        File.WriteAllBytes(AuthorityPath, changed);
+        Assert.Equal(StoragePreferenceCommitKind.Committed, StoragePreferences.Choose(layout, Locks(), on: true).Kind);
+        Assert.Equal(3, Preserved().Length);
+        Assert.Equal(changed, File.ReadAllBytes(Path.Combine(layout.ConfigDirectory, Receipt().PreservedName!)));
+        Assert.Equal(original, File.ReadAllBytes(copy));
+        Assert.Equal(new byte[] { 7, 7, 7 }, File.ReadAllBytes(foreign));
+
+        // The series is bounded: with the bound reached and no equal copy, no further copy is made and nothing is replaced.
+        for (var index = 1; Preserved().Length < StoragePreferences.MaximumPreservedCopies; index++)
+            File.WriteAllBytes(Path.Combine(layout.ConfigDirectory, StoragePreferences.PreservedPrefix + $"20200101T00000{index}Z-0123456789a{index}.json"),
+                new[] { (byte)index });
+        var third = "{\"third\":"u8.ToArray();
+        File.WriteAllBytes(AuthorityPath, third);
+        var refused = StoragePreferences.Choose(layout, Locks(), on: false);
+        Assert.Equal(StoragePreferenceCommitKind.Refused, refused.Kind);
+        Assert.Equal(StoragePreferences.CopiesReason, refused.Refusal);
+        Assert.Equal(StoragePreferenceRepair.ByHand, refused.Repair);
+        Assert.Equal(StoragePreferences.MaximumPreservedCopies, Preserved().Length);
+        Assert.Equal(third, File.ReadAllBytes(AuthorityPath));
+        Assert.Equal(original, File.ReadAllBytes(copy));
+    }
+
+    [Fact]
     public void APreservedCopyThatCannotBeMadeStopsRecoveryAndLeavesTheOriginalAndTheOtherFile()
     {
         var source = Path.Combine(layout.ConfigDirectory, "source.bin");

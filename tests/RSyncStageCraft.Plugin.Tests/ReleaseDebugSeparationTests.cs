@@ -1799,12 +1799,17 @@ public sealed class ReleaseDebugSeparationTests
         // StorageLocationRun's ApplySettingAsync (run one change at a time by ApplyCompressionNow), which PluginConnection's setter calls.
         // Live data root (a changed expectation, design r6 section 4 step 6): a switch applies it to the new data root once the
         // switch has committed, from StorageLocationRun's SwitchCoreAsync. No other caller is allowed.
+        // Grouped revision r1 review (a changed expectation): the setting change's folder step moved, unchanged, into the
+        // Client library's StoragePreferenceCoordinator, which reaches it only through StorageLocationRun's
+        // IStoragePreferenceHost.ApplyFolders (in place of ApplySettingAsync).
         var appliers = Plugin.ReferenceCallers(target =>
             target.Type == "RSyncStageCraft.StorageLocationRun" && target.Name == "ApplyFolderCompression").Distinct().ToArray();
         Assert.Contains(new MethodName("RSyncStageCraft.PluginConnection", ".ctor"), appliers);
+        Assert.Contains(appliers, caller => caller.Type == "RSyncStageCraft.StorageLocationRun" &&
+            caller.Name.Contains("IStoragePreferenceHost.ApplyFolders", StringComparison.Ordinal));
         Assert.All(appliers, caller => Assert.True(caller == new MethodName("RSyncStageCraft.PluginConnection", ".ctor") ||
             caller.Type.StartsWith("RSyncStageCraft.StorageLocationRun", StringComparison.Ordinal) &&
-            new[] { "ApplySettingAsync", "SwitchCoreAsync" }.Any(allowed =>
+            new[] { "IStoragePreferenceHost.ApplyFolders", "SwitchCoreAsync" }.Any(allowed =>
                 caller.Type.Contains(allowed, StringComparison.Ordinal) || caller.Name.Contains(allowed, StringComparison.Ordinal)),
             caller.ToString()));
         Assert.Equal(new[] { new MethodName("RSyncStageCraft.PluginConnection", "SetCompressNewFiles") }, Plugin.ReferenceCallers(target =>
@@ -1835,11 +1840,16 @@ public sealed class ReleaseDebugSeparationTests
         var loaded = load.FindIndex(call => call.Type == "RSyncStageCraft.StorageLocationRun" && call.Name == "LoadPreference");
         var folders = load.FindIndex(call => call.Type == "RSyncStageCraft.StorageLocationRun" && call.Name == "ApplyFolderCompression");
         Assert.True(loaded >= 0 && folders > loaded, $"{loaded} {folders}");
-        // Decompress commits Off first (r2 6.7).
-        var decompress = Plugin.Sequence(new MethodName(connection, "DecompressStoredFiles")).ToList();
-        var off = decompress.FindIndex(call => call.Name == "TurnOffForDecompression");
-        var request = decompress.FindIndex(call => call.Name == "RequestDecompression");
-        Assert.True(off >= 0 && request > off, $"{off} {request}");
+        // Decompress commits Off first (r2 6.7). r1 review (findings 2 and 3, a changed expectation): the framework thread only
+        // queues it; the coordinator commits Off and records the request bound to that token (its own tests cover the order and
+        // the token). No plugin code commits the preference or records a decompression request itself.
+        const string run = "RSyncStageCraft.StorageLocationRun";
+        Assert.Contains(Plugin.CalledBy(caller => caller.Type == connection && caller.Name == "DecompressStoredFiles"),
+            target => target.Type == run && target.Name == "DecompressStoredFiles");
+        Assert.Contains(Plugin.CalledBy(caller => caller.Type == run && caller.Name == "DecompressStoredFiles"),
+            target => target.Type == "RSyncStageCraft.Core.Storage.StoragePreferenceCoordinator" && target.Name == "Decompress");
+        Assert.Empty(Plugin.ReferenceCallers(target => target.Type == "RSyncStageCraft.Core.Storage.StorageWork" && target.Name == "RequestDecompression"));
+        Assert.Empty(Plugin.ReferenceCallers(target => target.Type == "RSyncStageCraft.Core.Storage.StoragePreferences" && target.Name == "Choose"));
     }
 
     [Fact]
@@ -1868,12 +1878,13 @@ public sealed class ReleaseDebugSeparationTests
         Assert.DoesNotContain(Plugin.CalledBy(caller => caller.Type.StartsWith(run, StringComparison.Ordinal) && caller.Name.Contains("ApplyCompressionNow", StringComparison.Ordinal)),
             target => target.Type == "System.Threading.Tasks.Task" && target.Name == "Run");
         // r6 r3 (Codex's review of f38b8dc): a change left waiting for the record lock stays pending through StorageSettingRetry
-        // (its own tests cover the first window, the idle retries, a newer choice and unload), called only from ApplySettingAsync.
-        var retries = Plugin.ReferenceCallers(target =>
-            target.Type == "RSyncStageCraft.Core.Storage.StorageSettingRetry" && target.Name == "RunAsync").Distinct().ToArray();
-        Assert.NotEmpty(retries);
-        Assert.All(retries, caller => Assert.True(caller.Type.StartsWith(run, StringComparison.Ordinal) &&
-            (caller.Type.Contains("ApplySettingAsync", StringComparison.Ordinal) || caller.Name.Contains("ApplySettingAsync", StringComparison.Ordinal)), caller.ToString()));
+        // (its own tests cover the first window, the idle retries, a newer choice and unload). Grouped revision r1 review (a
+        // changed expectation): its one caller is now the Client library's StoragePreferenceCoordinator (covered by the
+        // coordinator's own tests), so no plugin code calls it; the coordinator's task is what unload waits for.
+        Assert.Empty(Plugin.ReferenceCallers(target =>
+            target.Type == "RSyncStageCraft.Core.Storage.StorageSettingRetry" && target.Name == "RunAsync"));
+        Assert.Contains(Plugin.CalledBy(caller => caller.Type == run && caller.Name == "Shutdown"),
+            target => target.Type == "RSyncStageCraft.Core.Storage.StoragePreferenceCoordinator" && target.Name == "get_Running");
     }
 
     [Theory]
