@@ -699,7 +699,7 @@ public sealed class StorageR6Tests : IDisposable
                 isLocalFixed: _ => true, perLocation: true, stillCurrent: () => StoragePreferences.IsCurrent(layout, current))));
             Assert.Null(StorageWork.SettingChanged(layout, Locks(), Commit(), on: true, () => StoragePreferences.IsCurrent(layout, current)));
         };
-        a.Decompress();
+        a.Decompress(Commit());
         await Settle(a);
 
         Assert.NotNull(newer);
@@ -726,7 +726,7 @@ public sealed class StorageR6Tests : IDisposable
         var revision = StoragePreferences.Current(layout).Token?.Revision;
         var host = new PreferenceHost(this);
         var coordinator = Coordinator(host);
-        coordinator.Decompress();
+        coordinator.Decompress(Commit());
         await Settle(coordinator);
 
         var off = StoragePreferences.Current(layout);
@@ -760,7 +760,7 @@ public sealed class StorageR6Tests : IDisposable
         };
 
         // The UI-facing call only queues: it returns while the commit itself is blocked.
-        coordinator.Decompress();
+        coordinator.Decompress(Commit());
         Assert.True(entered.Wait(TimeSpan.FromSeconds(30)));
         Assert.Equal(StoragePreferenceCoordinator.DecompressQueued, host.Shown);
         Assert.False(coordinator.Cache.Pending);
@@ -808,7 +808,8 @@ public sealed class StorageR6Tests : IDisposable
         else
         {
             // "last-file": while the round's last file is closed; "round-end": after the round read the count as covered, just
-            // before the withdrawal is written (only the count read again with the write keeps the request then).
+            // before the withdrawal is written. r2 review (R2-4, a changed comment only): "round-end" is now inside the worker's
+            // gate turn, and the count read again there keeps the request.
             var closed = 0;
             worker.Checkpoint = (point, _) =>
             {
@@ -821,6 +822,322 @@ public sealed class StorageR6Tests : IDisposable
         Assert.NotNull(added);
         Assert.DoesNotContain(added, compression.Compressed);
         Assert.All(files, file => Assert.DoesNotContain(file, compression.Compressed));
+        Assert.Equal(StorageWorkMode.None, State().Wanted);
+    }
+
+    // ---------- Grouped revision r2 review (R2-1 to R2-5): the coordinator's and the worker's remaining edges ----------
+
+    private static StoragePreferenceState Unreadable() =>
+        StoragePreferenceState.Unavailable(StoragePreferences.UnreadableReason, StoragePreferenceRepair.Choose);
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ThePendingLineIsShownBeforeItsTaskStartsAndNeverStandsAfterItsEnding(bool decompress, bool refused)
+    {
+        // r2 review (R2-5): the pending line is published before the task can start, so a fast ending is the last line.
+        Prepare(1);
+        Drain(Worker());
+        if (refused)
+            Directory.CreateDirectory(StoragePreferences.AuthorityPath(layout));
+        var host = new PreferenceHost(this);
+        var coordinator = Coordinator(host);
+        var pending = decompress ? StoragePreferenceCoordinator.DecompressQueued : StoragePreferenceCoordinator.Saving;
+        var pendingShown = 0;
+        Task? runningWhenShown = null;
+        host.BeforeShow = text =>
+        {
+            if (text == pending && pendingShown++ == 0)
+                runningWhenShown = coordinator.Running;
+        };
+        if (decompress)
+            coordinator.Decompress(Commit());
+        else
+            coordinator.Choose(true);
+        await Settle(coordinator);
+
+        Assert.Equal(1, pendingShown);
+        Assert.Null(runningWhenShown);
+        Assert.Equal(pending, host.Lines[0]);
+        Assert.NotEqual(pending, host.Shown);
+        Assert.DoesNotContain(pending, host.Lines.Skip(1));
+        if (refused)
+        {
+            // The refusal is a sentence (its first letter capitalised), never a claim of success.
+            Assert.Contains(StoragePreferences.NotAFileReason[1..], host.Shown, StringComparison.Ordinal);
+            if (decompress)
+                Assert.StartsWith(StoragePreferenceCoordinator.DecompressNotSaved, host.Shown, StringComparison.Ordinal);
+            Assert.NotEqual(StorageWorkMode.Decompress, State().Wanted);
+        }
+        else
+        {
+            Assert.Equal(decompress ? StoragePreferenceCoordinator.DecompressDone : StoragePreferenceCoordinator.OnDone, host.Shown);
+        }
+        Assert.Null(coordinator.Cache.Pending);
+    }
+
+    [Fact]
+    public async Task AnOlderRequestNeverSettlesANewerChoiceOfTheSameValueAndAPeerRefreshCannotReplaceIt()
+    {
+        // r2 review (R2-2): request identity, not the boolean, settles a pending choice.
+        Prepare(1);
+        Drain(Worker());
+        Assert.Equal(StoragePreferenceCommitKind.Committed, StoragePreferences.Choose(layout, Locks(), on: false).Kind);
+        var host = new PreferenceHost(this);
+        var coordinator = Coordinator(host);
+        var chosenAgain = false;
+        var peerCommitted = false;
+        bool? pendingAfterOlderSettled = null;
+        coordinator.Checkpoint = at =>
+        {
+            if (at == "apply:commit" && !chosenAgain)
+            {
+                // While the first On is being committed, the owner chooses On once more (a newer request, the same value).
+                chosenAgain = true;
+                coordinator.Choose(true);
+            }
+            else if (at == AfterCommit && !peerCommitted)
+            {
+                // The first request has settled its own id. A peer commits Off, and this load's admission check reads it.
+                peerCommitted = true;
+                pendingAfterOlderSettled = coordinator.Cache.Pending;
+                Assert.Equal(StoragePreferenceCommitKind.Committed, StoragePreferences.Choose(layout, Locks(), on: false).Kind);
+                coordinator.Refresh();
+            }
+        };
+        coordinator.Choose(true);
+        await Settle(coordinator);
+
+        Assert.True(chosenAgain);
+        Assert.True(peerCommitted);
+        Assert.True(pendingAfterOlderSettled);
+        // The newest choice (On) was committed after the peer's Off and applied; the peer's token never replaced it.
+        Assert.True(StoragePreferences.Current(layout).On);
+        Assert.Equal(StorageWorkMode.Compress, State().Wanted);
+        Assert.Equal(StoragePreferenceCoordinator.OnDone, host.Shown);
+        Assert.Null(coordinator.Cache.Pending);
+    }
+
+    [Theory]
+    [InlineData(AfterCommit, false)]
+    [InlineData(AfterFolders, false)]
+    [InlineData(AfterCommit, true)]
+    [InlineData(AfterFolders, true)]
+    [InlineData(AfterState, true)]
+    public async Task ATokenCheckThatCannotReadTheSettingIsRetriedAndTheApplicationCompletesInTheSameLoad(string point, bool decompress)
+    {
+        // r2 review (R2-1): an unreadable read is not a newer token; the step is retried, not abandoned until reload.
+        Prepare(1);
+        Drain(Worker());
+        Assert.Null(StorageCompressionStates.Change(layout, Locks(), record => record with { ExistingFilesConfirmed = false }, out _));
+        var host = new PreferenceHost(this);
+        var coordinator = Coordinator(host);
+        var failing = 0;
+        var failed = 0;
+        coordinator.ReadOverride = at =>
+        {
+            if (failing <= 0)
+                return StoragePreferences.Current(at);
+            failing--;
+            failed++;
+            return Unreadable();
+        };
+        var armed = false;
+        coordinator.Checkpoint = at =>
+        {
+            if (at == point && !armed)
+            {
+                armed = true;
+                failing = 4;
+            }
+        };
+        if (decompress)
+            coordinator.Decompress(Commit());
+        else
+            coordinator.Choose(true);
+        await Settle(coordinator);
+
+        Assert.True(armed);
+        Assert.Equal(4, failed);
+        Assert.Contains(StoragePreferenceCoordinator.Unconfirmed, host.Lines);
+        Assert.Equal(!decompress, StoragePreferences.Current(layout).On);
+        if (decompress)
+        {
+            Assert.Equal(StorageWorkMode.Decompress, State().Wanted);
+            Assert.Equal(StoragePreferenceCoordinator.DecompressDone, host.Shown);
+        }
+        else
+        {
+            Assert.Equal(StorageWorkMode.Compress, State().Wanted);
+            Assert.True(Confirmed());
+            Assert.Equal(StoragePreferenceCoordinator.OnDone, host.Shown);
+        }
+        Assert.Empty(host.Problems);
+    }
+
+    [Fact]
+    public async Task AnUnreadableCheckFollowedByANewerTokenStillEndsTheOlderApplication()
+    {
+        // r2 review (R2-1): only a different readable token supersedes; once one is read, the older application ends unapplied.
+        Prepare(1);
+        Drain(Worker());
+        var host = new PreferenceHost(this);
+        var coordinator = Coordinator(host);
+        var failing = 0;
+        coordinator.ReadOverride = at =>
+        {
+            if (failing <= 0)
+                return StoragePreferences.Current(at);
+            if (--failing == 0)
+                Assert.Equal(StoragePreferenceCommitKind.Committed, StoragePreferences.Choose(layout, Locks(), on: true).Kind);
+            return Unreadable();
+        };
+        var armed = false;
+        coordinator.Checkpoint = at =>
+        {
+            if (at == AfterFolders && !armed)
+            {
+                armed = true;
+                failing = 2;
+            }
+        };
+        coordinator.Decompress(Commit());
+        await Settle(coordinator);
+
+        Assert.True(armed);
+        Assert.True(StoragePreferences.Current(layout).On);
+        Assert.NotEqual(StorageWorkMode.Decompress, State().Wanted);
+        Assert.DoesNotContain(StoragePreferenceCoordinator.DecompressDone, host.Lines);
+        Assert.Equal(StoragePreferenceCoordinator.DecompressSuperseded, host.Shown);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AQueuedDecompressionIsNotRedirectedToTheSessionADataRootSwitchStarted(bool duringRetry)
+    {
+        // r2 review (R2-3): the request stays bound to the location the owner confirmed; after a switch nothing is requested.
+        var files = Prepare(1);
+        Drain(Worker());
+        var confirmed = Commit();
+        var switched = confirmed with { Generation = confirmed.Generation + 1 };
+        var host = new PreferenceHost(this);
+        var coordinator = Coordinator(host);
+        if (duringRetry)
+        {
+            // The switch holds the latch at the first attempt and completes meanwhile.
+            host.RefuseOperations = 1;
+            host.WhileRefused = () => host.CommitOverride = switched;
+        }
+        else
+        {
+            coordinator.Checkpoint = at =>
+            {
+                if (at == AfterCommit)
+                    host.CommitOverride = switched;
+            };
+        }
+        coordinator.Decompress(confirmed);
+        await Settle(coordinator);
+
+        // The Off is saved and applied; no decompression was requested at the new session's location.
+        Assert.False(StoragePreferences.Current(layout).On);
+        Assert.Equal(StorageCompressionValue.Off, StoragePreferences.Current(layout).Token!.Value.Value);
+        Assert.NotEqual(StorageWorkMode.Decompress, State().Wanted);
+        Assert.Equal(StoragePreferenceCoordinator.DecompressScopeChanged, host.Shown);
+        Assert.DoesNotContain(StoragePreferenceCoordinator.DecompressDone, host.Lines);
+        Assert.Null(coordinator.AtUnload());
+        compression.Log.Clear();
+        Drain(Worker(preference: () => StoragePreferences.Current(layout)));
+        Assert.DoesNotContain(compression.Log, line => line.StartsWith("set-off ", StringComparison.Ordinal));
+        Assert.Contains(files[0], compression.Compressed);
+
+        // Without a switch the same confirmation is recorded as before.
+        var again = Coordinator(new PreferenceHost(this));
+        again.Decompress(Commit());
+        await Settle(again);
+        Assert.Equal(StorageWorkMode.Decompress, State().Wanted);
+        Assert.Null(again.AtUnload());
+    }
+
+    [Fact]
+    public async Task AnUnloadAfterTheOffButBeforeTheRequestSaysOnceThatTheDecompressionWasNotRecorded()
+    {
+        // r2 review: the Off stays saved (no "not saved" line for it); the decompression is reported once as not recorded.
+        Prepare(1);
+        Drain(Worker());
+        var host = new PreferenceHost(this);
+        using var stopping = new CancellationTokenSource();
+        var coordinator = new StoragePreferenceCoordinator(host, new StoragePreferenceCache(layout, null), stopping.Token,
+            delay: (_, _) => Task.CompletedTask);
+        var unreadable = false;
+        coordinator.ReadOverride = at => Volatile.Read(ref unreadable) ? Unreadable() : StoragePreferences.Current(at);
+        coordinator.Checkpoint = at =>
+        {
+            if (at == AfterState)
+                Volatile.Write(ref unreadable, true);
+        };
+        coordinator.Decompress(Commit());
+        Assert.True(SpinWait.SpinUntil(() => host.Shown == StoragePreferenceCoordinator.Unconfirmed, TimeSpan.FromSeconds(30)));
+        stopping.Cancel();
+        await Settle(coordinator);
+
+        Assert.Equal(StorageCompressionValue.Off, StoragePreferences.Current(layout).Token!.Value.Value);
+        Assert.NotEqual(StorageWorkMode.Decompress, State().Wanted);
+        Assert.Null(coordinator.Cache.Pending);
+        Assert.Equal(StoragePreferenceCoordinator.DecompressNotRecorded, coordinator.AtUnload());
+        Assert.Null(coordinator.AtUnload());
+    }
+
+    [Fact]
+    public void ARoundEndsOnlyAfterEveryWriterAlreadyAdmittedHasPublishedAndCounted()
+    {
+        // r2 review (R2-4): a writer admitted before the round's end (inside the gate) holds the end back; its file is covered.
+        var files = Prepare(2);
+        Drain(Worker());
+        Assert.All(files, file => Assert.Contains(file, compression.Compressed));
+        StorageCompressionFolders.Apply(layout, false, compression, Locks(), isLocalFixed: _ => true, perLocation: true);
+        Assert.Null(StorageWork.SettingChanged(layout, Locks(), Commit(), on: false));
+        Assert.Null(StorageWork.RequestDecompression(layout, Locks(), Commit()));
+        long changes = 0;
+        var gate = new StorageActivityGate();
+        var worker = Worker(changes: () => Volatile.Read(ref changes), preference: () => Preference(on: false), gate: gate);
+        var roundEnds = 0;
+        var admittedAtAnEnd = 0;
+        worker.Checkpoint = (point, _) =>
+        {
+            if (point == "round-end")
+            {
+                // No foreground step can be inside the gate, or enter it, while the round ends.
+                roundEnds++;
+                using var probe = gate.TryEnter();
+                if (probe is not null)
+                    admittedAtAnEnd++;
+            }
+        };
+        for (var step = 0; step < 400 && files.Any(compression.Compressed.Contains); step++)
+            worker.Step();
+        Assert.All(files, file => Assert.DoesNotContain(file, compression.Compressed));
+        Assert.Equal(StorageWorkMode.Decompress, State().Wanted);
+
+        // A writer is admitted (a cache publish began before Off): it publishes a compressed file, then counts it, inside its entry.
+        var entry = gate.TryEnter();
+        Assert.NotNull(entry);
+        var added = SeedBeside(files[0]);
+        compression.Compressed.Add(added);
+        for (var step = 0; step < 20; step++)
+            worker.Step();
+        // The round did not end while the writer was inside: the request stands.
+        Assert.Equal(StorageWorkMode.Decompress, State().Wanted);
+        Interlocked.Increment(ref changes);
+        entry!.Dispose();
+
+        Drain(worker);
+        Assert.True(roundEnds >= 2);
+        Assert.Equal(0, admittedAtAnEnd);
+        Assert.DoesNotContain(added, compression.Compressed);
         Assert.Equal(StorageWorkMode.None, State().Wanted);
     }
 
@@ -842,11 +1159,31 @@ public sealed class StorageR6Tests : IDisposable
 
         public IStorageLocks Locks => owner.Locks();
 
-        public StorageCommitRecord? Commit => owner.Commit();
+        public StorageCommitRecord? Commit => CommitOverride ?? owner.Commit();
+
+        /// <summary>r2 review (R2-3): the load's location after a data root switch (null: the fixture's own).</summary>
+        public StorageCommitRecord? CommitOverride { get; set; }
+
+        /// <summary>r2 review (R2-3): this many operations are refused (a switch holds the latch); <see cref="WhileRefused"/> runs at each.</summary>
+        public int RefuseOperations { get; set; }
+
+        public Action? WhileRefused { get; set; }
+
+        /// <summary>r2 review (R2-5): called with each line before it is shown.</summary>
+        public Action<string?>? BeforeShow { get; set; }
 
         public bool ForegroundActive => false;
 
-        public IDisposable? EnterOperation() => new Scope();
+        public IDisposable? EnterOperation()
+        {
+            if (RefuseOperations > 0)
+            {
+                RefuseOperations--;
+                WhileRefused?.Invoke();
+                return null;
+            }
+            return new Scope();
+        }
 
         public StoragePreferenceStep ApplyFolders(bool on, bool logRepeatedNotes, Func<bool> stillCurrent)
         {
@@ -857,6 +1194,7 @@ public sealed class StorageR6Tests : IDisposable
 
         public void Show(string? text, Func<string?, bool>? onlyIf = null)
         {
+            BeforeShow?.Invoke(text);
             lock (sync)
             {
                 if (onlyIf is not null && !onlyIf(Shown))
@@ -1913,14 +2251,15 @@ public sealed class StorageR6Tests : IDisposable
     }
 
     private StorageBackgroundWorker Worker(Func<bool>? settingOn = null, Func<string, bool>? isHeld = null, Func<string, long?>? freeBytes = null,
-        StorageCommitRecord? commit = null, Func<long>? changes = null, Func<long>? clock = null, Func<StoragePreferenceState>? preference = null) =>
+        StorageCommitRecord? commit = null, Func<long>? changes = null, Func<long>? clock = null, Func<StoragePreferenceState>? preference = null,
+        StorageActivityGate? gate = null) =>
         new(new StorageWorkerContext(layout, commit ?? Commit(), Locks(), slots, slots.TryTakeSlot()!, compression, lease, GameA, "hv6-shared")
         {
             SettingOn = settingOn ?? (() => true),
             IsHeld = isHeld ?? (_ => false),
             FreeBytes = freeBytes ?? (_ => long.MaxValue / 4),
             RetentionMarkerSet = () => false,
-            Gate = new StorageActivityGate(),
+            Gate = gate ?? new StorageActivityGate(),
             UtcNow = () => DateTime.UtcNow,
             Delay = (_, _) => Task.CompletedTask,
             Changes = changes,

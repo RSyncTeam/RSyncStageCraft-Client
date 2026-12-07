@@ -356,6 +356,20 @@ public sealed class StoragePreferenceTests : IDisposable
         Assert.Equal(StoragePreferences.MaximumPreservedCopies, Preserved().Length);
         Assert.Equal(third, File.ReadAllBytes(AuthorityPath));
         Assert.Equal(original, File.ReadAllBytes(copy));
+
+        // r2 review note: a cache that met this refusal keeps the by-hand instruction, not "Choose On or Off", until the
+        // setting is available again.
+        var cache = new StoragePreferenceCache(layout, null);
+        Assert.Contains("Choose On or Off", StoragePreferenceCache.Line(cache.Refresh(), null, false), StringComparison.Ordinal);
+        cache.RefusedByHand(refused.Refusal!);
+        var byHand = StoragePreferenceCache.Line(cache.Refresh(), null, false);
+        Assert.Contains(StoragePreferences.CopiesReason, byHand, StringComparison.Ordinal);
+        Assert.Contains("cannot fix this", byHand, StringComparison.Ordinal);
+        Assert.Equal(StoragePreferenceRepair.ByHand, cache.State.Repair);
+        File.Delete(AuthorityPath);
+        Assert.Equal(StoragePreferenceCommitKind.Committed, StoragePreferences.Choose(layout, Locks(), on: true).Kind);
+        Assert.Null(StoragePreferenceCache.Line(cache.Refresh(), null, false));
+        Assert.True(cache.State.On);
     }
 
     [Fact]
@@ -644,21 +658,26 @@ public sealed class StoragePreferenceTests : IDisposable
             foreach (var file in PreferenceFiles())
                 File.Delete(Path.Combine(layout.ConfigDirectory, file));
             var cache = new StoragePreferenceCache(layout, null);
-            cache.Choose(first);
-            cache.Choose(newest);
+            var older = cache.Choose(first);
+            var id = cache.Choose(newest);
             Assert.Equal(newest, cache.Pending);
+            // r2 review (R2-2, a changed signature): the pending choice is named by its request id; the older id marks nothing.
+            cache.Wait(older);
+            Assert.False(cache.Waiting);
             using (var held = new FileStorageLocks(layout).TryRecord())
             {
                 Assert.NotNull(held);
                 Assert.Equal(StoragePreferenceCommitKind.Busy, StoragePreferences.Choose(layout, Locks(), cache.Pending!.Value).Kind);
-                cache.Wait(newest);
+                cache.Wait(id);
                 Assert.True(cache.Waiting);
                 Assert.Equal(StoragePreferenceCache.NotSavedYet, StoragePreferenceCache.Line(cache.State, cache.Pending, cache.Waiting));
                 Assert.Empty(PreferenceFiles());
             }
             var committed = StoragePreferences.Choose(layout, Locks(), cache.Pending!.Value);
             cache.Set(committed.State!);
-            cache.Settled(newest);
+            cache.Settled(older);
+            Assert.Equal(newest, cache.Pending);
+            cache.Settled(id);
             Assert.Null(cache.Pending);
             Assert.Null(StoragePreferenceCache.Line(cache.State, cache.Pending, cache.Waiting));
             // The older choice was never written: the authority's first and only revision is the newest.
