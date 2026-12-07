@@ -1,6 +1,7 @@
 using RSyncStageCraft.Core.Actors.Humans;
 using RSyncStageCraft.Core.Actors;
 using RSyncStageCraft.Core.Receiver.Ports;
+using RSyncStageCraft.Core.Diagnostics;
 
 namespace RSyncStageCraft.Tests;
 
@@ -29,6 +30,8 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
     private readonly FakeHumanActorCustomizePlus customizePlus;
     private readonly FakeHumanActorWorldSource worlds = new();
     private readonly List<string> lines = [];
+    // Grouped revision C2: when set, the stages and the baseline log through it (a recording sink), as the plugin's does.
+    private RecordingLog? recording;
     private readonly List<string> folders = [];
     private HumanActorPenumbraStage? penumbraStage;
     private HumanActorGlamourerStage? glamourerStage;
@@ -96,9 +99,10 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
 
     private HumanActorBaseline Baseline(IHumanActorBackend? backend = null, Func<(HumanActorPenumbraPackage?, string?, string?)>? package = null)
     {
-        glamourerStage = new HumanActorGlamourerStage(glamourer, lines.Add, Prefix) { KeySource = () => Key };
-        customizePlusStage = new HumanActorCustomizePlusStage(customizePlus, lines.Add, Prefix) { AllowAbsent = true };
-        penumbraStage = new HumanActorPenumbraStage(penumbra, lines.Add, Prefix)
+        Action<string> log = recording is { } sink ? sink.Problem : lines.Add;
+        glamourerStage = new HumanActorGlamourerStage(glamourer, log, Prefix) { KeySource = () => Key };
+        customizePlusStage = new HumanActorCustomizePlusStage(customizePlus, log, Prefix) { AllowAbsent = true };
+        penumbraStage = new HumanActorPenumbraStage(penumbra, log, Prefix)
         {
             ReleaseByDeletion = true,
             ModTag = "RSC HV-5",
@@ -106,7 +110,57 @@ public sealed class HumanCatalogueSpawnTests : IDisposable
             Split = true,
             PackageSource = package ?? (() => (Package(), EntryMeta, null)),
         };
-        return new HumanActorBaseline(backend ?? scene, () => null, lines.Add, penumbraStage, glamourerStage, customizePlusStage, worlds, Prefix);
+        return new HumanActorBaseline(backend ?? scene, () => null, log, penumbraStage, glamourerStage, customizePlusStage, worlds, Prefix);
+    }
+
+    /// <summary>C2: a sink that keeps routine lines apart, as the plugin's does; every line also goes to <see cref="lines"/>.</summary>
+    private sealed class RecordingLog(List<string> lines) : IRscLogTarget
+    {
+        internal List<string> Problems { get; } = [];
+        internal List<string> Routines { get; } = [];
+
+        public void Problem(string text)
+        {
+            Problems.Add(text);
+            lines.Add(text);
+        }
+
+        public void Routine(string text)
+        {
+            Routines.Add(text);
+            lines.Add(text);
+        }
+    }
+
+    [Fact]
+    public void ASuccessfulSpawnAndRemovalLogNoProblem()
+    {
+        // Grouped revision C2: the whole clean path (spawn, the confirmations, shown, removed, unload) is routine status only,
+        // so a Release build's game log stays quiet; the same lines are still written (at Debug).
+        recording = new RecordingLog(lines);
+        var baseline = Visible();
+        Assert.True(baseline.Remove());
+        baseline.Unload();
+        Assert.Empty(recording.Problems);
+        Assert.NotEmpty(recording.Routines);
+        Assert.Contains(recording.Routines, line => line.StartsWith(Prefix + "visible: shown last", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AStopIsStillLoggedAsAProblem(bool ignored)
+    {
+        recording = new RecordingLog(lines);
+        AuRaReceiver();
+        if (ignored)
+            scene.CustomizeWriteIgnored = true;
+        else
+            scene.CustomizeWriteAlsoChanges = 5;
+        var baseline = Baseline();
+        Assert.False(baseline.Spawn(Plan()));
+        Assert.Contains(Prefix + $"STOP at identity: customize byte {(ignored ? 0 : 5)} did not read back as written; deleted, slot empty yes.",
+            recording.Problems);
     }
 
     /// <summary>Updates until the phase is reached or the actor is gone; the number of updates run.</summary>

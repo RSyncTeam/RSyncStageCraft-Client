@@ -689,6 +689,8 @@ public sealed class HumanBc7Tests : IDisposable
         Assert.Equal((HumanBc7SkipKind.Invalid, "its header could not be read, or its length is not the captured file's"), reasons["j_base.tex"]);
         Assert.Equal("BC7: 0 texture(s) converted; 10 texture(s) kept as they are (3 already compressed, 4 unsupported format or use, " +
             "2 invalid, 1 over a resource bound); 1 other file(s) unchanged", HumanBc7Conversion.Summary(result));
+        // Grouped revision C7: the compact result for the Saved looks panel counts the kept textures only (not the other files).
+        Assert.Equal("BC7: 0 texture(s) converted, 10 kept", HumanBc7Conversion.Compact(result));
         Assert.Equal(reasons.Keys.Order(StringComparer.Ordinal).Select(name => $"BC7 kept {name}: {reasons[name].Reason}"),
             HumanBc7Conversion.Details(result));
     }

@@ -1624,6 +1624,24 @@ public sealed class ReleaseDebugSeparationTests
     }
 
     [Fact]
+    public void TheGameLogIsWrittenOnlyThroughTheSink()
+    {
+        // Grouped revision C2: every game-log write goes through the plugin's sink (Plugin.LogSink's three lambdas, in its
+        // static initializer), so each line's level is decided by its call site's kind, never by a direct Information call.
+        const string pluginLog = "Dalamud.Plugin.Services.IPluginLog";
+        var writers = Plugin.ReferenceCallers(target => target.Type == pluginLog &&
+            target.Name is "Information" or "Warning" or "Debug" or "Error" or "Verbose" or "Fatal").ToArray();
+        Assert.NotEmpty(writers);
+        Assert.All(writers, writer => Assert.True(writer.Type.StartsWith("RSyncStageCraft.Plugin", StringComparison.Ordinal) &&
+            writer.Name.Contains("cctor", StringComparison.Ordinal), writer.ToString()));
+        // The bootstrap line and the observation phases are routine; the run id is copied on demand from About.
+        Assert.True(Plugin.UserStrings.Contains("Copy diagnostic id##about-run-id"));
+        // HV-5's diagnostics record keeps every line, and routine lines stay routine on the way to the game log.
+        Assert.Contains(Plugin.CalledBy(caller => caller.Type == "RSyncStageCraft.HumanCatalogueRun" && caller.Name == ".ctor"),
+            call => call.Type == "RSyncStageCraft.Core.Diagnostics.RscLog" && call.Name == "Wrap");
+    }
+
+    [Fact]
     public void TheOldCacheStopsDeletingBeforeTheSwitchCommitsAndIsRestoredIfItDoesNot()
     {
         // Codex's review of 57aab98: the old session's cache is made hands-off (its eviction gate taken, so a running trim

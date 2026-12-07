@@ -107,6 +107,22 @@ public sealed class AppearanceDebugStateTests
     }
 
     [Fact]
+    public void ABc7SavesResultIsKeptWithItsOutcomeForTheSavedLooksPanel()
+    {
+        // Grouped revision C7: the BC7 result reaches the UI with the outcome (a Release build no longer logs it at the
+        // default level); a save without BC7 carries none.
+        var state = new AppearanceDebugState();
+        var ticket = state.NextSaveTicket();
+        var bc7 = new AppearanceBc7Outcome("BC7: 10 texture(s) converted, 6 kept", "BC7: 10 texture(s) converted; 6 texture(s) kept as they are " +
+            "(6 already compressed, 0 unsupported format or use, 0 invalid, 0 over a resource bound); 3 other file(s) unchanged");
+        state.SaveEnded(ticket, true, "abcd1234", "Saved \"A\" (abcd1234) on this PC.", listed: true, bc7: bc7);
+        Assert.Equal(bc7, state.Snapshot().LastSave?.Bc7);
+        var plain = state.NextSaveTicket();
+        state.SaveEnded(plain, true, "efgh5678", "Saved \"B\" (efgh5678) on this PC.", listed: true);
+        Assert.Null(state.Snapshot().LastSave?.Bc7);
+    }
+
+    [Fact]
     public void AStepThatIsNotAUiSaveReportsNoOutcome()
     {
         var state = new AppearanceDebugState();
