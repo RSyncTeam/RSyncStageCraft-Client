@@ -663,6 +663,37 @@ public sealed class HumanBc7Tests : IDisposable
     }
 
     [Fact]
+    public async Task EachTextureReservesItsOwnOutputBoundAndAFinishedCopyIsRemovedBeforeTheNext()
+    {
+        // The independent review of 1066499: with the broader eligibility, finished copies and the cap's output bound would
+        // otherwise make a save of several large textures refuse well inside the 512 MiB budget.
+        var first = Write("base.tex", Tex(HumanTexFile.FormatB8G8R8A8, 64, 64, 1));
+        var second = Write("ear.tex", Tex(HumanTexFile.FormatB8G8R8X8, 64, 64, 1));
+        var plan = await Plan(Local(first, Base), Local(second, Diffuse));
+        var size = plan.Files[0].Blob.Size;
+        Assert.Equal(80 + 64 * 64 * 4L, size);
+        // 64 x 64 in BC7 with 7 mips: 4,096 + 1,024 + 256 + 64 + 16 + 16 + 16 bytes, plus the header.
+        Assert.Equal(80 + 5_488L, HumanTexFile.OutputBytesBound(64, 64));
+        // Fits the second texture beside the first's output (4,176 bytes) and the lease's own small records, but not beside
+        // the first's 16,464-byte copy as well.
+        var budget = size + HumanTexFile.OutputBytesBound(64, 64) + (80 + 4_096) + 8 * 1024;
+        var seen = new List<string>();
+        var converter = new FakeConverter { OnStart = () => seen.AddRange(Directory.EnumerateFiles(convert, "in-*.tex", SearchOption.AllDirectories)) };
+
+        var result = await HumanBc7Conversion.ConvertAsync(plan, Context(converter) with { BudgetBytes = budget }, CancellationToken.None);
+
+        Assert.Null(result.Refusal);
+        Assert.Equal(2, result.Converted);
+        // At each start only that texture's own copy existed; afterwards only the outputs the import reads remain.
+        Assert.Equal(new[] { "in-0.tex", "in-1.tex" }, seen.Select(Path.GetFileName));
+        var lease = result.Lease!;
+        Assert.Empty(Directory.EnumerateFiles(lease.Workspace, "in-*.tex"));
+        Assert.Equal(2, result.Plan!.Files.Count(file => file.Source.StartsWith(lease.Workspace, StringComparison.Ordinal) && File.Exists(file.Source)));
+        lease.Consumer.Dispose();
+        Assert.Empty(Directory.EnumerateFileSystemEntries(convert));
+    }
+
+    [Fact]
     public void TheDetailsAreBoundedAndPathFree()
     {
         var skipped = Enumerable.Range(0, HumanBc7Conversion.MaximumDetailLines + 8)
@@ -850,7 +881,8 @@ public sealed class HumanBc7Tests : IDisposable
     {
         var plan = await Plan(Local(Write("base.tex", Tex(HumanTexFile.FormatB8G8R8A8, 64, 64, 1)), Base));
         // A budget that fits one file's copy and output with 64 KiB to spare: enough with nothing kept...
-        var budget = plan.Files.Single().Blob.Size + HumanTexFile.MaximumOutputBytes + 64 * 1024;
+        // Changed expectation (BC7 r4): admission reserves this texture's own output bound, not the 8192 cap's.
+        var budget = plan.Files.Single().Blob.Size + HumanTexFile.OutputBytesBound(64, 64) + 64 * 1024;
         var fits = await HumanBc7Conversion.ConvertAsync(plan, Context(new FakeConverter()) with { BudgetBytes = budget }, CancellationToken.None);
         Assert.Null(fits.Refusal);
         fits.Lease!.Consumer.Dispose();
@@ -866,7 +898,8 @@ public sealed class HumanBc7Tests : IDisposable
         Assert.Equal(1024 * 1024, HumanBc7Workspaces.BytesIn(convert));
         Directory.Delete(keptWorkspace, recursive: true);
 
-        var result = await HumanBc7Conversion.ConvertAsync(plan, Context(new FakeConverter()) with { BudgetBytes = HumanTexFile.MaximumOutputBytes },
+        var result = await HumanBc7Conversion.ConvertAsync(plan,
+            Context(new FakeConverter()) with { BudgetBytes = plan.Files.Single().Blob.Size + HumanTexFile.OutputBytesBound(64, 64) - 1 },
             CancellationToken.None);
         var noSpace = await HumanBc7Conversion.ConvertAsync(plan, Context(new FakeConverter()) with { FreeBytes = _ => 1 }, CancellationToken.None);
 
@@ -961,7 +994,8 @@ public sealed class HumanBc7Tests : IDisposable
     public async Task AnIncompleteAdmissionRefusesBeforeAnyCopyOrConversionAndChangesNothingKept(string kind)
     {
         var plan = await Plan(Local(Write("base.tex", Tex(HumanTexFile.FormatB8G8R8A8, 64, 64, 1)), Base));
-        var budget = plan.Files.Single().Blob.Size + HumanTexFile.MaximumOutputBytes + 64 * 1024;
+        // Changed expectation (BC7 r4): admission reserves this texture's own output bound, not the 8192 cap's.
+        var budget = plan.Files.Single().Blob.Size + HumanTexFile.OutputBytesBound(64, 64) + 64 * 1024;
         // A kept workspace (no lock: never proven, never deleted) with content below its top level.
         var keptWorkspace = HumanBc7Workspaces.WorkspacePath(convert, Id(21));
         var nested = keptWorkspace;

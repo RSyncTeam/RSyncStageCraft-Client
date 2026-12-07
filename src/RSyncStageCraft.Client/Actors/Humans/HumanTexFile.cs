@@ -104,7 +104,7 @@ public static class HumanTexFile
 
     /// <summary>
     /// BC7 r4's resource bound on a side (was E1's 4096). The real input bound is P256 (256 MiB a file); this cap keeps the
-    /// worst admitted workspace need, a 256 MiB copy plus the largest BC7 output (<see cref="MaximumOutputBytes"/>, about
+    /// worst admission for one texture, a 256 MiB copy plus its largest BC7 output (<see cref="MaximumOutputBytes"/>, about
     /// 85.3 MiB at 8192 with every mip), inside the unchanged 512 MiB conversion budget. At 16384 the output bound alone
     /// would be about 341 MiB, and the two would not fit.
     /// </summary>
@@ -297,13 +297,21 @@ public static class HumanTexFile
     public static long MaximumSourceBytes => AppearanceLimits.MaximumBlobBytes;
 
     /// <summary>The largest valid BC7 output: <see cref="MaximumSide"/> square, with every mip the table holds, plus the header.</summary>
-    public static long MaximumOutputBytes { get; } = OutputBytesAtCap();
+    public static long MaximumOutputBytes { get; } = OutputBytesBound(MaximumSide, MaximumSide);
 
-    private static long OutputBytesAtCap()
+    /// <summary>
+    /// BC7 r4: the largest valid BC7 output of a <paramref name="width"/> x <paramref name="height"/> texture, with the
+    /// longest mip chain <see cref="OutputProblem"/> accepts, plus the header. An output that passes validation is never
+    /// longer, so a save's admission reserves this for each texture, not the cap's bound.
+    /// </summary>
+    public static long OutputBytesBound(int width, int height)
     {
+        ArgumentOutOfRangeException.ThrowIfLessThan(width, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(height, 1);
         long total = HeaderBytes;
-        for (var level = 0; level < MaximumMips; level++)
-            total += LevelBytes(FormatBc7, Math.Max(1, MaximumSide >> level), Math.Max(1, MaximumSide >> level))!.Value;
+        var mips = MipLimit(Math.Max(width, height));
+        for (var level = 0; level < mips; level++)
+            total += LevelBytes(FormatBc7, Math.Max(1, width >> level), Math.Max(1, height >> level))!.Value;
         return total;
     }
 }

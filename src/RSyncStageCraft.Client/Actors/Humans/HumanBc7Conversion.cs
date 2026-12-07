@@ -137,8 +137,9 @@ public static class HumanBc7Conversion
     /// at an unload, when the game exits); one not proven RSC's own is never deleted automatically.
     /// </summary>
     public static string FullRefusal(long keptBytes, long budgetBytes) =>
-        $"the conversion workspace's budget ({budgetBytes} bytes) does not fit the next texture: {keptBytes} byte(s) are kept in the saved looks " +
-        "folder's convert folder (still in use, or not proven RSC's own and never deleted automatically)";
+        $"the conversion workspace's budget ({budgetBytes} bytes) does not fit the next texture: {keptBytes} byte(s) are in the saved looks " +
+        "folder's convert folder: this save's converted textures so far, and any workspace kept there (still in use, or not proven RSC's own " +
+        "and never deleted automatically)";
 
     private static long? FreeSpace(HumanBc7Context context, string folder)
     {
@@ -298,7 +299,8 @@ public static class HumanBc7Conversion
                 // Note 4: the budget and free space, before the next copy and output are written (kept workspaces included).
                 // Codex's review of 1b2fe49, finding 1: admission fails closed. An incomplete measurement, or an unknown free
                 // space, refuses before the next copy; nothing kept there is changed to make room.
-                var needed = blob.Size + HumanTexFile.MaximumOutputBytes;
+                // BC7 r4: this texture's own output bound (an output that passes validation is never longer), not the cap's.
+                var needed = blob.Size + HumanTexFile.OutputBytesBound(header.Width, header.Height);
                 var measured = HumanBc7Workspaces.Measure(convertFolder);
                 if (measured.Problem is { } incomplete)
                     return Refuse($"the conversion workspace could not be measured in full ({incomplete}); nothing was converted and nothing there was changed");
@@ -360,6 +362,10 @@ public static class HumanBc7Conversion
                 if (hashed is null || hashed.Size != outputLength)
                     return Refuse("Penumbra's converted texture could not be read");
                 converted[blob.Hash] = (hashed, output);
+                // BC7 r4: this copy is never read again (step 4 re-hashes the originals, not the copies), and Penumbra's task has
+                // ended. Removing it now leaves the workspace holding only the outputs the import reads, so the next texture's
+                // admission is not charged for finished inputs. A copy that cannot be removed stays, and is measured and counted.
+                TryDelete(input);
                 context.Progress?.Report(new HumanBc7Progress(name, index + 1, candidates.Count));
             }
 
@@ -460,6 +466,18 @@ public static class HumanBc7Conversion
             .DistinctBy(file => file.Blob.Hash).OrderBy(file => file.Blob.Hash.Value, StringComparer.Ordinal).ToList();
         var counts = plan.Counts with { Files = files.Count, Bytes = files.Sum(file => file.Blob.Size) };
         return plan with { Paths = paths, Files = files, Counts = counts };
+    }
+
+    /// <summary>Deletes this save's own finished input copy, best effort: a failure leaves it to the lease's cleanup.</summary>
+    private static void TryDelete(string file)
+    {
+        try
+        {
+            File.Delete(file);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+        }
     }
 
     /// <summary>The header of <paramref name="file"/> and its length, or null when it cannot be read.</summary>

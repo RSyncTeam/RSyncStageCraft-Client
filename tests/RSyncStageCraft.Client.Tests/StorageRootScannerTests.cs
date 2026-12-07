@@ -67,7 +67,8 @@ public sealed class StorageRootScannerTests : IDisposable
         Assert.True(result.Complete);
         Assert.Equal(21_474_836_480L, result.CacheLimitBytes);
         Assert.False(result.OverLimit);
-        Assert.Contains("within the 20.0 GiB limit", result.Describe(), StringComparison.Ordinal);
+        // The scan formats in the current culture, as Settings shows it ("20.0" or "20,0").
+        Assert.Contains($"within the {20.0:0.0} GiB limit", result.Describe(), StringComparison.Ordinal);
         Assert.Equal(before, Snapshot(data));
     }
 
