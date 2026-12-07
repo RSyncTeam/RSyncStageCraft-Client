@@ -171,6 +171,13 @@ public static class StoragePreferences
         "the unreadable compression setting is too large for RSC to keep a copy of; move " + AuthorityFile + " out of the plugin's settings folder by hand";
     public const string PreserveReason = "a copy of the unreadable compression setting could not be made and checked; nothing was replaced";
 
+    /// <summary>r1 review (finding 5): at most this many preserved copies are made; past it a new one is refused.</summary>
+    public const int MaximumPreservedCopies = 8;
+
+    public const string CopiesReason =
+        "RSC already keeps 8 copies of unreadable compression settings and makes no more; move the " + PreservedPrefix +
+        "… files out of the plugin's settings folder by hand";
+
     private static readonly Regex TemporaryGrammar = new(@"\Acompression-preference\.json\.new-[0-9a-f]{12}\z", RegexOptions.CultureInvariant);
 
     private static readonly Regex PreservedGrammar =
@@ -566,11 +573,23 @@ public static class StoragePreferences
             var source = AuthorityPath(layout);
             if (new FileInfo(source).Length > MaximumPreservedBytes)
                 return new(StoragePreferenceCommitKind.Refused, null, TooLargeReason, StoragePreferenceRepair.ByHand);
-            preserved = PreservedPrefix + utcNow().ToUniversalTime().ToString("yyyyMMdd'T'HHmmss'Z'", CultureInfo.InvariantCulture) + "-" +
-                StorageFiles.NewId()[..12] + ".json";
-            if (!CopyVerified(source, Path.Combine(layout.ConfigDirectory, preserved), MaximumPreservedBytes))
-                return new(StoragePreferenceCommitKind.Refused, null, PreserveReason, StoragePreferenceRepair.Choose);
-            checkpoint?.Invoke("recovery:preserved");
+            // r1 review (finding 5): a copy already kept whose bytes equal the authority's now is reused, so a repeated
+            // choice after a failed publication copies nothing again. Other copies are left as they are (never removed).
+            preserved = Reusable(layout, source, out var copies);
+            if (preserved is not null)
+            {
+                checkpoint?.Invoke("recovery:reused");
+            }
+            else
+            {
+                if (copies >= MaximumPreservedCopies)
+                    return new(StoragePreferenceCommitKind.Refused, null, CopiesReason, StoragePreferenceRepair.ByHand);
+                preserved = PreservedPrefix + utcNow().ToUniversalTime().ToString("yyyyMMdd'T'HHmmss'Z'", CultureInfo.InvariantCulture) + "-" +
+                    StorageFiles.NewId()[..12] + ".json";
+                if (!CopyVerified(source, Path.Combine(layout.ConfigDirectory, preserved), MaximumPreservedBytes))
+                    return new(StoragePreferenceCommitKind.Refused, null, PreserveReason, StoragePreferenceRepair.Choose);
+                checkpoint?.Invoke("recovery:preserved");
+            }
         }
         var id = StorageFiles.NewId();
         var temporary = TemporaryPrefix + StorageFiles.NewId()[..12];
@@ -582,6 +601,29 @@ public static class StoragePreferences
         WriteVerified(layout, AuthorityPath(layout), record, temporary, overwrite: preserve, checkpoint, "recovery:authority");
         TryComplete(layout, receipt, checkpoint);
         return Committed(StoragePreferenceState.Of(TokenOf(record), StoragePreferenceOrigin.Explicit));
+    }
+
+    /// <summary>
+    /// r1 review (finding 5): the name of a preserved copy in the settings
+    /// folder (its own grammar, a plain file) whose bytes equal
+    /// <paramref name="source"/>'s now; null when none does.
+    /// <paramref name="copies"/> counts the preserved copies found. Read
+    /// only: nothing is changed or removed.
+    /// </summary>
+    private static string? Reusable(StorageLayout layout, string source, out int copies)
+    {
+        copies = 0;
+        var length = new FileInfo(source).Length;
+        foreach (var path in Directory.EnumerateFiles(layout.ConfigDirectory, PreservedPrefix + "*"))
+        {
+            var name = Path.GetFileName(path);
+            if (!IsPreservedName(name) || ShapeOf(path) != Shape.File)
+                continue;
+            copies++;
+            if (new FileInfo(path).Length == length && SameBytes(source, path))
+                return name;
+        }
+        return null;
     }
 
     /// <summary>The receipt set to Published (its temporary name dropped). A failure leaves it Publishing, which a load completes.</summary>
@@ -672,24 +714,8 @@ public static class StoragePreferences
                 }
                 to.Flush(flushToDisk: true);
             }
-            using (var left = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read))
-            using (var right = new FileStream(destination, FileMode.Open, FileAccess.Read, FileShare.Read))
-            {
-                if (left.Length != right.Length)
-                    return false;
-                while (true)
-                {
-                    var count = left.ReadAtLeast(buffer.AsSpan(0, Chunk), Chunk, throwOnEndOfStream: false);
-                    if (count == 0)
-                    {
-                        ok = right.Read(other, 0, 1) == 0;
-                        return ok;
-                    }
-                    if (right.ReadAtLeast(other.AsSpan(0, count), count, throwOnEndOfStream: false) != count ||
-                        !buffer.AsSpan(0, count).SequenceEqual(other.AsSpan(0, count)))
-                        return false;
-                }
-            }
+            ok = SameBytes(source, destination);
+            return ok;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -701,6 +727,42 @@ public static class StoragePreferences
             ArrayPool<byte>.Shared.Return(other);
             if (created && !ok)
                 StorageFiles.TryDeleteFile(destination);
+        }
+    }
+
+    /// <summary>
+    /// Two files compared byte for byte, streamed in 64 KiB buffers (no
+    /// whole-file read). False when they differ or either cannot be read.
+    /// </summary>
+    internal static bool SameBytes(string leftPath, string rightPath)
+    {
+        const int Chunk = 64 * 1024;
+        var buffer = ArrayPool<byte>.Shared.Rent(Chunk);
+        var other = ArrayPool<byte>.Shared.Rent(Chunk);
+        try
+        {
+            using var left = new FileStream(leftPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            using var right = new FileStream(rightPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (left.Length != right.Length)
+                return false;
+            while (true)
+            {
+                var count = left.ReadAtLeast(buffer.AsSpan(0, Chunk), Chunk, throwOnEndOfStream: false);
+                if (count == 0)
+                    return right.Read(other, 0, 1) == 0;
+                if (right.ReadAtLeast(other.AsSpan(0, count), count, throwOnEndOfStream: false) != count ||
+                    !buffer.AsSpan(0, count).SequenceEqual(other.AsSpan(0, count)))
+                    return false;
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+            ArrayPool<byte>.Shared.Return(other);
         }
     }
 

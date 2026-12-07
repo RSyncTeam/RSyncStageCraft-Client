@@ -479,15 +479,12 @@ internal sealed class PluginConnection
     /// <summary>
     /// r6 (design section 4.4): "Decompress stored files", after the owner's
     /// confirmation. "Compress RSC files" is turned off first, so the two never
-    /// run against each other. Null when recorded, otherwise why not.
+    /// run against each other. Grouped revision C4 (r2 6.7) and its r1 review
+    /// (findings 2 and 3): queued at once; the preference coordinator commits
+    /// Off off the framework thread and records the request with that exact
+    /// Off token. Null when queued, otherwise why not.
     /// </summary>
-    internal string? DecompressStoredFiles()
-    {
-        // Grouped revision C4 (r2 6.7): Off is committed first as an explicit choice; nothing is requested while it cannot be.
-        if (Storage.TurnOffForDecompression() is { } refusal)
-            return refusal;
-        return Storage.RequestDecompression();
-    }
+    internal string? DecompressStoredFiles() => Storage.DecompressStoredFiles();
 
     /// <summary>
     /// r6 (design section 4.7, D-E): "Remove these saved looks", after the

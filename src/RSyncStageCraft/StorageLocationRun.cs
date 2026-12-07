@@ -30,7 +30,7 @@ namespace RSyncStageCraft;
 /// worker off. Each session has its own worker, with its own token; unload
 /// waits for every worker. A <c>storage-redirect.json</c> is never applied.</para>
 /// </summary>
-internal sealed class StorageLocationRun
+internal sealed class StorageLocationRun : IStoragePreferenceHost
 {
     private static readonly TimeSpan UnloadWait = TimeSpan.FromSeconds(5);
 
@@ -61,11 +61,9 @@ internal sealed class StorageLocationRun
     private Task? switchTask;
     private string? switchText;
     private Func<AppearanceBlobCache, AppearanceTransferClient>? transferFactory;
-    // r6: "Compress RSC files" changes, applied one at a time and always to the latest choice. C4: an explicit choice is
-    // committed to the preference authority first; a committed token (a load's adoption or migration, or Decompress's Off) is
-    // applied the same way. The preference gate orders an explicit commit against Decompress's synchronous Off.
-    private StorageLatestChoice<PreferenceRequest>? setting;
-    private readonly object preferenceGate = new();
+    // r6: "Compress RSC files" changes are applied one at a time and always to the latest choice. C4 and its r1 review: the
+    // preference coordinator (Preferences) commits an explicit choice or a decompression's Off first, then applies the token;
+    // a load's token and a peer's are applied the same way. Whether this load itself published its token:
     private bool loadPublished;
     private readonly StorageSnapshot<StoragePreferenceState> preferenceView = new(TimeSpan.FromSeconds(2));
     private int released;
@@ -96,8 +94,9 @@ internal sealed class StorageLocationRun
         Forbidden = forbidden ?? throw new ArgumentNullException(nameof(forbidden));
         ModFolder = modFolder ?? throw new ArgumentNullException(nameof(modFolder));
         this.log = log ?? throw new ArgumentNullException(nameof(log));
-        // C4: the preference authority's cache; an unavailable reason is logged once as a Problem.
-        PreferenceCache = new StoragePreferenceCache(layout, line => this.log(line));
+        // C4: the preference authority's cache (an unavailable reason is logged once as a Problem) and, r1 review, the one
+        // coordinator that commits and applies it, off the framework thread.
+        Preferences = new StoragePreferenceCoordinator(this, new StoragePreferenceCache(layout, line => this.log(line)), stopping.Token);
         this.process = process;
         var lease = this.lease = new ProcessStorageMoveLease();
         locks = new FileStorageLocks(layout);
@@ -701,7 +700,7 @@ internal sealed class StorageLocationRun
                 SettingOn = on,
                 // C4 (addendum A1): the authority is read again before each file and at each poll; a peer's commit is seen
                 // without a reload, and an unavailable preference admits no new transformation.
-                Preference = PreferenceCache.Refresh,
+                Preference = Preferences.Refresh,
                 FreeBytes = StorageDestination.FreeBytes,
                 RetentionMarkerSet = () => HumanCatalogueRetentionMarker.IsSet(process, out _),
                 // C3: this session's own change count; another session's writes never wake this worker.
@@ -755,142 +754,24 @@ internal sealed class StorageLocationRun
     /// </summary>
     internal void ApplyCompressionNow(bool on)
     {
-        PreferenceCache.Choose(on);
+        Preferences.Choose(on);
         preferenceView.Reset();
-        lock (gate)
-            workMessage = Saving;
-        Settings().Set(new PreferenceRequest(on, null, StoragePreferenceOrigin.Explicit, FoldersDone: false));
     }
 
-    private StorageLatestChoice<PreferenceRequest> Settings() =>
-        LazyInitializer.EnsureInitialized(ref setting, () => new StorageLatestChoice<PreferenceRequest>(ApplySettingAsync, stopping.Token,
-            exception => log($"RSC storage: the compression setting could not be applied ({exception.GetType().Name}).")));
-
     /// <summary>
-    /// C4: one queued change. <see cref="Token"/> null: an explicit choice of
-    /// <see cref="On"/>, committed first. Otherwise a committed token applied as it is.
+    /// r1 review (findings 2 and 3): "Decompress stored files", after the
+    /// owner's confirmation. Queued at once and nothing more on the framework
+    /// thread: Off is committed (or the Off already committed is taken) and
+    /// applied, then the request is recorded with that exact Off token, all
+    /// by the preference coordinator. Null when queued; the status line says how it ends.
     /// </summary>
-    private readonly record struct PreferenceRequest(bool On, StoragePreferenceToken? Token, StoragePreferenceOrigin Origin, bool FoldersDone);
-
-    private async Task ApplySettingAsync(PreferenceRequest request, Func<bool> superseded, CancellationToken cancellationToken)
+    internal string? DecompressStoredFiles()
     {
-        // r6 r3: the change is the folder attribute and the location's state; each part is applied once, and the choice
-        // stays pending while either part finds the record lock held by another game process (or the state record could
-        // not be reached for a moment).
-        var on = request.On;
-        var token = request.Token;
-        var origin = request.Origin;
-        var done = on ? "New files are compressed from now on." : "New files are no longer compressed. Nothing was decompressed.";
-        var foldersApplied = request.FoldersDone;
-        var stateDone = false;
-        var attempts = 0;
-        string? cause = null;
-        string? shown = null;
-        string? loggedFailure = null;
-        await StorageSettingRetry.RunAsync(() =>
-        {
-            if (token is null)
-            {
-                // C4 (r2 6.3): the explicit choice is committed first, under the record lock only (it touches no data root). Under
-                // the preference gate a newer choice made meanwhile is seen, so an older choice is never committed after it.
-                StoragePreferenceCommit commit;
-                lock (preferenceGate)
-                {
-                    if (superseded())
-                        return true;
-                    commit = StoragePreferences.Choose(Layout, locks, on);
-                }
-                preferenceView.Reset();
-                switch (commit.Kind)
-                {
-                    case StoragePreferenceCommitKind.Busy:
-                        // "Not saved yet: waiting for another game process" is the Storage section's own line for it.
-                        cause = null;
-                        PreferenceCache.Wait(on);
-                        return false;
-                    case StoragePreferenceCommitKind.Refused:
-                        PreferenceCache.Settled(on);
-                        PreferenceCache.Refresh();
-                        Report(commit.Refusal, null);
-                        return true;
-                }
-                token = commit.State!.Token;
-                PreferenceCache.Set(commit.State!);
-                PreferenceCache.Settled(on);
-                SaveMirror();
-                lock (gate)
-                    workMessage = Applying;
-            }
-            // Live data root (design r6, section 4): each attempt is one top-level storage operation, so it works in one data
-            // root. While a switch holds the latch it only checks, and is retried like a held lock.
-            using var operation = Operations.TryEnter();
-            if (operation is null)
-            {
-                cause = SwitchWait;
-                return false;
-            }
-            cause = LockWait;
-            // C4 (addendum A2): each step re-checks the exact token under the record lock it already takes.
-            var applying = token.Value;
-            bool StillCurrent() => PreferenceCache.IsCurrent(applying);
-            if (!foldersApplied)
-            {
-                var folders = ApplyFolderCompression(on, logRepeatedNotes: attempts++ == 0, StillCurrent);
-                if (folders == StoragePreferenceStep.Busy)
-                    return false;
-                // Superseded: the newer choice's own lines stand; nothing is reported as applied.
-                if (folders == StoragePreferenceStep.Superseded)
-                {
-                    EndSuperseded();
-                    return true;
-                }
-                foldersApplied = true;
-            }
-            if (!stateDone)
-            {
-                if (Commit is not { } commit)
-                {
-                    // The reason no stored-file work runs stays shown; only a waiting line of this change is replaced by it.
-                    if (shown is not null)
-                    {
-                        lock (gate)
-                            workMessage = NoLocationRecord;
-                    }
-                    return stateDone = true;
-                }
-                string? recorded;
-                try
-                {
-                    // C4 (addendum A3): a migrated On never confirms the existing files, so the legacy notice still asks.
-                    recorded = StorageWork.SettingChanged(Layout, locks, commit, on, StillCurrent, confirms: origin != StoragePreferenceOrigin.Migrated);
-                }
-                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-                {
-                    // Retried like a held lock, under its own status line; the type only (a message may name a path), logged when it changes.
-                    cause = RecordsUnreachable;
-                    if (loggedFailure != exception.GetType().Name)
-                    {
-                        loggedFailure = exception.GetType().Name;
-                        log($"RSC storage: the compression setting is retried ({loggedFailure}).");
-                    }
-                    return false;
-                }
-                stateDone = recorded != StorageCompressionStates.Busy;
-                if (stateDone && recorded != StorageWork.Superseded)
-                    Report(recorded, done);
-                else if (recorded == StorageWork.Superseded)
-                    EndSuperseded();
-            }
-            return stateDone;
-        }, superseded, () => StorageActivityGate.Shared.ForegroundActive, () =>
-        {
-            // Shown once per cause, so a later message (another action's result) is not overwritten while this one waits.
-            if (cause is null || cause == shown)
-                return;
-            shown = cause;
-            lock (gate)
-                workMessage = cause;
-        }, Task.Delay, MonotonicNow, cancellationToken).ConfigureAwait(false);
+        if (!Ready)
+            return NotReady;
+        Preferences.Decompress();
+        preferenceView.Reset();
+        return null;
     }
 
     /// <summary>
@@ -922,52 +803,14 @@ internal sealed class StorageLocationRun
     }
 
     /// <summary>
-    /// C4: after the load's folder step. A value this load published (an
-    /// adoption or a migration) is also recorded in the location's state, and
-    /// a folder step that found the record lock held is retried, both through
-    /// the one change runner with the load's token.
+    /// C4 and its r1 review (finding 1): after the load's folder step, the
+    /// load's token is applied in full through the coordinator (the state
+    /// step too, and a folder step that found the record lock held), also
+    /// when another load published it, so an application a crash or an
+    /// unload left unfinished is completed. Nothing already so is written again.
     /// </summary>
-    internal void ApplyAfterLoad(StoragePreferenceState state, StoragePreferenceStep folders)
-    {
-        if (state.Token is not { } token || folders == StoragePreferenceStep.Superseded)
-            return;
-        if (!loadPublished && folders == StoragePreferenceStep.Applied)
-            return;
-        Settings().Set(new PreferenceRequest(state.On, token, state.Origin, FoldersDone: folders == StoragePreferenceStep.Applied));
-    }
-
-    /// <summary>
-    /// C4 (r2 6.7): "Decompress stored files" commits Off as an explicit
-    /// choice first. Null when Off is committed (or already was); otherwise
-    /// why not, and nothing is requested. Queued inside the preference gate,
-    /// so an older explicit choice still waiting is superseded by it.
-    /// </summary>
-    internal string? TurnOffForDecompression()
-    {
-        StoragePreferenceCommit commit;
-        lock (preferenceGate)
-        {
-            if (PreferenceCache.Pending is null && PreferenceCache.Refresh().Token?.Value == StorageCompressionValue.Off)
-                return null;
-            commit = StoragePreferences.Choose(Layout, locks, on: false);
-            if (commit.Kind == StoragePreferenceCommitKind.Committed)
-            {
-                PreferenceCache.Set(commit.State!);
-                PreferenceCache.Clear();
-                Settings().Set(new PreferenceRequest(false, commit.State!.Token, StoragePreferenceOrigin.Explicit, FoldersDone: false));
-            }
-        }
-        preferenceView.Reset();
-        switch (commit.Kind)
-        {
-            case StoragePreferenceCommitKind.Busy:
-                return DecompressBusy;
-            case StoragePreferenceCommitKind.Refused:
-                return "Nothing was decompressed: " + commit.Refusal + ".";
-        }
-        SaveMirror();
-        return null;
-    }
+    internal void ApplyAfterLoad(StoragePreferenceState state, StoragePreferenceStep folders) =>
+        Preferences.ApplyLoaded(state, folders, loadPublished);
 
     /// <summary>C4 (r2 6.6): set by the connection: its one whole-configuration save, which writes the best-effort mirror.</summary>
     internal Action? PreferenceSaved { get; set; }
@@ -985,44 +828,44 @@ internal sealed class StorageLocationRun
         }
     }
 
+    /// <summary>C4 and its r1 review: the one coordinator that commits and applies the compression preference in this load.</summary>
+    internal StoragePreferenceCoordinator Preferences { get; }
+
     /// <summary>C4: this load's preference cache and pending choice.</summary>
-    internal StoragePreferenceCache PreferenceCache { get; }
+    internal StoragePreferenceCache PreferenceCache => Preferences.Cache;
 
-    /// <summary>C4: the preference as the Storage section shows it. Read at most every 2 s.</summary>
-    internal StoragePreferenceState PreferenceView => preferenceView.Get(PreferenceCache.Refresh);
+    /// <summary>C4: the preference as the Storage section shows it. Read at most every 2 s (a peer's new token is then applied too).</summary>
+    internal StoragePreferenceState PreferenceView => preferenceView.Get(Preferences.Refresh);
 
-    private const string Saving = "Compression setting: saving…";
+    // r1 review: the coordinator's host. Each member is what the earlier in-class application used.
+    StorageLayout IStoragePreferenceHost.Layout => Layout;
 
-    /// <summary>
-    /// C4 review fix: a superseded application ends without a status of
-    /// success, and its own waiting line ("saved; applying…", a lock or switch
-    /// wait) is removed so it does not stand beside the newer choice (made
-    /// here or by another game process). Any other line is kept.
-    /// </summary>
-    private void EndSuperseded()
+    IStorageLocks IStoragePreferenceHost.Locks => locks;
+
+    StorageCommitRecord? IStoragePreferenceHost.Commit => Commit;
+
+    bool IStoragePreferenceHost.ForegroundActive => StorageActivityGate.Shared.ForegroundActive;
+
+    IDisposable? IStoragePreferenceHost.EnterOperation() => Operations.TryEnter();
+
+    StoragePreferenceStep IStoragePreferenceHost.ApplyFolders(bool on, bool logRepeatedNotes, Func<bool> stillCurrent) =>
+        ApplyFolderCompression(on, logRepeatedNotes, stillCurrent);
+
+    void IStoragePreferenceHost.Show(string? text, Func<string?, bool>? onlyIf)
     {
+        workState.Reset();
+        upgradeNotice.Reset();
+        preferenceView.Reset();
         lock (gate)
         {
-            if (workMessage is Applying or LockWait or SwitchWait or RecordsUnreachable)
-                workMessage = null;
+            if (onlyIf is null || onlyIf(workMessage))
+                workMessage = text;
         }
     }
 
-    private const string Applying = "Compression setting: saved; applying…";
+    void IStoragePreferenceHost.Saved() => SaveMirror();
 
-    private const string DecompressBusy =
-        "Nothing was decompressed: the compression setting could not be turned off first, because another game process holds the storage records. Try again shortly.";
-
-    private const string LockWait = "Compression setting: waiting for another game process.";
-
-    private const string SwitchWait = "Compression setting: waiting for the data root change to finish.";
-
-    private const string RecordsUnreachable = "Compression setting: the storage records could not be reached; it is retried when RSC is idle.";
-
-    private const string NoLocationRecord = "Stored-file work does not run: the storage location record could not be read.";
-
-    /// <summary>r6 r3: a clock that a change of the system time never moves (for the retry windows).</summary>
-    private static DateTime MonotonicNow() => DateTime.UnixEpoch.AddMilliseconds(Environment.TickCount64);
+    void IStoragePreferenceHost.Problem(string line) => log(line);
 
     /// <summary>
     /// D-A: whether the one-time upgrade notice is due. Read at most every 2 s.
@@ -1034,10 +877,6 @@ internal sealed class StorageLocationRun
 
     /// <summary>D-A: the owner confirmed: existing files are compressed in the background from now on.</summary>
     internal string? ConfirmExistingFiles() => Report(StorageWork.ConfirmExistingFiles(Layout, locks), "Existing files are compressed in the background when RSC is idle.");
-
-    /// <summary>4.4: "Decompress stored files", after the confirmation; the caller has turned the setting off first.</summary>
-    internal string? RequestDecompression() =>
-        Commit is { } commit ? Report(StorageWork.RequestDecompression(Layout, locks, commit), "Decompressing stored files when RSC is idle.") : NotReady;
 
     /// <summary>4.4: "Stop decompression".</summary>
     internal string? StopDecompression() =>
@@ -1231,7 +1070,7 @@ internal sealed class StorageLocationRun
         Task? switchRunning;
         lock (gate)
             switchRunning = switchTask;
-        var tasks = new[] { worker, passWorker, setting?.Running, switchRunning }.Concat(RunningWorkers()).Where(task => task is not null)
+        var tasks = new[] { worker, passWorker, Preferences.Running, switchRunning }.Concat(RunningWorkers()).Where(task => task is not null)
             .Select(task => task!).ToArray();
         try
         {
@@ -1267,7 +1106,7 @@ internal sealed class StorageLocationRun
         // Live data root: every worker of this load, the setting change and a switch that outlived the bound keep them.
         // BC7 (Codex's review of 1b2fe49, finding 2): a texture conversion's settlement claimed before unload keeps them too, so
         // its cleanup finishes under the protected root; one not yet claimed was detached by the catalogue run (kept until exit).
-        if (StorageDeferredRelease.After([.. RunningWorkers(), setting?.Running, switchTask, HumanBc7Gate.UnloadKeeper], ReleaseHolds))
+        if (StorageDeferredRelease.After([.. RunningWorkers(), Preferences.Running, switchTask, HumanBc7Gate.UnloadKeeper], ReleaseHolds))
             log("RSC storage: this load's storage holds are kept until its stored-file work has stopped.");
     }
 

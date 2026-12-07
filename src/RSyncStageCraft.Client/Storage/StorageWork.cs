@@ -66,15 +66,27 @@ public static class StorageWork
     /// 4.4: "Decompress stored files", after the owner's confirmation and
     /// after the setting was turned off. Refused while a STOP is raised at
     /// the location, or when RSC's records name none of its folders there.
+    /// Grouped revision r1 review (finding 2): <paramref name="stillCurrent"/>,
+    /// when given, is the committed Off token's check, called under the record
+    /// lock before anything is changed; false changes nothing and returns
+    /// <see cref="Superseded"/>, so an older request never lands after a newer On.
     /// </summary>
-    public static string? RequestDecompression(StorageLayout layout, IStorageLocks locks, StorageCommitRecord commit)
+    public static string? RequestDecompression(StorageLayout layout, IStorageLocks locks, StorageCommitRecord commit, Func<bool>? stillCurrent = null)
     {
         ArgumentNullException.ThrowIfNull(commit);
         if (StorageCompressionLocations.RscFolders(layout, commit.CatalogueId, commit.Root, decompression: true).Count == 0)
             return "RSC's records name none of the folders at this data root as RSC's; there is nothing it may decompress";
-        return ChangeLocation(layout, locks, commit, location => location.Stop is not null
-            ? null
-            : location with { Wanted = StorageWorkMode.Decompress }, location => location.Stop is not null ? StopRefusal : null);
+        var superseded = false;
+        var failure = ChangeLocation(layout, locks, commit, location =>
+        {
+            if (stillCurrent is not null && !stillCurrent())
+            {
+                superseded = true;
+                return null;
+            }
+            return location.Stop is not null ? null : location with { Wanted = StorageWorkMode.Decompress };
+        }, location => location.Stop is not null ? StopRefusal : null);
+        return failure ?? (superseded ? Superseded : null);
     }
 
     /// <summary>4.4: "Stop decompression": the work ends between files; any entry it leaves is cancelled as in 4.3.</summary>
@@ -106,7 +118,12 @@ public static class StorageWork
             var location = record.LocationOrNew(commit.CatalogueId, commit.Root);
             // Turning compression on stops a decompression first, so the two never run against each other; this build's own choice confirms D-A.
             var wanted = on ? StorageWorkMode.Compress : location.Wanted == StorageWorkMode.Compress ? StorageWorkMode.None : location.Wanted;
-            return record.With(location with { Wanted = wanted }) with { ExistingFilesConfirmed = record.ExistingFilesConfirmed || on && confirms };
+            var confirmed = record.ExistingFilesConfirmed || on && confirms;
+            // r1 review (finding 1): the same application resumed at a later load or after a peer's commit writes nothing when
+            // the record already says so.
+            if (record.Location(commit.CatalogueId, commit.Root) is not null && location.Wanted == wanted && confirmed == record.ExistingFilesConfirmed)
+                return null;
+            return record.With(location with { Wanted = wanted }) with { ExistingFilesConfirmed = confirmed };
         }, out _);
         return failure ?? (superseded ? Superseded : null);
     }

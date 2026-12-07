@@ -264,10 +264,13 @@ public sealed class StorageBackgroundWorker
     /// The operation the location asks for now: "Decompress stored files"
     /// while it is requested (it turned the setting off first), otherwise
     /// compression while "Compress RSC files" is on and D-A's one-time
-    /// confirmation stands.
+    /// confirmation stands. r1 review (finding 2): a recorded Decompress
+    /// request admits no file while the available preference reads On (it is
+    /// older than that On, whose application withdraws it); a native call
+    /// already admitted finishes as before.
     /// </summary>
     private StorageFileOperation Wanted(StorageCompressionStateRecord record, StorageLocationState location, StoragePreferenceState? preference) =>
-        location.Wanted == StorageWorkMode.Decompress ? StorageFileOperation.Decompress
+        location.Wanted == StorageWorkMode.Decompress && preference is not { On: true } ? StorageFileOperation.Decompress
         : (preference?.On ?? context.SettingOn()) && record.ExistingFilesConfirmed ? StorageFileOperation.Compress
         : StorageFileOperation.None;
 
@@ -352,10 +355,17 @@ public sealed class StorageBackgroundWorker
             clean = (wanted, finished.CoveredChanges);
             cleanEndedMs = context.MonotonicMilliseconds();
         }
-        if (wanted == StorageFileOperation.Decompress && finished.Busy == 0)
+        if (wanted == StorageFileOperation.Decompress && finished.Busy == 0 && !changedSince)
         {
-            // 4.4: decompression ends when every file is done; the request is withdrawn so nothing more runs.
-            Record(state => state.Wanted == StorageWorkMode.Decompress ? state with { Wanted = StorageWorkMode.None } : null);
+            // 4.4: decompression ends when every file is done; the request is withdrawn so nothing more runs. r1 review (finding
+            // 4): only when the round covered every change counted so far: a change seen while it ran keeps the request, and the
+            // next round (after the coalescing wait) lists the files again. The count is read once more as the withdrawal is
+            // written, for a change at the very end.
+            var covered = finished.CoveredChanges;
+            var counter = context.Changes;
+            Record(state => state.Wanted == StorageWorkMode.Decompress && (counter is null || counter() == covered)
+                ? state with { Wanted = StorageWorkMode.None }
+                : null);
         }
         return finished.Busy != 0 ? BusyRetry : changedSince ? Coalesce : IdlePoll;
     }

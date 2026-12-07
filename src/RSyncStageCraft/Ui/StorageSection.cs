@@ -817,8 +817,8 @@ internal sealed class StorageSection
                 if (ImGui.Button("Confirm decompression"))
                 {
                     confirming = null;
-                    compressionMessage = connection.DecompressStoredFiles() ??
-                        "\"Compress RSC files\" was turned off; stored files are decompressed when RSC is idle.";
+                    // r1 review (finding 3): queued at once; the status line says how it ends (nothing is claimed here).
+                    compressionMessage = connection.DecompressStoredFiles();
                 }
                 ImGui.SameLine();
                 if (ImGui.Button("Cancel##decompress"))
