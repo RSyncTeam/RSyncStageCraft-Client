@@ -103,12 +103,14 @@ public static class HumanTexFile
     public const int MaximumMips = 13;
 
     /// <summary>
-    /// BC7 r4's resource bound on a side (was E1's 4096). The real input bound is P256 (256 MiB a file); this cap keeps the
-    /// worst admission for one texture, a 256 MiB copy plus its largest BC7 output (<see cref="MaximumOutputBytes"/>, about
-    /// 85.3 MiB at 8192 with every mip), inside the unchanged 512 MiB conversion budget. At 16384 the output bound alone
-    /// would be about 341 MiB, and the two would not fit.
+    /// BC7 r4's bound on a side: 16384, Direct3D 11's largest 2D texture (<c>D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION</c>, the
+    /// limit at feature level 11). Conversion keeps a texture's sides, so this is not a size budget: it only keeps out a
+    /// texture no Direct3D 11 feature-level-11 device can create, before or after conversion. The byte bounds are P256 (256 MiB a
+    /// file, <see cref="MaximumSourceBytes"/>) and the save's admission of each texture's own copy plus
+    /// <see cref="OutputBytesBound"/> inside the unchanged 512 MiB conversion budget. (Codex's review of 3edc708, finding 2: the
+    /// earlier 8192 cap was justified by a square worst case that per-texture admission had made obsolete.)
     /// </summary>
-    public const int MaximumSide = 8192;
+    public const int MaximumSide = 16384;
 
     /// <summary>A BC7 block's side: the top level of a block-compressed texture is a whole number of 4 x 4 blocks.</summary>
     public const int BlockSide = 4;
@@ -209,7 +211,7 @@ public static class HumanTexFile
         if (header.Width < 1 || header.Height < 1)
             return (HumanBc7SkipKind.Invalid, "a side is zero");
         if (header.Width > MaximumSide || header.Height > MaximumSide)
-            return (HumanBc7SkipKind.ResourceBound, $"a side is larger than {MaximumSide} pixels, RSC's conversion bound");
+            return (HumanBc7SkipKind.ResourceBound, $"a side is larger than {MaximumSide} pixels, Direct3D 11's largest texture");
         if (header.Width % BlockSide != 0 || header.Height % BlockSide != 0)
             return (HumanBc7SkipKind.Unsupported, $"its sides are not whole {BlockSide} x {BlockSide} blocks, which a BC7 texture's top level needs");
         return null;
@@ -291,18 +293,16 @@ public static class HumanTexFile
     }
 
     /// <summary>
-    /// The largest source BC7 r4 can convert: P256's 256 MiB a file binds before the side cap does (a 32-bit 8192 x 8192
-    /// top level alone is 256 MiB, and the header makes it larger).
+    /// The largest source BC7 r4 can convert: P256's 256 MiB a file. For a 32-bit source this binds well before the side
+    /// bound does (a 16384 x 4092 top level alone is just under 256 MiB), so any source P256 admits, with its output bound,
+    /// fits the 512 MiB conversion budget on its own.
     /// </summary>
     public static long MaximumSourceBytes => AppearanceLimits.MaximumBlobBytes;
-
-    /// <summary>The largest valid BC7 output: <see cref="MaximumSide"/> square, with every mip the table holds, plus the header.</summary>
-    public static long MaximumOutputBytes { get; } = OutputBytesBound(MaximumSide, MaximumSide);
 
     /// <summary>
     /// BC7 r4: the largest valid BC7 output of a <paramref name="width"/> x <paramref name="height"/> texture, with the
     /// longest mip chain <see cref="OutputProblem"/> accepts, plus the header. An output that passes validation is never
-    /// longer, so a save's admission reserves this for each texture, not the cap's bound.
+    /// longer, so a save's admission reserves this for each texture, not a bound for the largest side.
     /// </summary>
     public static long OutputBytesBound(int width, int height)
     {

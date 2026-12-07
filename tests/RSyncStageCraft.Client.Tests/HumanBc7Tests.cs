@@ -130,10 +130,11 @@ public sealed class HumanBc7Tests : IDisposable
     [InlineData(HumanTexFile.FormatB8G8R8X8, 512, 128, 1)]
     [InlineData(HumanTexFile.FormatB8G8R8A8, 4096, 4096, 13)]
     [InlineData(HumanTexFile.FormatB8G8R8A8, 4, 4, 3)]
-    // BC7 r4: sides in whole 4 x 4 blocks, not only powers of two, up to 8192.
+    // BC7 r4: sides in whole 4 x 4 blocks, not only powers of two, up to 16384 (Direct3D 11's largest texture).
     [InlineData(HumanTexFile.FormatB8G8R8A8, 96, 64, 7)]
     [InlineData(HumanTexFile.FormatB8G8R8X8, 1000, 12, 1)]
     [InlineData(HumanTexFile.FormatB8G8R8A8, 8192, 4, 1)]
+    [InlineData(HumanTexFile.FormatB8G8R8A8, 16384, 4, 1)]
     public void AnUncompressedPlain2DTextureIsAnEligibleSource(uint format, int width, int height, int mips)
     {
         var bytes = Tex(format, width, height, mips);
@@ -198,10 +199,10 @@ public sealed class HumanBc7Tests : IDisposable
     {
         var (width, height, mips) = flaw switch
         {
-            // Changed expectation (BC7 r4): 96 x 64 and 8192 x 4 are converted now; the flaws are a side that is not a
-            // whole block, a side over the 8192 bound, and a side smaller than one block.
+            // Changed expectation (BC7 r4): 96 x 64 and 16384 x 4 are converted now; the flaws are a side that is not a
+            // whole block, a side over the 16384 bound, and a side smaller than one block.
             "not-power" => (98, 64, 1),
-            "too-large" => (8196, 4, 1),
+            "too-large" => (16388, 4, 1),
             "too-small" => (2, 2, 1),
             "too-many-mips" => (16, 16, 6),
             _ => (16, 16, 2),
@@ -282,17 +283,47 @@ public sealed class HumanBc7Tests : IDisposable
     }
 
     [Fact]
-    public void TheSizeBoundsAreP256AndTheSideCapWithEveryMip()
+    public void TheSizeBoundsAreP256AndEachTexturesOwnOutputBound()
     {
-        // Changed expectation (BC7 r4): the side cap is 8192. A source is bounded by P256 (256 MiB a file) before the cap.
-        // BC7 at 8192 x 8192 with the 13 mips the table holds (down to 2 x 2) is 89,478,496 bytes of levels: each 4 x 4
-        // block (or smaller tail mip) in 16 bytes. With a 256 MiB copy, that worst case (about 341 MiB) fits the 512 MiB
-        // workspace budget; at 16384 the levels alone would be 357,913,936 bytes, and it would not.
+        // Changed expectation (Codex's review of 3edc708, finding 2): the side bound is 16384, Direct3D 11's largest 2D texture,
+        // and the byte bounds are P256 and each texture's own admission. MaximumOutputBytes (the old square worst case) is gone.
         Assert.Equal(268_435_456L, HumanTexFile.MaximumSourceBytes);
         Assert.Equal(AppearanceLimits.MaximumBlobBytes, HumanTexFile.MaximumSourceBytes);
-        Assert.Equal(80 + 89_478_496L, HumanTexFile.MaximumOutputBytes);
-        Assert.True(HumanTexFile.MaximumSourceBytes + HumanTexFile.MaximumOutputBytes <= HumanBc7Conversion.DefaultBudgetBytes);
-        Assert.Equal(8192, HumanTexFile.MaximumSide);
+        Assert.Equal(16384, HumanTexFile.MaximumSide);
+        // Every one-mip 32-bit source P256 admits (the most output for its bytes): for each width in whole blocks, the tallest
+        // such source. Its copy (at most P256) and its output bound fit the 512 MiB budget alone. The largest bound is
+        // 4244 x 15812's 89,516,192 bytes, a little over 8192 x 8192's 89,478,576 (tail mips round up to whole blocks).
+        long largest = 0;
+        for (var width = HumanTexFile.BlockSide; width <= HumanTexFile.MaximumSide; width += HumanTexFile.BlockSide)
+        {
+            var height = (int)Math.Min(HumanTexFile.MaximumSide, (HumanTexFile.MaximumSourceBytes - HumanTexFile.HeaderBytes) / (4L * width) / 4 * 4);
+            if (height >= HumanTexFile.BlockSide)
+                largest = Math.Max(largest, HumanTexFile.OutputBytesBound(width, height));
+        }
+        Assert.Equal(89_516_192L, largest);
+        Assert.Equal(89_478_576L, HumanTexFile.OutputBytesBound(8192, 8192));
+        Assert.True(HumanTexFile.MaximumSourceBytes + largest <= HumanBc7Conversion.DefaultBudgetBytes);
+    }
+
+    [Fact]
+    public void ALongRectangleIsAdmittedByItsBytesAndOnlyASideOverDirect3D11sLargestIsBound()
+    {
+        // Codex's review of 3edc708, finding 2: 16384 x 2048, one mip, 32-bit. Header and length arithmetic only (no 128 MiB buffer).
+        static HumanTexHeader Header2D(int width, int height) =>
+            HumanTexFile.ReadHeader(Header(HumanTexFile.TextureType2D, HumanTexFile.FormatB8G8R8A8, width, height, 1, 1, 0, [0, 0, 0], [80]))!;
+        var length = 80 + 16384 * 2048 * 4L;
+        Assert.Equal(134_217_808L, length);
+        Assert.True(length <= HumanTexFile.MaximumSourceBytes);
+        Assert.Null(HumanTexFile.Classify(Header2D(16384, 2048), length));
+        // Its 13-mip BC7 output bound, and the next file's reservation: well inside the unchanged 512 MiB budget.
+        Assert.Equal(44_739_392L, HumanTexFile.OutputBytesBound(16384, 2048));
+        Assert.Equal(178_957_200L, length + HumanTexFile.OutputBytesBound(16384, 2048));
+        Assert.True(length + HumanTexFile.OutputBytesBound(16384, 2048) <= HumanBc7Conversion.DefaultBudgetBytes);
+        // The side bound alone: one block wider is kept as over a resource bound, whatever its bytes.
+        Assert.Equal((HumanBc7SkipKind.ResourceBound, "a side is larger than 16384 pixels, Direct3D 11's largest texture"),
+            HumanTexFile.Classify(Header2D(16388, 4), 80 + 16388 * 4 * 4L));
+        Assert.Equal((HumanBc7SkipKind.ResourceBound, "a side is larger than 16384 pixels, Direct3D 11's largest texture"),
+            HumanTexFile.Classify(Header2D(4, 16388), 80 + 16388 * 4 * 4L));
     }
 
     // ---------- the lease lock: real files, real sharing ----------
@@ -631,7 +662,7 @@ public sealed class HumanBc7Tests : IDisposable
             // Sizes differ, so no two files here have the same bytes (one file would then carry both names).
             Local(Write("shared-index.tex", Tex(HumanTexFile.FormatB8G8R8A8, 16, 16, 1)), folder + "f_d.tex", folder + "f_id.tex"),
             Local(Write("odd.tex", Tex(HumanTexFile.FormatB8G8R8A8, 98, 64, 1)), folder + "g_base.tex"),
-            Local(Write("wide.tex", Tex(HumanTexFile.FormatB8G8R8A8, 8196, 4, 1)), folder + "h_base.tex"),
+            Local(Write("wide.tex", Tex(HumanTexFile.FormatB8G8R8A8, 16388, 4, 1)), folder + "h_base.tex"),
             Local(Write("long.tex", [.. tooLong, 0]), folder + "i_base.tex"),
             Local(Write("short.tex", Bytes(40)), folder + "j_base.tex"),
             Local(Write("top.mdl", Bytes(64)), Model));
@@ -653,7 +684,7 @@ public sealed class HumanBc7Tests : IDisposable
         Assert.Equal((HumanBc7SkipKind.Unsupported, HumanBc7Eligibility.IndexMap), reasons["e_id.tex"]);
         Assert.Equal((HumanBc7SkipKind.Unsupported, HumanBc7Eligibility.SharedWithIndexMap), reasons["f_d.tex"]);
         Assert.Equal((HumanBc7SkipKind.Unsupported, "its sides are not whole 4 x 4 blocks, which a BC7 texture's top level needs"), reasons["g_base.tex"]);
-        Assert.Equal((HumanBc7SkipKind.ResourceBound, "a side is larger than 8192 pixels, RSC's conversion bound"), reasons["h_base.tex"]);
+        Assert.Equal((HumanBc7SkipKind.ResourceBound, "a side is larger than 16384 pixels, Direct3D 11's largest texture"), reasons["h_base.tex"]);
         Assert.Equal((HumanBc7SkipKind.Invalid, "the file's length does not match its mips"), reasons["i_base.tex"]);
         Assert.Equal((HumanBc7SkipKind.Invalid, "its header could not be read, or its length is not the captured file's"), reasons["j_base.tex"]);
         Assert.Equal("BC7: 0 texture(s) converted; 10 texture(s) kept as they are (3 already compressed, 4 unsupported format or use, " +
@@ -688,7 +719,11 @@ public sealed class HumanBc7Tests : IDisposable
         Assert.Equal(new[] { "in-0.tex", "in-1.tex" }, seen.Select(Path.GetFileName));
         var lease = result.Lease!;
         Assert.Empty(Directory.EnumerateFiles(lease.Workspace, "in-*.tex"));
-        Assert.Equal(2, result.Plan!.Files.Count(file => file.Source.StartsWith(lease.Workspace, StringComparison.Ordinal) && File.Exists(file.Source)));
+        // Changed expectation (Codex's review of 3edc708, finding 1): the two inputs differ only in format, so the fake's two
+        // outputs have the same bytes, and the plan rightly holds one deduplicated blob. Both physical outputs were written.
+        Assert.Equal(new[] { "out-0.tex", "out-1.tex" }, Directory.EnumerateFiles(lease.Workspace, "out-*.tex").Select(Path.GetFileName).Order(StringComparer.Ordinal));
+        var planned = Assert.Single(result.Plan!.Files, file => file.Source.StartsWith(lease.Workspace, StringComparison.Ordinal));
+        Assert.True(File.Exists(planned.Source));
         lease.Consumer.Dispose();
         Assert.Empty(Directory.EnumerateFileSystemEntries(convert));
     }
@@ -714,6 +749,7 @@ public sealed class HumanBc7Tests : IDisposable
     [InlineData(96, 64, 7)]
     [InlineData(1000, 12, 3)]
     [InlineData(8192, 4, 1)]
+    [InlineData(16384, 4, 1)]
     public void ABlockSizedOutputOfANewlyConvertedLayoutIsValidAndItsFlawsAreReported(int width, int height, int mips)
     {
         var source = HumanTexFile.ReadHeader(Tex(HumanTexFile.FormatB8G8R8A8, width, height, 1))!;
@@ -881,7 +917,7 @@ public sealed class HumanBc7Tests : IDisposable
     {
         var plan = await Plan(Local(Write("base.tex", Tex(HumanTexFile.FormatB8G8R8A8, 64, 64, 1)), Base));
         // A budget that fits one file's copy and output with 64 KiB to spare: enough with nothing kept...
-        // Changed expectation (BC7 r4): admission reserves this texture's own output bound, not the 8192 cap's.
+        // Changed expectation (BC7 r4): admission reserves this texture's own output bound, not a bound for the largest side.
         var budget = plan.Files.Single().Blob.Size + HumanTexFile.OutputBytesBound(64, 64) + 64 * 1024;
         var fits = await HumanBc7Conversion.ConvertAsync(plan, Context(new FakeConverter()) with { BudgetBytes = budget }, CancellationToken.None);
         Assert.Null(fits.Refusal);
@@ -994,7 +1030,7 @@ public sealed class HumanBc7Tests : IDisposable
     public async Task AnIncompleteAdmissionRefusesBeforeAnyCopyOrConversionAndChangesNothingKept(string kind)
     {
         var plan = await Plan(Local(Write("base.tex", Tex(HumanTexFile.FormatB8G8R8A8, 64, 64, 1)), Base));
-        // Changed expectation (BC7 r4): admission reserves this texture's own output bound, not the 8192 cap's.
+        // Changed expectation (BC7 r4): admission reserves this texture's own output bound, not a bound for the largest side.
         var budget = plan.Files.Single().Blob.Size + HumanTexFile.OutputBytesBound(64, 64) + 64 * 1024;
         // A kept workspace (no lock: never proven, never deleted) with content below its top level.
         var keptWorkspace = HumanBc7Workspaces.WorkspacePath(convert, Id(21));
