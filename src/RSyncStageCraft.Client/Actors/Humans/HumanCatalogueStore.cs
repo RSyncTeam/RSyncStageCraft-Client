@@ -52,7 +52,8 @@ public sealed record HumanCatalogueList(IReadOnlyList<HumanCatalogueListing> Ent
 /// Candidate S's two owner-requested operations: <see cref="RenameAsync"/>
 /// (one entry's label) and <see cref="DeleteAsync"/> (one entry and the
 /// stored files that no other entry names). A capture that does not fit
-/// within the limit (owner decision D6: 2 GiB) is refused. Files no entry
+/// within the limit (20 GiB by default, owner decision of 2026-12-06,
+/// replacing D6's 2 GiB) is refused. Files no entry
 /// names are only counted.</item>
 /// <item>The folder and its two subfolders are never used through a link.</item>
 /// </list>
@@ -64,8 +65,12 @@ public sealed record HumanCatalogueList(IReadOnlyList<HumanCatalogueListing> Ent
 /// </summary>
 public sealed class HumanCatalogueStore
 {
-    /// <summary>Owner decision D6: 2 GiB, no eviction.</summary>
-    public const long DefaultLimitBytes = 2L * 1024 * 1024 * 1024;
+    /// <summary>
+    /// The owner's 20 GiB (21,474,836,480 bytes) of 2026-12-06, which replaced D6's 2 GiB. Still no eviction: a capture
+    /// that does not fit is refused. It counts the distinct stored files' logical bytes, and is separate from the download
+    /// cache's limit and from the server's account quota.
+    /// </summary>
+    public const long DefaultLimitBytes = 20L * 1024 * 1024 * 1024;
 
     internal const string BlobExtension = ".blob";
     internal const string EntryExtension = ".json";

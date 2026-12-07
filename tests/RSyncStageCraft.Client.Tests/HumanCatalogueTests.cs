@@ -388,7 +388,15 @@ public sealed class HumanCatalogueTests : IDisposable
     }
 
     [Fact]
-    public void TheDefaultLimitIsTwoGibibytes() => Assert.Equal(2L * 1024 * 1024 * 1024, HumanCatalogueStore.DefaultLimitBytes);
+    public void TheDefaultLimitIsTwentyGibibytesForTheStoreAndItsReadOnlyListing()
+    {
+        // The owner's decision of 2026-12-06: exactly 21,474,836,480 bytes, separate from the download cache's own limit.
+        Assert.Equal(21_474_836_480L, HumanCatalogueStore.DefaultLimitBytes);
+        Assert.Equal(20L * 1024 * 1024 * 1024, HumanCatalogueStore.DefaultLimitBytes);
+        Assert.Equal(HumanCatalogueStore.DefaultLimitBytes, new HumanCatalogueStore(catalogue).LimitBytes);
+        Assert.Equal(HumanCatalogueStore.DefaultLimitBytes, HumanCatalogueStore.ListReadOnly(catalogue).LimitBytes);
+        Assert.Empty(Directory.EnumerateFiles(catalogue, "*", SearchOption.AllDirectories));
+    }
 
     // ---------- the capture ----------
 

@@ -67,6 +67,16 @@ public sealed class StorageSessionTests : IDisposable
     }
 
     [Fact]
+    public void ASessionBuiltAsTheLoadBuildsItHasTheTwoSeparateTwentyGiBBudgets()
+    {
+        // The load and a switch's prospective session pass no store limit and the cache's default (StorageLocationRun).
+        var session = Session("budgets", AppearanceCacheMode.Managed, StorageRootMode.Managed, new Hold());
+        Assert.Equal(21_474_836_480L, session.Cache.LimitBytes);
+        Assert.Equal(21_474_836_480L, session.Store().LimitBytes);
+        session.Dispose();
+    }
+
+    [Fact]
     public async Task AHandsOffSessionNeverRemovesTheStoresLeftovers()
     {
         var session = Session("hands-off", AppearanceCacheMode.Prospective, StorageRootMode.HandsOff, new Hold());
