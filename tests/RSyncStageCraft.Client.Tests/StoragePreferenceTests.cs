@@ -521,6 +521,13 @@ public sealed class StoragePreferenceTests : IDisposable
             () => File.Delete(ReceiptPath),
             () => File.WriteAllText(ReceiptPath, "{"),
             () => StorageFiles.Write(ReceiptPath, Receipt() with { AuthorityId = new string('e', 32) }),
+            // Review fix: the authority's own receipt without its two name keys (null is written, never left out).
+            () =>
+            {
+                var current = Receipt();
+                File.WriteAllText(ReceiptPath, "{\"format\":\"" + current.Format + "\",\"authorityId\":\"" + current.AuthorityId +
+                    "\",\"state\":\"Published\",\"origin\":\"" + current.Origin + "\"}");
+            },
         })
         {
             Assert.True(Load(out _).Available);
