@@ -363,6 +363,7 @@ public sealed class StorageBackgroundWorker
             // written, for a change at the very end.
             var covered = finished.CoveredChanges;
             var counter = context.Changes;
+            Checkpoint?.Invoke("round-end", string.Empty);
             Record(state => state.Wanted == StorageWorkMode.Decompress && (counter is null || counter() == covered)
                 ? state with { Wanted = StorageWorkMode.None }
                 : null);

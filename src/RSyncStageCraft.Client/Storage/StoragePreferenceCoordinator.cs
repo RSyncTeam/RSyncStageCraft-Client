@@ -72,6 +72,7 @@ public sealed class StoragePreferenceCoordinator
     public const string OffDone = "New files are no longer compressed. Nothing was decompressed.";
     public const string DecompressQueued = "Decompression: turning off \"Compress RSC files\" first…";
     public const string DecompressDone = "\"Compress RSC files\" was turned off; stored files are decompressed when RSC is idle.";
+    public const string DecompressSuperseded = "Nothing was decompressed: " + StorageWork.Superseded + ".";
     public const string DecompressNotSaved =
         "Nothing was decompressed: \"Compress RSC files\" could not be turned off first";
 
@@ -219,7 +220,15 @@ public sealed class StoragePreferenceCoordinator
         string? cause = null;
         string? shown = null;
         string? loggedFailure = null;
-        await StorageSettingRetry.RunAsync(() =>
+        var ended = false;
+        // Review of the r1 fixes: every way a newer choice ends this one (a check before a step, a stale token at a step, or the
+        // retry loop itself) ends it the same way, after the loop: its waiting lines go, and a decompression says it did not happen.
+        bool Stop()
+        {
+            ended = true;
+            return true;
+        }
+        var outcome = await StorageSettingRetry.RunAsync(() =>
         {
             if (token is null)
             {
@@ -230,7 +239,7 @@ public sealed class StoragePreferenceCoordinator
                 lock (commitGate)
                 {
                     if (superseded())
-                        return true;
+                        return Stop();
                     // r1 review (finding 2): a decompression takes an Off already committed as it is (its token, read now).
                     if (decompress && Cache.Refresh() is { Available: true, Token.Value: StorageCompressionValue.Off } already)
                     {
@@ -279,7 +288,7 @@ public sealed class StoragePreferenceCoordinator
             }
             // A newer choice made meanwhile is applied next instead (what is committed stays committed); nothing more is done here.
             if (superseded())
-                return true;
+                return Stop();
             // Live data root (design r6, section 4): each attempt is one top-level storage operation, so it works in one data
             // root. While a switch holds the latch it only checks, and is retried like a held lock.
             using var operation = host.EnterOperation();
@@ -299,8 +308,7 @@ public sealed class StoragePreferenceCoordinator
                     return false;
                 if (folders == StoragePreferenceStep.Superseded)
                 {
-                    EndSuperseded();
-                    return true;
+                    return Stop();
                 }
                 foldersApplied = true;
                 Point("apply:folders");
@@ -323,8 +331,7 @@ public sealed class StoragePreferenceCoordinator
                         return false;
                     if (recorded == StorageWork.Superseded)
                     {
-                        EndSuperseded();
-                        return true;
+                        return Stop();
                     }
                     stateDone = true;
                     Point("apply:state");
@@ -341,15 +348,14 @@ public sealed class StoragePreferenceCoordinator
                 if (!requested)
                 {
                     if (superseded())
-                        return true;
+                        return Stop();
                     // r1 review (finding 2): the request is recorded only while the Off it follows is still the authority's.
                     var recorded = StorageWork.RequestDecompression(host.Layout, host.Locks, location, StillCurrent);
                     if (recorded == StorageCompressionStates.Busy)
                         return false;
                     if (recorded == StorageWork.Superseded)
                     {
-                        EndSuperseded();
-                        return true;
+                        return Stop();
                     }
                     requested = true;
                     host.Show(recorded is null ? DecompressDone : Sentence(recorded));
@@ -375,6 +381,13 @@ public sealed class StoragePreferenceCoordinator
             shown = cause;
             host.Show(cause);
         }, delay, now, cancellationToken).ConfigureAwait(false);
+        if (ended || outcome == StorageSettingOutcome.Superseded)
+        {
+            if (decompress)
+                host.Show(DecompressSuperseded);
+            else
+                EndSuperseded();
+        }
     }
 }
 
