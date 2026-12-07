@@ -694,6 +694,8 @@ internal sealed class StorageLocationRun
                 SettingOn = on,
                 FreeBytes = StorageDestination.FreeBytes,
                 RetentionMarkerSet = () => HumanCatalogueRetentionMarker.IsSet(process, out _),
+                // C3: this session's own change count; another session's writes never wake this worker.
+                Changes = () => session.Changes.Value,
             });
             var cancel = CancellationTokenSource.CreateLinkedTokenSource(stopping.Token);
             var task = Task.Run(async () =>

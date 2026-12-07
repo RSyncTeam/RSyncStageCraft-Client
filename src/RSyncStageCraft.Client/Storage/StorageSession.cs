@@ -86,12 +86,17 @@ public sealed class StorageSession : IDisposable
         Mode = mode;
         Owned = owned;
         Cache = cache ?? throw new ArgumentNullException(nameof(cache));
+        // C3: this session's cache reports its committed files to this session's counter only.
+        Cache.Committed = Changes.Bump;
         Transfer = transfer ?? throw new ArgumentNullException(nameof(transfer));
         Authoring = new AppearanceAuthoring(transfer);
         this.refusals = refusals ?? throw new ArgumentNullException(nameof(refusals));
         this.rootHold = rootHold;
         this.storeLimit = storeLimit;
     }
+
+    /// <summary>Grouped revision C3: the files committed by this session's store and cache (the stored-file worker's change signal).</summary>
+    public StorageChangeCounter Changes { get; } = new();
 
     /// <summary>The commit this session was composed for: its identity (root, catalogue id and generation).</summary>
     public StorageCommitRecord Commit { get; }
@@ -185,7 +190,7 @@ public sealed class StorageSession : IDisposable
         lock (sync)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
-            return store ??= new HumanCatalogueStore(CatalogueRoot, storeLimit, removeLeftovers: false);
+            return store ??= new HumanCatalogueStore(CatalogueRoot, storeLimit, removeLeftovers: false) { Committed = Changes.Bump };
         }
     }
 

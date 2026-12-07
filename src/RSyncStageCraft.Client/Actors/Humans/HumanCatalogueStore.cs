@@ -65,6 +65,9 @@ public sealed record HumanCatalogueList(IReadOnlyList<HumanCatalogueListing> Ent
 /// </summary>
 public sealed class HumanCatalogueStore
 {
+    /// <summary>Grouped revision C3: called after a blob or entry file is published under its final name (the owning session's change signal).</summary>
+    public Action? Committed { get; init; }
+
     /// <summary>
     /// The owner's 20 GiB (21,474,836,480 bytes) of 2026-12-06, which replaced D6's 2 GiB. Still no eviction: a capture
     /// that does not fit is refused. It counts the distinct stored files' logical bytes, and is separate from the download
@@ -306,6 +309,7 @@ public sealed class HumanCatalogueStore
             try
             {
                 File.Move(temporary, final, overwrite: false);
+                Committed?.Invoke();
                 return HumanCatalogueImportStatus.Stored;
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -358,6 +362,7 @@ public sealed class HumanCatalogueStore
                     stream.Flush(flushToDisk: true);
                 }
                 File.Move(temporary, final, overwrite: false);
+                Committed?.Invoke();
                 return (true, null);
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -558,6 +563,7 @@ public sealed class HumanCatalogueStore
                     return (false, "the renamed entry did not read back; nothing was changed");
                 }
                 File.Move(temporary, final, overwrite: true);
+                Committed?.Invoke();
                 return (true, null);
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)

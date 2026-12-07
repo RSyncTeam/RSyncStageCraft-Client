@@ -298,6 +298,9 @@ public sealed class AppearanceCacheReservation : IDisposable
 /// </summary>
 public sealed class AppearanceBlobCache
 {
+    /// <summary>Grouped revision C3: called after a downloaded file is published under its final name (the owning session's change signal).</summary>
+    public Action? Committed { get; set; }
+
     public const string FormatFolder = "v1";
     public const string BlobsFolder = "blobs";
     public const string TemporaryFolder = "tmp";
@@ -1276,6 +1279,7 @@ public sealed class AppearanceBlobCache
                 if (!IsInsideWithoutLinks(Path.GetDirectoryName(destination)!))
                     return (AppearanceCacheStoreStatus.Unavailable, AppearanceEnvelopeStatus.Valid, AppearancePayloadStatus.Valid, null);
                 File.Move(temporary, destination, overwrite: false);
+                Committed?.Invoke();
                 verified[expected.Hash.Value] = expected.Size;
                 // The reservation becomes the entry: the total does not grow.
                 AppearanceCacheLease? lease;

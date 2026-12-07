@@ -34,6 +34,16 @@ public sealed record StorageWorkerContext(
 
     /// <summary>Waits between rounds; cancelled at unload.</summary>
     public Func<TimeSpan, CancellationToken, Task> Delay { get; init; } = Task.Delay;
+
+    /// <summary>
+    /// Grouped revision C3: the session's committed file changes
+    /// (<see cref="StorageSession.Changes"/>). A worker without one never
+    /// suppresses a round (as before).
+    /// </summary>
+    public Func<long>? Changes { get; init; }
+
+    /// <summary>C3: monotonic milliseconds, for the safety round (not the wall clock, so a clock change never moves it).</summary>
+    public Func<long> MonotonicMilliseconds { get; init; } = () => Environment.TickCount64;
 }
 
 /// <summary>
@@ -69,12 +79,24 @@ public sealed class StorageBackgroundWorker
     private static readonly TimeSpan BlockedPoll = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan IdlePoll = TimeSpan.FromSeconds(30);
 
+    /// <summary>
+    /// Grouped revision C3 (D3): with nothing changed, a full round still runs once this long after the last one ended, for
+    /// a change another game process made.
+    /// </summary>
+    public static readonly TimeSpan SafetyRound = TimeSpan.FromMinutes(30);
+
+    /// <summary>C3: a change seen while a round ran starts the next round after this wait, so several commits become one round.</summary>
+    public static readonly TimeSpan Coalesce = TimeSpan.FromSeconds(5);
+
     private readonly StorageWorkerContext context;
     private readonly string workerId = StorageFiles.NewId();
     private readonly Dictionary<string, DateTime> busyUntil = new(StringComparer.Ordinal);
     private readonly List<Func<StorageLocationState, StorageLocationState?>> unwritten = [];
     private volatile string? dropped;
     private Round? round;
+    // C3: the operation and change count the last complete round covered (null: none yet, or not complete), and when it ended.
+    private (StorageFileOperation Operation, long Changes)? clean;
+    private long cleanEndedMs;
     private CheckRound? check;
     private int started;
     private volatile string? progress;
@@ -194,11 +216,25 @@ public sealed class StorageBackgroundWorker
         if (wanted == StorageFileOperation.None)
         {
             round = null;
+            // C3: turning the setting on again (or a new request) starts a round: nothing is clean across an idle stretch.
+            clean = null;
+            progress = location.LastResult?.Text;
+            return IdlePoll;
+        }
+        // C3: last of all (recovery, STOPs, a Check request and the blocked checks came first): no new round while the last
+        // complete round covered this operation and every change committed since, until the safety round is due.
+        if (round is null && IsClean(wanted))
+        {
             progress = location.LastResult?.Text;
             return IdlePoll;
         }
         return RoundStep(location, wanted);
     }
+
+    /// <summary>C3: true while nothing a new round would find has changed since the last complete round of <paramref name="wanted"/>.</summary>
+    private bool IsClean(StorageFileOperation wanted) =>
+        context.Changes is { } changes && clean is { } covered && covered.Operation == wanted && covered.Changes == changes() &&
+        context.MonotonicMilliseconds() - cleanEndedMs < (long)SafetyRound.TotalMilliseconds;
 
     /// <summary>
     /// The operation the location asks for now: "Decompress stored files"
@@ -237,6 +273,10 @@ public sealed class StorageBackgroundWorker
     {
         if (round is null || round.Operation != wanted)
         {
+            // C3: the change count this round covers is read before the files are listed, so a file committed during the
+            // listing or the round is never counted as covered.
+            clean = null;
+            var coveredChanges = context.Changes?.Invoke() ?? 0;
             IReadOnlyList<StorageCompressionFile> files;
             try
             {
@@ -249,7 +289,7 @@ public sealed class StorageBackgroundWorker
                 // Never listed again at once (also when the STOP itself could not be recorded).
                 return BlockedPoll;
             }
-            round = new Round(wanted, files);
+            round = new Round(wanted, files, coveredChanges);
         }
         var now = context.UtcNow();
         while (round.Next < round.Files.Count)
@@ -280,12 +320,20 @@ public sealed class StorageBackgroundWorker
         if (finished.Files.Count > 0 || location.LastResult is null)
             Record(state => state with { LastResult = result });
         progress = text;
+        // C3: a complete round with nothing in use is clean at the change count it covered, unless a change arrived while it
+        // ran: then the next round starts after the short coalescing wait instead of the idle wait.
+        var changedSince = context.Changes is { } changes && changes() != finished.CoveredChanges;
+        if (finished.Busy == 0 && !changedSince)
+        {
+            clean = (wanted, finished.CoveredChanges);
+            cleanEndedMs = context.MonotonicMilliseconds();
+        }
         if (wanted == StorageFileOperation.Decompress && finished.Busy == 0)
         {
             // 4.4: decompression ends when every file is done; the request is withdrawn so nothing more runs.
             Record(state => state.Wanted == StorageWorkMode.Decompress ? state with { Wanted = StorageWorkMode.None } : null);
         }
-        return finished.Busy == 0 ? IdlePoll : BusyRetry;
+        return finished.Busy != 0 ? BusyRetry : changedSince ? Coalesce : IdlePoll;
     }
 
     /// <summary>
@@ -877,9 +925,12 @@ public sealed class StorageBackgroundWorker
 
     private static string Short(string hash) => hash[..12];
 
-    private sealed class Round(StorageFileOperation operation, IReadOnlyList<StorageCompressionFile> files)
+    private sealed class Round(StorageFileOperation operation, IReadOnlyList<StorageCompressionFile> files, long coveredChanges)
     {
         public StorageFileOperation Operation { get; } = operation;
+
+        /// <summary>C3: the session's change count read before this round listed its files.</summary>
+        public long CoveredChanges { get; } = coveredChanges;
         public IReadOnlyList<StorageCompressionFile> Files { get; } = files;
         public long LogicalTotal { get; } = files.Sum(file => file.Length);
         public int Next { get; set; }
