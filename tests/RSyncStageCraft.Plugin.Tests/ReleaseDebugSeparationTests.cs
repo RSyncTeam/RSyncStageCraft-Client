@@ -1603,9 +1603,22 @@ public sealed class ReleaseDebugSeparationTests
         var sectionDraw = Plugin.Sequence(new MethodName(section, "Draw"));
         Assert.True(First(sectionDraw, "RSyncStageCraft.Ui.StorageRootDraft", "MissedFrames") < First(sectionDraw, section, "TakeFinished"));
         Assert.True(First(sectionDraw, section, "DropPendingScan") < First(sectionDraw, section, "DrawLocation"));
+        // Grouped revision C1: Restore default only arms a question; Apply follows only a Confirm that is still bound, and the
+        // question is dropped by a missed frame (Settings closed or Storage hidden), the picker and every Apply.
+        const string confirmation = "RSyncStageCraft.Ui.StorageDefaultConfirmation";
+        Assert.True(First(sectionDraw, confirmation, "Cancel") < First(sectionDraw, section, "DrawLocation"));
+        var location = Plugin.Sequence(new MethodName(section, "DrawLocation")).ToList();
+        First(location, confirmation, "Arm");
+        First(location, confirmation, "Observe");
+        var confirmed = First(location, confirmation, "TryConfirm");
+        Assert.True(confirmed < location.FindLastIndex(call => call.Type == section && call.Name == "Apply"));
+        Assert.True(First(location, confirmation, "Observe") < First(location, confirmation, "Arm"));
+        First(Plugin.Sequence(new MethodName(section, "OpenPicker")), confirmation, "Cancel");
+        First(Plugin.Sequence(new MethodName(section, "TakePicked")), confirmation, "Cancel");
+        Assert.Equal(0, First(Plugin.Sequence(new MethodName(section, "Apply")), confirmation, "Cancel"));
 
         foreach (var text in new[] { "Root directory##storage-root", "Use folder##storage-use", "Open folder##storage-open", "Scan/Refresh##storage-refresh",
-                     "Restore default##storage-default", "Choose Storage Directory###rsc-storage-folder", "Use this folder", "Advanced##storage-advanced", "Details##storage-compression",
+                     "Restore default##storage-default", "Confirm##storage-default-confirm", "Cancel##storage-default-cancel", "Choose Storage Directory###rsc-storage-folder", "Use this folder", "Advanced##storage-advanced", "Details##storage-compression",
                      "Use as a separate copy##storage-separate-copy", "Copy my saved looks here" })
             Assert.True(Plugin.UserStrings.Contains(text), text);
     }

@@ -566,6 +566,64 @@ public sealed class StorageUiTests
         Assert.Equal(offered, StorageRootDraft.OffersDefault(canChoose, active));
     }
 
+    private static StorageDefaultConfirmation.Binding Shown(string? root = @"D:\RSC", string? catalogue = "cat-a", long? generation = 3,
+        string draft = @"D:\RSC") => new(root, catalogue, generation, draft);
+
+    [Fact]
+    public void RestoreDefaultsFirstClickOnlyAsks()
+    {
+        // Grouped revision C1: the first click arms the question; nothing else is changed by it (the draft and the data root
+        // are the section's, and Arm touches neither), and Confirm is the only way on.
+        var confirmation = new StorageDefaultConfirmation();
+        Assert.False(confirmation.Armed);
+        confirmation.Arm(Shown());
+        Assert.True(confirmation.Armed);
+        confirmation.Observe(Shown(), offered: true, idle: true);
+        Assert.True(confirmation.Armed);
+        Assert.True(confirmation.TryConfirm(Shown(), offered: true, idle: true));
+        // Confirm is used once: a second press does nothing.
+        Assert.False(confirmation.Armed);
+        Assert.False(confirmation.TryConfirm(Shown(), offered: true, idle: true));
+    }
+
+    [Fact]
+    public void RestoreDefaultsCancelKeepsEverythingAndConfirmAfterItDoesNothing()
+    {
+        var confirmation = new StorageDefaultConfirmation();
+        confirmation.Arm(Shown());
+        confirmation.Cancel();
+        Assert.False(confirmation.Armed);
+        Assert.False(confirmation.TryConfirm(Shown(), offered: true, idle: true));
+    }
+
+    // The theory's parameters are plain values: the binding type is internal to the plugin.
+    [Theory]
+    [InlineData("the data root changed", @"E:\Other", "cat-a", 3L, @"D:\RSC", true, true)]
+    [InlineData("the data root became the older default", null, "cat-a", 3L, @"D:\RSC", true, true)]
+    [InlineData("the catalogue id changed", @"D:\RSC", "cat-b", 3L, @"D:\RSC", true, true)]
+    [InlineData("the generation changed", @"D:\RSC", "cat-a", 4L, @"D:\RSC", true, true)]
+    [InlineData("the data root was released", @"D:\RSC", null, null, @"D:\RSC", true, true)]
+    [InlineData("the draft was edited", @"D:\RSC", "cat-a", 3L, @"D:\RSC2", true, true)]
+    [InlineData("Restore default is no longer offered", @"D:\RSC", "cat-a", 3L, @"D:\RSC", false, true)]
+    [InlineData("a storage step started", @"D:\RSC", "cat-a", 3L, @"D:\RSC", true, false)]
+    public void RestoreDefaultsQuestionIsDroppedWhenItIsStaleAndNeverComesBack(string why, string? root, string? catalogue, long? generation,
+        string draft, bool offered, bool idle)
+    {
+        var now = new StorageDefaultConfirmation.Binding(root, catalogue, generation, draft);
+        var confirmation = new StorageDefaultConfirmation();
+        confirmation.Arm(Shown());
+        Assert.False(confirmation.TryConfirm(now, offered, idle), why);
+        Assert.False(confirmation.Armed, why);
+        // Back to what was shown at the click: still dropped (a dropped question is never revived).
+        Assert.False(confirmation.TryConfirm(Shown(), offered: true, idle: true), why);
+
+        confirmation.Arm(Shown());
+        confirmation.Observe(now, offered, idle);
+        Assert.False(confirmation.Armed, why);
+        confirmation.Observe(Shown(), offered: true, idle: true);
+        Assert.False(confirmation.Armed, why);
+    }
+
     [Fact]
     public void RestoreDefaultIsCheckedLikeAnyOtherFolder()
     {
