@@ -75,6 +75,15 @@ public sealed class StoragePreferenceCoordinator
     public const string DecompressSuperseded = "Nothing was decompressed: " + StorageWork.Superseded + ".";
     public const string DecompressNotSaved =
         "Nothing was decompressed: \"Compress RSC files\" could not be turned off first";
+    // r2 review (R2-1): a token check that could not read the setting is retried; only a different readable token supersedes.
+    public const string Unconfirmed =
+        "Compression setting: it could not be read back to confirm it is still current; it is retried when RSC is idle.";
+    // r2 review (R2-3): a decompression is bound to the folder and session the owner confirmed it for.
+    public const string DecompressScopeChanged =
+        "\"Compress RSC files\" was turned off, but nothing was decompressed: the data root changed after the confirmation. Confirm it again there.";
+    // r2 review: an unload after the Off but before the request was recorded (the Off itself stays saved).
+    public const string DecompressNotRecorded =
+        "RSC storage: the confirmed decompression was not recorded before unload; nothing was decompressed. Confirm it again.";
 
     private readonly IStoragePreferenceHost host;
     private readonly CancellationToken stopping;
@@ -88,6 +97,8 @@ public sealed class StoragePreferenceCoordinator
     // a count of those assignments, so a Refresh whose read began before a commit never queues the older token after it.
     private StoragePreferenceToken? queued;
     private long generation;
+    // r2 review (unload note): the request id of a confirmed decompression not yet ended (recorded, refused or superseded).
+    private long? openDecompression;
 
     public StoragePreferenceCoordinator(IStoragePreferenceHost host, StoragePreferenceCache cache, CancellationToken stopping,
         Func<TimeSpan, CancellationToken, Task>? delay = null, Func<DateTime>? now = null)
@@ -112,15 +123,29 @@ public sealed class StoragePreferenceCoordinator
     /// </summary>
     public Action<string>? Checkpoint { get; set; }
 
-    /// <summary>The owner's explicit choice: pending until committed, then applied. Returns at once.</summary>
+    /// <summary>
+    /// r2 review (R2-1) test seam: replaces the read the token checks make
+    /// (<see cref="StoragePreferences.Current"/>), so a read that fails for a
+    /// while can be simulated. Null in production.
+    /// </summary>
+    internal Func<StorageLayout, StoragePreferenceState>? ReadOverride { get; set; }
+
+    /// <summary>
+    /// The owner's explicit choice: pending until committed, then applied. Returns at once.
+    /// r2 review (R2-5): its pending line is shown before its task can start,
+    /// so a fast ending is never overwritten by it. (R2-2): it carries its own
+    /// request id, so an older request never settles it.
+    /// </summary>
     public void Choose(bool on)
     {
+        host.Show(Saving);
         lock (sync)
         {
-            Cache.Choose(on);
-            Queue().Set(new StoragePreferenceRequest(on, null, StoragePreferenceOrigin.Explicit, FoldersDone: false, Decompress: false, Announce: true));
+            var id = Cache.Choose(on);
+            openDecompression = null;
+            Queue().Set(new StoragePreferenceRequest(on, null, StoragePreferenceOrigin.Explicit, FoldersDone: false, Decompress: false, Announce: true)
+                { Id = id });
         }
-        host.Show(Saving);
     }
 
     /// <summary>
@@ -128,15 +153,40 @@ public sealed class StoragePreferenceCoordinator
     /// owner's confirmation. Returns at once: Off is committed (or the Off
     /// already committed is taken), applied, and the request recorded with
     /// that token, all off the framework thread. Its status line says how it ended.
+    /// r2 review (R2-3): <paramref name="confirmed"/> is the location the
+    /// owner confirmed it for; after a data root switch the Off is still
+    /// applied, but no request is recorded in the new location.
     /// </summary>
-    public void Decompress()
+    public void Decompress(StorageCommitRecord? confirmed)
     {
+        host.Show(DecompressQueued);
         lock (sync)
         {
-            Cache.Choose(false);
-            Queue().Set(new StoragePreferenceRequest(false, null, StoragePreferenceOrigin.Explicit, FoldersDone: false, Decompress: true, Announce: true));
+            var id = Cache.Choose(false);
+            openDecompression = id;
+            Queue().Set(new StoragePreferenceRequest(false, null, StoragePreferenceOrigin.Explicit, FoldersDone: false, Decompress: true, Announce: true)
+                { Id = id, Scope = confirmed });
         }
-        host.Show(DecompressQueued);
+    }
+
+    /// <summary>
+    /// At unload: the one Problem line to log, or null. A choice still pending
+    /// was not saved (the cache's line); r2 review: a confirmed decompression
+    /// whose request was not recorded says so, without claiming that an Off
+    /// already committed was not saved.
+    /// </summary>
+    public string? AtUnload()
+    {
+        var unsaved = Cache.AtUnload();
+        bool open;
+        lock (sync)
+        {
+            open = openDecompression is not null;
+            openDecompression = null;
+        }
+        if (!open)
+            return unsaved;
+        return unsaved is null ? DecompressNotRecorded : unsaved + " " + DecompressNotRecorded;
     }
 
     /// <summary>
@@ -195,12 +245,24 @@ public sealed class StoragePreferenceCoordinator
 
     private void Point(string name) => Checkpoint?.Invoke(name);
 
+    /// <summary>The authority as it reads now (no lock taken): the token checks' one read.</summary>
+    private StoragePreferenceState ReadAuthority()
+    {
+        var read = ReadOverride;
+        return read is null ? StoragePreferences.Current(host.Layout) : read(host.Layout);
+    }
+
+    /// <summary>r2 review (R2-3): the same data root and session the owner confirmed (an absent confirmation never matches).</summary>
+    internal static bool SameScope(StorageCommitRecord location, StorageCommitRecord? confirmed) =>
+        confirmed is not null && string.Equals(location.CatalogueId, confirmed.CatalogueId, StringComparison.Ordinal) &&
+        location.Generation == confirmed.Generation && StorageLayout.SameRoot(location.Root, confirmed.Root);
+
     /// <summary>
     /// A superseded application ends without a status of success, and its own
     /// waiting line is removed so it does not stand beside the newer choice.
     /// </summary>
     private void EndSuperseded() =>
-        host.Show(null, shown => shown is Applying or LockWait or SwitchWait or RecordsUnreachable);
+        host.Show(null, shown => shown is Applying or LockWait or SwitchWait or RecordsUnreachable or Unconfirmed);
 
     private static string Sentence(string refusal) =>
         char.ToUpperInvariant(refusal[0]) + refusal[1..] + (refusal.EndsWith('.') ? string.Empty : ".");
@@ -221,6 +283,7 @@ public sealed class StoragePreferenceCoordinator
         string? shown = null;
         string? loggedFailure = null;
         var ended = false;
+        var scopeChanged = false;
         // Review of the r1 fixes: every way a newer choice ends this one (a check before a step, a stale token at a step, or the
         // retry loop itself) ends it the same way, after the loop: its waiting lines go, and a decompression says it did not happen.
         bool Stop()
@@ -268,11 +331,14 @@ public sealed class StoragePreferenceCoordinator
                     {
                         // "Not saved yet: waiting for another game process" is the Storage section's own line for it.
                         cause = null;
-                        Cache.Wait(on);
+                        Cache.Wait(request.Id);
                         return false;
                     }
                     // Refused: clearly reported, never claimed as saved or applied.
-                    Cache.Settled(on);
+                    Cache.Settled(request.Id);
+                    // r2 review note: a refusal only the owner can repair by hand keeps the by-hand instruction shown.
+                    if (commit.Repair == StoragePreferenceRepair.ByHand)
+                        Cache.RefusedByHand(commit.Refusal!);
                     Cache.Refresh();
                     host.Show(decompress ? DecompressNotSaved + ": " + commit.Refusal + "." : Sentence(commit.Refusal!));
                     return true;
@@ -280,7 +346,7 @@ public sealed class StoragePreferenceCoordinator
                 token = committed.Token;
                 origin = committed.Origin;
                 Cache.Set(committed);
-                Cache.Settled(on);
+                Cache.Settled(request.Id);
                 if (commit is not null)
                     host.Saved();
                 host.Show(Applying);
@@ -300,16 +366,23 @@ public sealed class StoragePreferenceCoordinator
             cause = LockWait;
             // C4 (addendum A2): each step re-checks the exact token under the record lock it already takes.
             var applying = token!.Value;
-            bool StillCurrent() => Cache.IsCurrent(applying);
+            bool StillCurrent() => ReadAuthority().Token is { } current && current == applying;
+            // r2 review (R2-1): a step that changed nothing because its check did not read the token ends this application only
+            // when the setting now reads a different token; a read that failed (nothing readable) is retried, not abandoned.
+            bool NotCurrent()
+            {
+                if (ReadAuthority().Token is { } current && current != applying)
+                    return Stop();
+                cause = Unconfirmed;
+                return false;
+            }
             if (!foldersApplied)
             {
                 var folders = host.ApplyFolders(on, attempts++ == 0, StillCurrent);
                 if (folders == StoragePreferenceStep.Busy)
                     return false;
                 if (folders == StoragePreferenceStep.Superseded)
-                {
-                    return Stop();
-                }
+                    return NotCurrent();
                 foldersApplied = true;
                 Point("apply:folders");
             }
@@ -319,6 +392,13 @@ public sealed class StoragePreferenceCoordinator
                 if (shown is not null || decompress)
                     host.Show(NoLocationRecord);
                 return true;
+            }
+            // r2 review (R2-3): checked in each attempt, inside its operation (a switch cannot complete meanwhile). After a switch
+            // the Off is still applied here, as the setting is the same for every location, but the request is not recorded.
+            if (!requested && !SameScope(location, request.Scope))
+            {
+                requested = true;
+                scopeChanged = true;
             }
             try
             {
@@ -330,9 +410,7 @@ public sealed class StoragePreferenceCoordinator
                     if (recorded == StorageCompressionStates.Busy)
                         return false;
                     if (recorded == StorageWork.Superseded)
-                    {
-                        return Stop();
-                    }
+                        return NotCurrent();
                     stateDone = true;
                     Point("apply:state");
                     if (recorded is not null)
@@ -354,9 +432,7 @@ public sealed class StoragePreferenceCoordinator
                     if (recorded == StorageCompressionStates.Busy)
                         return false;
                     if (recorded == StorageWork.Superseded)
-                    {
-                        return Stop();
-                    }
+                        return NotCurrent();
                     requested = true;
                     host.Show(recorded is null ? DecompressDone : Sentence(recorded));
                 }
@@ -388,6 +464,20 @@ public sealed class StoragePreferenceCoordinator
             else
                 EndSuperseded();
         }
+        else if (scopeChanged && outcome == StorageSettingOutcome.Applied)
+        {
+            host.Show(DecompressScopeChanged);
+        }
+        // r2 review (unload note): a decompression that ended (recorded, refused, superseded or moved) is no longer open; an
+        // unload that stopped it before it ended leaves it open, and AtUnload says once that it was not recorded.
+        if (decompress && outcome != StorageSettingOutcome.Stopped)
+        {
+            lock (sync)
+            {
+                if (openDecompression == request.Id)
+                    openDecompression = null;
+            }
+        }
     }
 }
 
@@ -397,7 +487,14 @@ public sealed class StoragePreferenceCoordinator
 /// it is. <see cref="Decompress"/>: the request recorded after Off.
 /// <see cref="Announce"/>: its result line is shown (an explicit choice, a
 /// decompression, a value the load itself published); a resumed or peer
-/// application completes silently.
+/// application completes silently. r2 review: <see cref="Id"/> is an
+/// explicit choice's own request id (R2-2), and <see cref="Scope"/> the
+/// location a decompression was confirmed for (R2-3).
 /// </summary>
 public readonly record struct StoragePreferenceRequest(bool On, StoragePreferenceToken? Token, StoragePreferenceOrigin Origin, bool FoldersDone,
-    bool Decompress, bool Announce);
+    bool Decompress, bool Announce)
+{
+    public long Id { get; init; }
+
+    public StorageCommitRecord? Scope { get; init; }
+}

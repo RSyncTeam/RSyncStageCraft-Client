@@ -830,7 +830,12 @@ public sealed class StoragePreferenceCache
     private StoragePreferenceState state = StoragePreferenceState.Unavailable(StoragePreferences.NotSetUpReason, StoragePreferenceRepair.Wait);
     private string? logged;
     private bool? pending;
+    // r2 review (R2-2): the pending choice's own request id; an older request never settles or marks a newer one.
+    private long pendingId;
+    private long lastId;
     private bool waiting;
+    // r2 review note: a choice refused because only the owner can repair it by hand; kept until the authority is available.
+    private string? byHand;
 
     /// <param name="layout">The settings folder's layout.</param>
     /// <param name="problem">Logs a Problem line: once per change to an unavailable reason.</param>
@@ -880,6 +885,12 @@ public sealed class StoragePreferenceCache
         string? log = null;
         lock (sync)
         {
+            // r2 review note: after a by-hand refusal (for example the preserved-copy bound) the unavailable preference says
+            // what actually repairs it, not that a checkbox does.
+            if (next.Available)
+                byHand = null;
+            else if (byHand is not null && next.Repair != StoragePreferenceRepair.Wait)
+                next = next with { Reason = byHand, Repair = StoragePreferenceRepair.ByHand };
             state = next;
             if (next.Available)
                 logged = null;
@@ -894,37 +905,60 @@ public sealed class StoragePreferenceCache
     /// <summary>True only while the authority reads exactly <paramref name="token"/> (no lock taken).</summary>
     public bool IsCurrent(StoragePreferenceToken token) => StoragePreferences.IsCurrent(layout, token);
 
-    /// <summary>The owner chose <paramref name="on"/>; it is pending until committed (r2 6.3: only the newest is kept).</summary>
-    public void Choose(bool on)
+    /// <summary>
+    /// The owner chose <paramref name="on"/>; it is pending until committed
+    /// (r2 6.3: only the newest is kept). Returns the choice's request id
+    /// (r2 review R2-2), which <see cref="Wait"/> and <see cref="Settled"/> take.
+    /// </summary>
+    public long Choose(bool on)
     {
         lock (sync)
         {
             pending = on;
+            pendingId = ++lastId;
             waiting = false;
+            return pendingId;
         }
     }
 
-    /// <summary>The pending choice met a held record lock.</summary>
-    public void Wait(bool on)
+    /// <summary>The pending choice <paramref name="id"/> met a held record lock (a newer choice is not marked).</summary>
+    public void Wait(long id)
     {
         lock (sync)
         {
-            if (pending == on)
+            if (pending is not null && pendingId == id)
                 waiting = true;
         }
     }
 
-    /// <summary>The choice <paramref name="on"/> was committed or refused: it is no longer pending (a newer one stays).</summary>
-    public void Settled(bool on)
+    /// <summary>
+    /// The choice <paramref name="id"/> was committed or refused: it is no
+    /// longer pending. r2 review (R2-2): only that request's own id settles
+    /// it; a newer choice stays pending even when its value is the same.
+    /// </summary>
+    public void Settled(long id)
     {
         lock (sync)
         {
-            if (pending == on)
+            if (pending is not null && pendingId == id)
             {
                 pending = null;
                 waiting = false;
             }
         }
+    }
+
+    /// <summary>r2 review note: a choice was refused with a repair only the owner can make by hand (shown until the authority is available).</summary>
+    public void RefusedByHand(string reason)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(reason);
+        StoragePreferenceState current;
+        lock (sync)
+        {
+            byHand = reason;
+            current = state;
+        }
+        Set(current);
     }
 
     /// <summary>Any pending choice is dropped (a commit made outside the queue settled it).</summary>

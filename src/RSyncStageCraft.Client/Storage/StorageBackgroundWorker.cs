@@ -337,6 +337,41 @@ public sealed class StorageBackgroundWorker
             var counting = round;
             return WithFile(file.Hash, () => Attempt(location, file.Hash, IsStore(file.Path), file.Path, wanted, counting));
         }
+        // C3: a complete round with nothing in use is clean at the change count it covered, unless a change arrived while it
+        // ran: then the next round starts after the short coalescing wait instead of the idle wait.
+        var changedSince = context.Changes is { } changes && changes() != round.CoveredChanges;
+        if (wanted == StorageFileOperation.Decompress && round.Busy == 0 && !changedSince)
+        {
+            // 4.4: decompression ends when every file is done; the request is withdrawn so nothing more runs. r1 review (finding
+            // 4): only when the round covered every change counted so far: a change seen while it ran keeps the request, and the
+            // next round (after the coalescing wait) lists the files again. r2 review (R2-4): the withdrawal is decided and
+            // written while this worker holds its gate turn, which is taken only when no foreground step is in or waiting:
+            // every writer already admitted (a cache publish or a store import publishes and counts inside its gate entry) has
+            // published and counted its file, and none can start until the turn is released. Without the turn, or when the
+            // withdrawal cannot be written now, the round stays complete and its end is tried again; nothing is deferred.
+            using (var turn = context.Gate.TryTakeFile())
+            {
+                if (turn is null)
+                {
+                    progress = "Stored-file work is paused while appearances are in use.";
+                    return PausedPoll;
+                }
+                Checkpoint?.Invoke("round-end", string.Empty);
+                if (context.Changes is { } counted && counted() != round.CoveredChanges)
+                {
+                    changedSince = true;
+                }
+                else if (Change(state => state.Wanted == StorageWorkMode.Decompress ? state with { Wanted = StorageWorkMode.None } : null) is { } failure)
+                {
+                    if (Retryable(failure))
+                    {
+                        progress = "Stored-file work is paused: " + failure + ".";
+                        return PausedPoll;
+                    }
+                    Dropped(failure, "the decompression request was left as it was");
+                }
+            }
+        }
         // Every file reached: one result write, then idle until something changes. Busy files are tried again after their wait.
         var text = round.Busy == 0
             ? $"Done: {round.Done} file(s) {(wanted == StorageFileOperation.Compress ? "compressed" : "decompressed")}, {round.Already} already so."
@@ -347,26 +382,10 @@ public sealed class StorageBackgroundWorker
         if (finished.Files.Count > 0 || location.LastResult is null)
             Record(state => state with { LastResult = result });
         progress = text;
-        // C3: a complete round with nothing in use is clean at the change count it covered, unless a change arrived while it
-        // ran: then the next round starts after the short coalescing wait instead of the idle wait.
-        var changedSince = context.Changes is { } changes && changes() != finished.CoveredChanges;
         if (finished.Busy == 0 && !changedSince)
         {
             clean = (wanted, finished.CoveredChanges);
             cleanEndedMs = context.MonotonicMilliseconds();
-        }
-        if (wanted == StorageFileOperation.Decompress && finished.Busy == 0 && !changedSince)
-        {
-            // 4.4: decompression ends when every file is done; the request is withdrawn so nothing more runs. r1 review (finding
-            // 4): only when the round covered every change counted so far: a change seen while it ran keeps the request, and the
-            // next round (after the coalescing wait) lists the files again. The count is read once more as the withdrawal is
-            // written, for a change at the very end.
-            var covered = finished.CoveredChanges;
-            var counter = context.Changes;
-            Checkpoint?.Invoke("round-end", string.Empty);
-            Record(state => state.Wanted == StorageWorkMode.Decompress && (counter is null || counter() == covered)
-                ? state with { Wanted = StorageWorkMode.None }
-                : null);
         }
         return finished.Busy != 0 ? BusyRetry : changedSince ? Coalesce : IdlePoll;
     }

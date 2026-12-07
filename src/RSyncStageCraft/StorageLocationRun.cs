@@ -769,7 +769,7 @@ internal sealed class StorageLocationRun : IStoragePreferenceHost
     {
         if (!Ready)
             return NotReady;
-        Preferences.Decompress();
+        Preferences.Decompress(Commit);
         preferenceView.Reset();
         return null;
     }
@@ -1090,7 +1090,8 @@ internal sealed class StorageLocationRun : IStoragePreferenceHost
             log("RSC storage: stored-file work did not stop within the 5 s bound (a file's native call may still be running); " +
                 "this load's storage holds are kept until it has.");
         // C4 (r2 6.3): a choice still pending is not saved; that is logged once as a Problem, and nothing claims it survives.
-        if (PreferenceCache.AtUnload() is { } unsaved)
+        // r2 review: a confirmed decompression whose request was not recorded is said once too (an Off already saved stays saved).
+        if (Preferences.AtUnload() is { } unsaved)
             log(unsaved);
     }
 
