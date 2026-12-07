@@ -572,6 +572,128 @@ public sealed class HumanBc7Tests : IDisposable
         Assert.False(Directory.Exists(convert));
     }
 
+    // ---------- BC7 r4: eligibility in a save (fake converter) ----------
+
+    [Fact]
+    public async Task CustomFoldersHumanTexturesSharedMapsAndAnyFileNameAreConvertedAndEveryPathNamesTheResult()
+    {
+        // Codex's review r2: creator subfolders, body and hair textures, a colour map also used as a mask, and a mod file named
+        // unlike its game path are all converted; every game path of a shared file names the one converted blob.
+        const string creator = "chara/equipment/e0001/texture/creator/caramel/v2/top_base.tex";
+        const string body = "chara/human/c0101/obj/body/b0001/texture/c0101b0001_base.tex";
+        const string hair = "chara/human/c0101/obj/hair/h0001/texture/c0101h0001_hir_norm.tex";
+        const string mask = "chara/equipment/e0001/texture/creator/caramel/v2/top_mask.tex";
+        var sources = new[]
+        {
+            Write("final colour (2).tex", Tex(HumanTexFile.FormatB8G8R8A8, 96, 64, 7)),
+            Write("skin.tex", Tex(HumanTexFile.FormatB8G8R8A8, 64, 64, 7)),
+            Write("hair.tex", Tex(HumanTexFile.FormatB8G8R8X8, 32, 64, 1)),
+            Write("shared.tex", Tex(HumanTexFile.FormatB8G8R8A8, 64, 32, 7)),
+        };
+        var originals = sources.Select(File.ReadAllBytes).ToList();
+        var plan = await Plan(Local(sources[0], creator), Local(sources[1], body), Local(sources[2], hair), Local(sources[3], Base, mask),
+            Local(Write("top.mdl", Bytes(64)), Model));
+        var converter = new FakeConverter();
+
+        var result = await HumanBc7Conversion.ConvertAsync(plan, Context(converter), CancellationToken.None);
+
+        Assert.Null(result.Refusal);
+        Assert.Equal((4, 1, 1), (result.Converted, result.Kept, result.OtherFiles));
+        Assert.Empty(result.Skipped!);
+        Assert.Equal(4, converter.Started);
+        var stored = result.Plan!.Paths.ToDictionary(path => path.GamePath, path => path.Blob);
+        Assert.Equal(stored[Base], stored[mask]);
+        foreach (var (gamePath, source) in new[] { (creator, 0), (body, 1), (hair, 2), (Base, 3) })
+        {
+            Assert.NotEqual(Hash(originals[source]), stored[gamePath]);
+            var file = result.Plan.Files.Single(file => file.Blob.Hash.Value == stored[gamePath]);
+            var output = HumanTexFile.ReadHeader(File.ReadAllBytes(file.Source))!;
+            Assert.Equal(HumanTexFile.FormatBc7, output.Format);
+            Assert.Equal(HumanTexFile.ReadHeader(originals[source])!.Width, output.Width);
+        }
+        Assert.Equal(stored[Model], plan.Paths.Single(path => path.GamePath == Model).Blob);
+        Assert.Equal(originals, sources.Select(File.ReadAllBytes).ToList());
+        Assert.Equal(result.Plan.Files.Sum(file => file.Blob.Size), result.Plan.Counts.Bytes);
+        result.Lease!.Consumer.Dispose();
+    }
+
+    [Fact]
+    public async Task EveryKeptTextureHasItsGroupAndReasonAndTheConverterIsNeverAsked()
+    {
+        const string folder = "chara/equipment/e0005/texture/creator/";
+        var tooLong = Tex(HumanTexFile.FormatB8G8R8A8, 16, 16, 1);
+        var plan = await Plan(
+            Local(Write("bc4.tex", Tex(0x6120, 64, 64, 1)), folder + "a_mask.tex"),
+            Local(Write("bc6h.tex", Tex(0x6330, 32, 32, 1)), folder + "b_base.tex"),
+            Local(Write("bc5-index.tex", Tex(0x6230, 16, 16, 1)), folder + "c_id.tex"),
+            Local(Write("float.tex", Tex(0x2460, 16, 16, 1)), folder + "d_base.tex"),
+            Local(Write("index.tex", Tex(HumanTexFile.FormatB8G8R8A8, 32, 16, 1)), folder + "e_id.tex"),
+            // Sizes differ, so no two files here have the same bytes (one file would then carry both names).
+            Local(Write("shared-index.tex", Tex(HumanTexFile.FormatB8G8R8A8, 16, 16, 1)), folder + "f_d.tex", folder + "f_id.tex"),
+            Local(Write("odd.tex", Tex(HumanTexFile.FormatB8G8R8A8, 98, 64, 1)), folder + "g_base.tex"),
+            Local(Write("wide.tex", Tex(HumanTexFile.FormatB8G8R8A8, 8196, 4, 1)), folder + "h_base.tex"),
+            Local(Write("long.tex", [.. tooLong, 0]), folder + "i_base.tex"),
+            Local(Write("short.tex", Bytes(40)), folder + "j_base.tex"),
+            Local(Write("top.mdl", Bytes(64)), Model));
+        var converter = new FakeConverter { Refusal = "must not be asked" };
+
+        var result = await HumanBc7Conversion.ConvertAsync(plan, Context(converter), CancellationToken.None);
+
+        Assert.Same(plan, result.Plan);
+        Assert.Equal((0, 11, 1), (result.Converted, result.Kept, result.OtherFiles));
+        Assert.Equal(0, converter.Asked + converter.Started);
+        Assert.False(Directory.Exists(convert));
+        var reasons = result.Skipped!.ToDictionary(skip => skip.Name, skip => (skip.Kind, skip.Reason));
+        Assert.Equal((HumanBc7SkipKind.AlreadyCompressed, "already block-compressed (BC4)"), reasons["a_mask.tex"]);
+        Assert.Equal((HumanBc7SkipKind.AlreadyCompressed, "already block-compressed (BC6H)"), reasons["b_base.tex"]);
+        // An already compressed texture says so, whatever its use.
+        Assert.Equal((HumanBc7SkipKind.AlreadyCompressed, "already block-compressed (BC5)"), reasons["c_id.tex"]);
+        Assert.Equal(HumanBc7SkipKind.Unsupported, reasons["d_base.tex"].Kind);
+        Assert.StartsWith("a floating-point format (R16G16B16A16F)", reasons["d_base.tex"].Reason, StringComparison.Ordinal);
+        Assert.Equal((HumanBc7SkipKind.Unsupported, HumanBc7Eligibility.IndexMap), reasons["e_id.tex"]);
+        Assert.Equal((HumanBc7SkipKind.Unsupported, HumanBc7Eligibility.SharedWithIndexMap), reasons["f_d.tex"]);
+        Assert.Equal((HumanBc7SkipKind.Unsupported, "its sides are not whole 4 x 4 blocks, which a BC7 texture's top level needs"), reasons["g_base.tex"]);
+        Assert.Equal((HumanBc7SkipKind.ResourceBound, "a side is larger than 8192 pixels, RSC's conversion bound"), reasons["h_base.tex"]);
+        Assert.Equal((HumanBc7SkipKind.Invalid, "the file's length does not match its mips"), reasons["i_base.tex"]);
+        Assert.Equal((HumanBc7SkipKind.Invalid, "its header could not be read, or its length is not the captured file's"), reasons["j_base.tex"]);
+        Assert.Equal("BC7: 0 texture(s) converted; 10 texture(s) kept as they are (3 already compressed, 4 unsupported format or use, " +
+            "2 invalid, 1 over a resource bound); 1 other file(s) unchanged", HumanBc7Conversion.Summary(result));
+        Assert.Equal(reasons.Keys.Order(StringComparer.Ordinal).Select(name => $"BC7 kept {name}: {reasons[name].Reason}"),
+            HumanBc7Conversion.Details(result));
+    }
+
+    [Fact]
+    public void TheDetailsAreBoundedAndPathFree()
+    {
+        var skipped = Enumerable.Range(0, HumanBc7Conversion.MaximumDetailLines + 8)
+            .Select(index => new HumanBc7Skip($"t{index:D2}_base.tex", HumanBc7SkipKind.AlreadyCompressed, "already block-compressed (BC7)"))
+            .Reverse().ToList();
+        var result = new HumanBc7Result(null, null, 0, skipped.Count, null, Skipped: skipped);
+
+        var details = HumanBc7Conversion.Details(result);
+
+        Assert.Equal(HumanBc7Conversion.MaximumDetailLines + 1, details.Count);
+        Assert.Equal("BC7 kept t00_base.tex: already block-compressed (BC7)", details[0]);
+        Assert.Equal("BC7 kept 8 more texture(s), not listed", details[^1]);
+        Assert.All(details, line => Assert.DoesNotContain('/', line));
+        Assert.Empty(HumanBc7Conversion.Details(new HumanBc7Result(null, "refused", 0, 0, null)));
+    }
+
+    [Theory]
+    [InlineData(96, 64, 7)]
+    [InlineData(1000, 12, 3)]
+    [InlineData(8192, 4, 1)]
+    public void ABlockSizedOutputOfANewlyConvertedLayoutIsValidAndItsFlawsAreReported(int width, int height, int mips)
+    {
+        var source = HumanTexFile.ReadHeader(Tex(HumanTexFile.FormatB8G8R8A8, width, height, 1))!;
+        var output = Tex(HumanTexFile.FormatBc7, width, height, mips);
+        Assert.Null(HumanTexFile.OutputProblem(source, HumanTexFile.ReadHeader(output)!, output.LongLength));
+        Assert.Equal("the file's length does not match its mips", HumanTexFile.OutputProblem(source, HumanTexFile.ReadHeader(output)!, output.LongLength + 16));
+        var cube = (byte[])output.Clone();
+        BinaryPrimitives.WriteUInt32LittleEndian(cube, HumanTexFile.TextureType2D | 0x2000000);
+        Assert.Equal("not a plain 2D texture (a cube, volume, array or 1D texture)", HumanTexFile.OutputProblem(source, HumanTexFile.ReadHeader(cube)!, cube.LongLength));
+    }
+
     [Fact]
     public async Task AnUnavailableConverterRefusesTheSaveWhenATextureIsEligible()
     {
