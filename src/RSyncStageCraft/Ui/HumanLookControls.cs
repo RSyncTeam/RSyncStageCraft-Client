@@ -50,6 +50,8 @@ internal sealed class HumanLookControls
     // Live data root: the list generation the shown list answers, and the automatic list asked for (its generation and
     // ListsDone when asked), retried at most once a second while refused.
     private int listSeen;
+    // Grouped revision C5 (item 6): the list generation the chosen look belongs to.
+    private int boundGeneration;
     private (int Generation, int Done)? listAsked;
     private long nextListTry;
     // T-1: the save this UI's popup started (0: none), that save's refusal shown in the popup, the last save's
@@ -260,7 +262,7 @@ internal sealed class HumanLookControls
                 }
                 else
                 {
-                    ImGui.SetNextItemWidth(240);
+                    ImGui.SetNextItemWidth(UiText.Scaled(240));
                     using (ImRaii.Disabled(saveTicket != 0))
                         ImGui.InputText("Look label", ref lookLabel, 64);
                     // Candidate S: no Customize+ choice; the step reads the current profile and stores it when there is one.
@@ -352,6 +354,18 @@ internal sealed class HumanLookControls
         // done only once a list step has actually read the looks; refused (GPose, a loading screen, another step), it is
         // asked again silently, at most once a second, with nothing logged or shown.
         var listGeneration = connection.Storage.ListGeneration;
+        // Grouped revision C5 (item 6): a data root change drops the chosen look and any rename or armed delete, so nothing
+        // chosen at the old root is acted on at the new one.
+        if (listGeneration != boundGeneration)
+        {
+            boundGeneration = listGeneration;
+            if (listGeneration != 0)
+            {
+                selectedId = string.Empty;
+                renameText = null;
+                deleteArmed = null;
+            }
+        }
         if (listGeneration != listSeen && !run.QuietListOutstanding)
         {
             if (listAsked is { } asked && run.ListsDone != asked.Done)
@@ -367,12 +381,16 @@ internal sealed class HumanLookControls
             }
         }
         ImGui.SameLine();
-        ImGui.SetNextItemWidth(240);
+        ImGui.SetNextItemWidth(UiText.Scaled(240));
         ImGui.InputTextWithHint("##saved-search", "Search saved looks by name", ref savedSearch, 64);
         // T-1: a list of bounded height (it scrolls), filtered by the search; the choice is kept by short id.
         var shown = view.Entries.Where(entry => AppearanceListFilter.Matches(entry.Label, savedSearch)).ToArray();
-        ImGui.TextDisabled(shown.Length == view.Entries.Count ? $"{shown.Length} saved look(s)" : $"{shown.Length} of {view.Entries.Count} saved look(s)");
-        using (var list = ImRaii.Child("##saved-looks", new Vector2(-1, 150), true))
+        // C5 (items 4 and 6): an empty folder, no search results, or the counts; while the list after a data root change is
+        // outstanding, no figure from the old root is shown.
+        ImGui.TextDisabled(listGeneration != listSeen
+            ? UiText.ListingNewRoot
+            : UiText.ListLine("saved looks", view.Entries.Count, shown.Length, "Save a look... adds one; Load saved looks lists them again."));
+        using (var list = ImRaii.Child("##saved-looks", new Vector2(-1, UiText.Scaled(150)), true))
         {
             if (list.Success)
             {
@@ -417,6 +435,8 @@ internal sealed class HumanLookControls
         }
         // Candidate S r4: the hover names why Upload & Publish is disabled (connection, SyncReady, sign-in, host, choice), or what it does.
         ItemTooltip(view.ActionPending ? PendingNote : uploadBlock ?? UploadNote);
+        // C5 (item 2): the action stays short; its long guidance is on the marker beside it.
+        Info(UploadNote);
         // TP: while a run is going, its current stage (a bar during U3 only); when it ends, the existing "Last upload:" line.
         if (connection.HumanShared?.Upload is { } upload)
         {
@@ -455,7 +475,7 @@ internal sealed class HumanLookControls
         }
         else
         {
-            ImGui.SetNextItemWidth(240);
+            ImGui.SetNextItemWidth(UiText.Scaled(240));
             string text = renameText ?? chosen.Label;
             var entered = ImGui.InputText("New name", ref text, 64, ImGuiInputTextFlags.EnterReturnsTrue);
             renameText = text;

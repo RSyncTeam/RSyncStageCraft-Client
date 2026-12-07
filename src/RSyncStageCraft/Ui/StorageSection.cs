@@ -572,7 +572,8 @@ internal sealed class StorageSection
                 confirming = key;
             return;
         }
-        ImGui.TextDisabled(explanation);
+        // Grouped revision C5 (item 5): the confirmation names the scope it works in.
+        ImGui.TextDisabled(UiText.RootScope(storage.ActiveRoot) + ": " + explanation);
         if (ImGui.Button("Confirm: " + label))
         {
             confirming = null;
@@ -839,8 +840,9 @@ internal sealed class StorageSection
     {
         var storage = connection.Storage;
         ImGui.TextColored(Waiting, stop.Text);
+        // Grouped revision C5 (item 5): the names are bounded ("and N more"), here and in the confirmation.
         if (stop.SavedLooks.Count != 0)
-            ImGui.TextDisabled("Saved looks that use this file: " + string.Join(", ", stop.SavedLooks.Select(label => "\"" + label + "\"")) + ".");
+            ImGui.TextDisabled("Saved looks that use this file: " + UiText.Names(stop.SavedLooks) + ".");
         if (stop.InCache)
             ImGui.TextDisabled("The download cache also holds this file; the cache removes a file it proves damaged and downloads it again.");
         if (stop.SavedLooks.Count != 0)
@@ -852,8 +854,7 @@ internal sealed class StorageSection
             }
             else
             {
-                ImGui.TextDisabled("Removes these saved looks from this PC through the saved looks' own removal; files another saved look uses are kept. " +
-                    "Published copies and placed actors are not changed.");
+                ImGui.TextDisabled(UiText.RemoveLooksQuestion(stop.SavedLooks));
                 if (ImGui.Button("Confirm removal##looks"))
                 {
                     confirming = null;

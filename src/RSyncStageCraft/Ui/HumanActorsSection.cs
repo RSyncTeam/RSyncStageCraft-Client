@@ -98,7 +98,7 @@ internal sealed class HumanActorsSection
         var self = connection.Service.SelfUserId;
         var looks = connection.HumanLooks.Usable(self);
         var chosen = connection.HumanLooks.Chosen(self);
-        ImGui.SetNextItemWidth(240);
+        ImGui.SetNextItemWidth(UiText.Scaled(240));
         if (ImGui.BeginCombo("Human look", chosen is null ? "Choose a published human look" : HumanLookChoice.Name(chosen)))
         {
             foreach (var look in looks)
@@ -110,11 +110,14 @@ internal sealed class HumanActorsSection
             ImGui.EndCombo();
         }
         ImGui.SameLine();
-        using (ImRaii.Disabled(Volatile.Read(ref loading) > 0 || connection.Appearance is null))
+        var loadBlock = UiText.LoadLooksBlock(Volatile.Read(ref loading) > 0, connection.Appearance is not null);
+        using (ImRaii.Disabled(loadBlock is not null))
         {
             if (ImGui.Button("Load my human looks"))
                 Load();
         }
+        // Grouped revision C5 (item 1): a disabled action names why on hover.
+        HumanLookControls.ItemTooltip(loadBlock ?? "Lists your own published human looks from the server.");
         if (self is not { IsValid: true })
             ImGui.TextDisabled(HumanLookSelection.NotSignedIn);
         else if (connection.HumanLooks.Rows.Count > 0 && !connection.HumanLooks.IsLoadedFor(self))
@@ -127,16 +130,20 @@ internal sealed class HumanActorsSection
             ?? PlaceBlock.Reason(connected, here is not null && pose() is not null, null, gizmo.CanEdit && connection.Gizmo.View.CanEdit)
             ?? (chosen is null ? "Choose one of your published human looks." : null)
             ?? HumanCoexistence.HumanPlaceRefusal(humansHere, creaturesHere);
-        using (ImRaii.Disabled(blocked is not null || Volatile.Read(ref pending) > 0))
+        var placing = Volatile.Read(ref pending) > 0;
+        using (ImRaii.Disabled(blocked is not null || placing))
         {
             if (ImGui.Button("Place human here") && chosen is not null && pose() is { } player)
                 Send(run.PlaceLookAsync(here, chosen.Bundle.BundleId.Value, player.Position, player.Rotation),
                     $"Placed a human actor from \"{HumanLookChoice.Name(chosen)}\".");
         }
+        // Grouped revision C5 (items 1 and 2): the hover names why Place is disabled (also while a change is waiting); the
+        // longer guidance is on the marker beside it.
+        HumanLookControls.ItemTooltip(blocked ?? (placing ? UiText.ActorPending
+            : $"Where you stand, facing your way. Humans and creatures share at most {ActorCapacityPolicy.ActiveMaximumActorsPerScene} actors per scene, in any mix."));
+        HumanLookControls.Info(UiText.PlaceNote);
         if (blocked is not null)
             ImGui.TextColored(Waiting, blocked);
-        else if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip($"Where you stand, facing your way. Humans and creatures share at most {ActorCapacityPolicy.ActiveMaximumActorsPerScene} actors per scene, in any mix.");
     }
 
     /// <summary>
@@ -240,6 +247,8 @@ internal sealed class HumanActorsSection
             draftMessage = null;
         draft.Sync(human, locked);
         // UI 3 r1: Apply and Reset are gone (fields save when finished); Undo and Redo join Move to me and Delete.
+        // Grouped revision C5 (item 1): why the row's actions are disabled, from the same values that lock them.
+        var lockedWhy = UiText.ActorBlock(connected, view.CanEdit, Volatile.Read(ref pending) > 0);
         using (ImRaii.Disabled(locked))
         {
             if (player is not null)
@@ -251,6 +260,7 @@ internal sealed class HumanActorsSection
                     if (!gizmo.Apply(human, player.Position, human.Yaw))
                         draftMessage = gizmo.View.Message ?? "Another change is in progress; not moved.";
                 }
+                HumanLookControls.ItemTooltip(lockedWhy ?? "Moves this human to where you stand; its facing is kept.");
                 ImGui.SameLine();
             }
             if (deletion.Draw(human.ObjectId, place))
@@ -328,7 +338,8 @@ internal sealed class HumanActorsSection
                 ImGui.TextDisabled(note);
             }
             ImGui.SameLine();
-            using (ImRaii.Disabled(human.WeaponVisibility == HumanWeaponVisibility.AsSavedLook))
+            var asSaved = human.WeaponVisibility == HumanWeaponVisibility.AsSavedLook;
+            using (ImRaii.Disabled(asSaved))
             {
                 if (ImGui.Button(HumanWeaponDisplay.UseSavedLabel + "##human-weapon-saved"))
                 {
@@ -336,6 +347,9 @@ internal sealed class HumanActorsSection
                     Send(run.SendDisplayAsync(human, HumanWeaponVisibility.AsSavedLook), "The human uses its saved look's weapon setting.");
                 }
             }
+            // Grouped revision C5 (item 1): the weapon controls are unchanged; only the disabled button says why.
+            if (locked || asSaved)
+                HumanLookControls.ItemTooltip(asSaved ? UiText.AlreadySavedSetting : UiText.ActorBusy);
         }
         ImGui.TextDisabled(HumanWeaponDisplay.RedrawNotice);
     }

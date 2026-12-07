@@ -220,16 +220,19 @@ internal sealed class AppearanceWindow
 
         ImGui.TextUnformatted($"My appearances ({mine.Count})");
         ImGui.TextDisabled(AppearanceCaptureText.UnpublishNotice);
+        // Grouped revision C5 (item 4): disconnected or not signed in is its own state, not an empty list.
+        if (UiText.NotCurrent(HumanUploadGate.Refusal(connection.Service.Status.State, self)) is { } stale)
+            ImGui.TextColored(Waiting, stale);
         // T-1: a name search and the folder filter, then a list of bounded height.
-        ImGui.SetNextItemWidth(220);
+        ImGui.SetNextItemWidth(UiText.Scaled(220));
         ImGui.InputTextWithHint("##mine-search", "Search my appearances by name", ref mineSearch, 64);
         ImGui.SameLine();
         DrawFolderFilter(mine);
         var shownMine = mine.Where(bundle => AppearanceListFilter.Matches(bundle.Name, mineSearch) &&
             AppearanceListFilter.InFolder(bundle.Folder, folderFilter)).ToList();
-        ImGui.TextDisabled($"{shownMine.Count} of {mine.Count} shown");
+        ImGui.TextDisabled(UiText.ListLine("entries", mine.Count, shownMine.Count, "Upload & Publish in Saved looks adds one."));
         // T-1 r1: compact rows only; choosing one sends nothing. Its details and actions are drawn below the list.
-        using (var list = ImRaii.Child("##mine-list", new Vector2(-1, 180), true))
+        using (var list = ImRaii.Child("##mine-list", new Vector2(-1, UiText.Scaled(180)), true))
         {
             if (list.Success)
             {
@@ -253,11 +256,11 @@ internal sealed class AppearanceWindow
         ImGui.Spacing();
         ImGui.Separator();
         ImGui.TextUnformatted($"Published by others in the group ({others.Count})");
-        ImGui.SetNextItemWidth(220);
+        ImGui.SetNextItemWidth(UiText.Scaled(220));
         ImGui.InputTextWithHint("##others-search", "Search by name", ref othersSearch, 64);
         var shownOthers = others.Where(bundle => AppearanceListFilter.Matches(bundle.Name, othersSearch)).ToList();
-        ImGui.TextDisabled($"{shownOthers.Count} of {others.Count} shown");
-        using (var list = ImRaii.Child("##others-list", new Vector2(-1, 150), true))
+        ImGui.TextDisabled(UiText.ListLine("published looks", others.Count, shownOthers.Count, string.Empty));
+        using (var list = ImRaii.Child("##others-list", new Vector2(-1, UiText.Scaled(150)), true))
         {
             if (list.Success)
             {
@@ -376,11 +379,12 @@ internal sealed class AppearanceWindow
         using var disabled = ImRaii.Disabled(Busy);
         if (!renameDrafts.TryGetValue(bundle.BundleId, out var draft))
             draft = bundle.Name;
-        ImGui.SetNextItemWidth(240);
+        ImGui.SetNextItemWidth(UiText.Scaled(240));
         if (ImGui.InputText("##name", ref draft, 64))
             renameDrafts[bundle.BundleId] = draft;
         ImGui.SameLine();
-        using (ImRaii.Disabled(!AppearanceAuthoring.IsValidName(draft) || draft.Trim() == bundle.Name))
+        var renameBlock = UiText.RenameBlock(AppearanceAuthoring.IsValidName(draft), draft.Trim() == bundle.Name);
+        using (ImRaii.Disabled(renameBlock is not null))
         {
             if (ImGui.Button("Rename"))
             {
@@ -388,6 +392,9 @@ internal sealed class AppearanceWindow
                 Edit(authoring, "Renaming...", token => authoring.Client.UpdateBundleAsync(bundle.BundleId, new AppearanceBundleEdit(Name: name), token), "Renamed.");
             }
         }
+        // Grouped revision C5 (item 1): the disabled Rename says why.
+        if (renameBlock is not null)
+            HumanLookControls.ItemTooltip(renameBlock);
         DrawMove(authoring, bundle);
         if (human.IsHumanLook)
         {
@@ -412,6 +419,8 @@ internal sealed class AppearanceWindow
             ImGui.SameLine();
             if (ImGui.Button("Keep"))
                 confirmDelete = null;
+            // Grouped revision C5 (item 5): the question names the entry and the scope.
+            ImGui.TextColored(Waiting, UiText.DeleteEntryQuestion(Label(bundle)));
         }
         else if (ImGui.Button("Delete"))
         {
@@ -480,6 +489,9 @@ internal sealed class AppearanceWindow
                     Run(authoring, "Unpublishing...", token => HumanLookCatalogue.UnpublishAsync(authoring.Client, bundle.BundleId, token),
                         result => HumanLookDone(result, "Unpublished. The look stays in your catalogue, private."));
             }
+            // Grouped revision C5 (item 1).
+            if (usedHere)
+                HumanLookControls.ItemTooltip(UiText.UsedHere);
         }
         ImGui.SameLine();
         if (usedHere && confirmDelete == bundle.BundleId)
@@ -495,6 +507,8 @@ internal sealed class AppearanceWindow
             ImGui.SameLine();
             if (ImGui.Button("Keep"))
                 confirmDelete = null;
+            // Grouped revision C5 (item 5).
+            ImGui.TextColored(Waiting, UiText.DeleteEntryQuestion(Label(bundle)));
         }
         else
         {
@@ -503,6 +517,9 @@ internal sealed class AppearanceWindow
                 if (ImGui.Button("Delete") && !usedHere)
                     confirmDelete = bundle.BundleId;
             }
+            // Grouped revision C5 (item 1).
+            if (usedHere)
+                HumanLookControls.ItemTooltip(UiText.UsedHere);
         }
         if (HumanLookSelection.CanUseInActors(human, connection.Service.SelfUserId))
         {
