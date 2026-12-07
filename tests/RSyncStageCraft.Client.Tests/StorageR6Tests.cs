@@ -706,6 +706,8 @@ public sealed class StorageR6Tests : IDisposable
         Assert.Equal<StoragePreferenceToken?>(newer, StoragePreferences.Current(layout).Token);
         Assert.Equal(StorageWorkMode.Compress, State().Wanted);
         Assert.DoesNotContain(host.Lines, line => line == StoragePreferenceCoordinator.DecompressDone);
+        // Review of the r1 fixes: the superseded decompression says it did not happen.
+        Assert.Equal(StoragePreferenceCoordinator.DecompressSuperseded, host.Shown);
         compression.Log.Clear();
         Drain(Worker(preference: () => StoragePreferences.Current(layout)));
         Assert.DoesNotContain(compression.Log, line => line.StartsWith("set-off ", StringComparison.Ordinal));
@@ -777,9 +779,10 @@ public sealed class StorageR6Tests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void AFileCommittedDuringADecompressionRoundKeepsTheRequestUntilARoundCoversIt(bool atTheEnd)
+    [InlineData("listed")]
+    [InlineData("last-file")]
+    [InlineData("round-end")]
+    public void AFileCommittedDuringADecompressionRoundKeepsTheRequestUntilARoundCoversIt(string when)
     {
         var files = Prepare(2);
         Drain(Worker());
@@ -797,19 +800,21 @@ public sealed class StorageR6Tests : IDisposable
             compression.Compressed.Add(added);
             changes++;
         }
-        if (atTheEnd)
-        {
-            var closed = 0;
-            worker.Checkpoint = (point, _) =>
-            {
-                if (point == "closed" && ++closed == files.Count && added is null)
-                    Commit1();
-            };
-        }
-        else
+        if (when == "listed")
         {
             worker.Step();
             Commit1();
+        }
+        else
+        {
+            // "last-file": while the round's last file is closed; "round-end": after the round read the count as covered, just
+            // before the withdrawal is written (only the count read again with the write keeps the request then).
+            var closed = 0;
+            worker.Checkpoint = (point, _) =>
+            {
+                if (added is null && (when == "last-file" ? point == "closed" && ++closed == files.Count : point == "round-end"))
+                    Commit1();
+            };
         }
         Drain(worker);
 
