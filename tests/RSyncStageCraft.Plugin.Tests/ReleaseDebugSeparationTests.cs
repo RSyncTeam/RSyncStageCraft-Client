@@ -1820,6 +1820,29 @@ public sealed class ReleaseDebugSeparationTests
     }
 
     [Fact]
+    public void TheCompressionSettingIsReadFromItsAuthorityAndTheConfigurationIsOnlyItsMirror()
+    {
+        // Grouped revision C4 (r2 6.1 and 6.6): no operational path reads Configuration.CompressNewFiles; this build's one
+        // whole-configuration save writes it, from the authority's last-read value, and is the only caller of SavePluginConfig.
+        const string connection = "RSyncStageCraft.PluginConnection";
+        Assert.Empty(Plugin.ReferenceCallers(target => target.Type == "RSyncStageCraft.Configuration" && target.Name == "get_CompressNewFiles"));
+        Assert.Equal(new[] { new MethodName(connection, "SaveConfiguration") }, Plugin.ReferenceCallers(target =>
+            target.Type == "RSyncStageCraft.Configuration" && target.Name == "set_CompressNewFiles").Distinct().ToArray());
+        Assert.Equal(new[] { new MethodName(connection, "SaveConfiguration") }, Plugin.ReferenceCallers(target =>
+            target.Name == "SavePluginConfig").Distinct().ToArray());
+        // At load the authority is loaded before the folder step, which still comes before the store is prepared.
+        var load = Plugin.Sequence(new MethodName(connection, ".ctor")).ToList();
+        var loaded = load.FindIndex(call => call.Type == "RSyncStageCraft.StorageLocationRun" && call.Name == "LoadPreference");
+        var folders = load.FindIndex(call => call.Type == "RSyncStageCraft.StorageLocationRun" && call.Name == "ApplyFolderCompression");
+        Assert.True(loaded >= 0 && folders > loaded, $"{loaded} {folders}");
+        // Decompress commits Off first (r2 6.7).
+        var decompress = Plugin.Sequence(new MethodName(connection, "DecompressStoredFiles")).ToList();
+        var off = decompress.FindIndex(call => call.Name == "TurnOffForDecompression");
+        var request = decompress.FindIndex(call => call.Name == "RequestDecompression");
+        Assert.True(off >= 0 && request > off, $"{off} {request}");
+    }
+
+    [Fact]
     public void AnUnloadKeepsTheStorageHoldsUntilStoredFileWorkHasExited()
     {
         // r6 r2 (Codex's review): the slot, root hold and in-use hold are released only through the deferred release, after the

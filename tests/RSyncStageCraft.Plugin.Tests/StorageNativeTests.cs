@@ -305,6 +305,10 @@ public sealed class StorageNativeTests : IDisposable
     [Fact]
     public void CompressNewFilesIsOffByDefaultAndForAnOlderSavedConfiguration()
     {
+        // Grouped revision C4 (a changed expectation, brief r2 6.5): the property's default is still false, but it is no longer
+        // the setting. It is only the best-effort mirror; the preference authority decides, and an older saved configuration
+        // without the property is a migration input of Unset, so a first use adopts On (compression on by default). The
+        // migration rows themselves are in StoragePreferenceTests.
         Assert.False(new Configuration().CompressNewFiles);
         const string older = """
             {
@@ -317,6 +321,12 @@ public sealed class StorageNativeTests : IDisposable
             new Newtonsoft.Json.JsonSerializerSettings { TypeNameHandling = Newtonsoft.Json.TypeNameHandling.Objects });
         Assert.False(loaded!.CompressNewFiles);
         Assert.Equal(1, loaded.Version);
+        var saved = Path.Combine(folder, "RSyncStageCraft.json");
+        File.WriteAllText(saved, older);
+        Assert.Equal(StorageMigrationInput.Unset, StoragePreferences.ReadConfiguration(saved));
+        File.WriteAllText(saved, Newtonsoft.Json.JsonConvert.SerializeObject(new Configuration { CompressNewFiles = true },
+            new Newtonsoft.Json.JsonSerializerSettings { TypeNameHandling = Newtonsoft.Json.TypeNameHandling.Objects }));
+        Assert.Equal(StorageMigrationInput.On, StoragePreferences.ReadConfiguration(saved));
     }
 
     private sealed class MemoryLease : IStorageMoveLease

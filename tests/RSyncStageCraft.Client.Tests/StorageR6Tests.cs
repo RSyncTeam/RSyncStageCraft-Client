@@ -330,6 +330,196 @@ public sealed class StorageR6Tests : IDisposable
         Assert.False(State().CheckRequested);
     }
 
+    // ---------- Grouped revision C4: the preference authority at the worker (addendum A1 and A2) ----------
+
+    private static readonly StoragePreferenceState UnreadablePreference =
+        StoragePreferenceState.Unavailable(StoragePreferences.UnreadableReason, StoragePreferenceRepair.Choose);
+
+    private static StoragePreferenceState Preference(bool on) =>
+        StoragePreferenceState.Of(new StoragePreferenceToken(new string('a', 32), 1, on ? StorageCompressionValue.On : StorageCompressionValue.Off),
+            StoragePreferenceOrigin.Explicit);
+
+    private static bool Transforms(string line) =>
+        line.StartsWith("set-", StringComparison.Ordinal) || line.StartsWith("open-write", StringComparison.Ordinal);
+
+    [Fact]
+    public void AnUnavailablePreferenceKeepsAPendingDecompressionAndItsEntriesAndChangesNothingUntilAChoice()
+    {
+        var files = Prepare(2);
+        Drain(Worker());
+        Assert.All(files, file => Assert.Contains(file, compression.Compressed));
+        StorageCompressionFolders.Apply(layout, false, compression, Locks(), isLocalFixed: _ => true, perLocation: true);
+        Assert.Null(StorageWork.SettingChanged(layout, Locks(), Commit(), on: false));
+        Assert.Null(StorageWork.RequestDecompression(layout, Locks(), Commit()));
+        var before = File.ReadAllBytes(layout.CompressionStatePath);
+        compression.Log.Clear();
+
+        var current = UnreadablePreference;
+        var worker = Worker(settingOn: () => false, preference: () => current);
+        Drain(worker);
+
+        // Zero transformation calls, no folder change, and the request (and its entries) kept exactly as recorded.
+        Assert.DoesNotContain(compression.Log, Transforms);
+        Assert.DoesNotContain(compression.Log, line => line.StartsWith("folder-", StringComparison.Ordinal));
+        Assert.All(files, file => Assert.Contains(file, compression.Compressed));
+        Assert.Equal(StorageWorkMode.Decompress, State().Wanted);
+        Assert.Equal(before, File.ReadAllBytes(layout.CompressionStatePath));
+        Assert.Equal("Stored-file work is paused: " + StoragePreferences.UnreadableReason + ".", worker.Progress);
+
+        // Resumption: once a valid choice of Off is read, the next admission follows it, and the kept request runs.
+        current = Preference(on: false);
+        Drain(worker);
+        Assert.All(files, file => Assert.DoesNotContain(file, compression.Compressed));
+        Assert.Equal(StorageWorkMode.None, State().Wanted);
+    }
+
+    [Fact]
+    public void AnUnavailablePreferenceAdmitsNoNewFileWhileTheFileInProgressFinishesAndRecordsOnce()
+    {
+        var files = Prepare(3);
+        var current = Preference(on: true);
+        var worker = Worker(preference: () => current);
+        // The preference becomes unreadable while the first file's change runs: that file finishes at its safe boundary.
+        worker.Checkpoint = (point, _) =>
+        {
+            if (point == "set")
+                current = UnreadablePreference;
+        };
+        Drain(worker);
+
+        Assert.Single(compression.Log, line => line.StartsWith("set-on ", StringComparison.Ordinal));
+        var changed = compression.Log.Single(line => line.StartsWith("set-on ", StringComparison.Ordinal))["set-on ".Length..];
+        Assert.Contains(changed, compression.Compressed);
+        Assert.DoesNotContain(State().Entries, entry => entry.Open || entry.NeedsHash);
+        // Only the file in progress was changed; no later file was admitted.
+        Assert.True(files.Count(compression.Compressed.Contains) <= 1);
+    }
+
+    [Fact]
+    public void AnOpenEntryThatNeedsATransformationStaysOpenWhilePausedAndItsInterruptCountDoesNotRise()
+    {
+        var files = Prepare(1);
+        var target = Path.GetFileName(files[0]);
+        var crashing = Worker();
+        crashing.Checkpoint = (point, hash) =>
+        {
+            if (point == "set" && hash == target)
+                throw new Crash();
+        };
+        Assert.Throws<Crash>(() => Drain(crashing));
+        Assert.True(State().Entry(target)!.Open);
+        Assert.Equal(0, State().Entry(target)!.Interrupted);
+        compression.Log.Clear();
+
+        Drain(Worker(preference: () => UnreadablePreference));
+
+        var entry = State().Entry(target)!;
+        Assert.True(entry.Open);
+        Assert.Equal(0, entry.Interrupted);
+        Assert.DoesNotContain(compression.Log, line => line.EndsWith(" " + files[0], StringComparison.Ordinal));
+
+        // Available again: recovery runs, counting the one interrupted attempt, and the file completes.
+        Drain(Worker(preference: () => Preference(on: true)));
+        Assert.Null(State().Entry(target));
+        Assert.Contains(files[0], compression.Compressed);
+    }
+
+    [Fact]
+    public void CheckStoredFilesStillHashesAndRecordsWhileThePreferenceIsUnavailable()
+    {
+        Prepare(1);
+        Drain(Worker());
+        Assert.Null(StorageWork.RequestCheck(layout, Locks(), Commit()));
+        compression.Log.Clear();
+        var worker = Worker(preference: () => UnreadablePreference);
+        var checkedFiles = 0;
+        worker.Checkpoint = (point, _) =>
+        {
+            if (point == "checked")
+                checkedFiles++;
+        };
+        Drain(worker);
+        Assert.True(checkedFiles > 0);
+        Assert.False(State().CheckRequested);
+        Assert.NotNull(State().LastCheck);
+        Assert.DoesNotContain(compression.Log, Transforms);
+    }
+
+    [Fact]
+    public void ADelayedOnAfterANewerOffIsSupersededAtBothStepsAndTheWorkerStartsNoFile()
+    {
+        var files = Prepare(1);
+        // Prepare turned compression on through the old path; B's Off below is the newest choice either way.
+        var locks = Locks();
+        var a = StoragePreferences.Choose(layout, locks, on: true);
+        Assert.Equal(StoragePreferenceCommitKind.Committed, a.Kind);
+        var tokenA = a.State!.Token!.Value;
+        var b = StoragePreferences.Choose(layout, locks, on: false);
+        Assert.Equal(StoragePreferenceCommitKind.Committed, b.Kind);
+        var tokenB = b.State!.Token!.Value;
+        Assert.Equal(tokenA.AuthorityId, tokenB.AuthorityId);
+        Assert.Equal(tokenA.Revision + 1, tokenB.Revision);
+        // B applies its Off.
+        Assert.Empty(StorageCompressionFolders.Apply(layout, false, compression, locks, isLocalFixed: _ => true, perLocation: true,
+            stillCurrent: () => StoragePreferences.IsCurrent(layout, tokenB)).Where(note => note == StorageCompressionFolders.SupersededNote));
+        Assert.Null(StorageWork.SettingChanged(layout, locks, Commit(), on: false, () => StoragePreferences.IsCurrent(layout, tokenB)));
+        compression.Log.Clear();
+
+        // A resumes: each step re-checks A's token under the lock and changes nothing.
+        var notes = StorageCompressionFolders.Apply(layout, true, compression, locks, isLocalFixed: _ => true, perLocation: true,
+            stillCurrent: () => StoragePreferences.IsCurrent(layout, tokenA));
+        Assert.Equal(StoragePreferenceStep.Superseded, StorageCompressionFolders.Outcome(notes));
+        Assert.DoesNotContain(compression.Log, line => line.StartsWith("folder-on", StringComparison.Ordinal));
+        Assert.Equal(StorageWork.Superseded,
+            StorageWork.SettingChanged(layout, locks, Commit(), on: true, () => StoragePreferences.IsCurrent(layout, tokenA)));
+        Assert.NotEqual(StorageWorkMode.Compress, State().Wanted);
+
+        // A's worker reads the authority (Off) at its next step and starts no file.
+        var cache = new StoragePreferenceCache(layout, null);
+        Drain(Worker(preference: cache.Refresh));
+        Assert.DoesNotContain(compression.Log, Transforms);
+        Assert.DoesNotContain(files[0], compression.Compressed);
+        Assert.Equal<StoragePreferenceToken?>(tokenB, cache.State.Token);
+    }
+
+    [Fact]
+    public void AStaleStateStepAfterItsFolderStepIsSupersededByANewerCommit()
+    {
+        Prepare(1);
+        var locks = Locks();
+        var tokenA = StoragePreferences.Choose(layout, locks, on: true).State!.Token!.Value;
+        var folders = StorageCompressionFolders.Apply(layout, true, compression, locks, isLocalFixed: _ => true, perLocation: true,
+            stillCurrent: () => StoragePreferences.IsCurrent(layout, tokenA));
+        Assert.Equal(StoragePreferenceStep.Applied, StorageCompressionFolders.Outcome(folders));
+        // While A's state step waits, B commits Off and applies it.
+        var tokenB = StoragePreferences.Choose(layout, locks, on: false).State!.Token!.Value;
+        Assert.Null(StorageWork.SettingChanged(layout, locks, Commit(), on: false, () => StoragePreferences.IsCurrent(layout, tokenB)));
+        var before = File.ReadAllBytes(layout.CompressionStatePath);
+
+        Assert.Equal(StorageWork.Superseded,
+            StorageWork.SettingChanged(layout, locks, Commit(), on: true, () => StoragePreferences.IsCurrent(layout, tokenA)));
+        Assert.Equal(before, File.ReadAllBytes(layout.CompressionStatePath));
+        Assert.Equal(StorageWorkMode.None, State().Wanted);
+        // A matching token is Current; the stale one is not.
+        Assert.True(StoragePreferences.IsCurrent(layout, tokenB));
+        Assert.False(StoragePreferences.IsCurrent(layout, tokenA));
+    }
+
+    [Fact]
+    public void AMigratedOnNeverConfirmsTheExistingFilesWhileAnExplicitOnDoes()
+    {
+        Prepare(1);
+        // An S2 r3 state as before this build's own choice: nothing confirmed yet.
+        Assert.Null(StorageCompressionStates.Change(layout, Locks(), record => record with { ExistingFilesConfirmed = false }, out _));
+        Assert.Null(StorageWork.SettingChanged(layout, Locks(), Commit(), on: true, confirms: false));
+        Assert.Equal(StorageReadStatus.Read, StorageCompressionStates.Read(layout, out var migrated));
+        Assert.False(migrated!.ExistingFilesConfirmed);
+        Assert.Equal(StorageWorkMode.Compress, State().Wanted);
+        Assert.Null(StorageWork.SettingChanged(layout, Locks(), Commit(), on: true));
+        Assert.Equal(StorageReadStatus.Read, StorageCompressionStates.Read(layout, out var chosen));
+        Assert.True(chosen!.ExistingFilesConfirmed);
+    }
+
     // ---------- 4.1 and 4.3: the worker ----------
 
     [Fact]
@@ -1359,7 +1549,7 @@ public sealed class StorageR6Tests : IDisposable
     }
 
     private StorageBackgroundWorker Worker(Func<bool>? settingOn = null, Func<string, bool>? isHeld = null, Func<string, long?>? freeBytes = null,
-        StorageCommitRecord? commit = null, Func<long>? changes = null, Func<long>? clock = null) =>
+        StorageCommitRecord? commit = null, Func<long>? changes = null, Func<long>? clock = null, Func<StoragePreferenceState>? preference = null) =>
         new(new StorageWorkerContext(layout, commit ?? Commit(), Locks(), slots, slots.TryTakeSlot()!, compression, lease, GameA, "hv6-shared")
         {
             SettingOn = settingOn ?? (() => true),
@@ -1371,6 +1561,7 @@ public sealed class StorageR6Tests : IDisposable
             Delay = (_, _) => Task.CompletedTask,
             Changes = changes,
             MonotonicMilliseconds = clock ?? (() => 0),
+            Preference = preference,
         });
 
     /// <summary>Steps the worker until it has had enough turns for every file, as idle moments would give it.</summary>
