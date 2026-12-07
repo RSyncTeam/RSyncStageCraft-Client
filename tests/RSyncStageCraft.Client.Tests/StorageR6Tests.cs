@@ -209,6 +209,127 @@ public sealed class StorageR6Tests : IDisposable
         Assert.All(files, file => Assert.Contains(file, compression.Compressed));
     }
 
+    // ---------- Grouped revision C3: no idle rescans ----------
+
+    private int Opens() => compression.Log.Count(line => line.StartsWith("open-", StringComparison.Ordinal));
+
+    /// <summary>A new cache file in the same (RSC's) shard folder as <paramref name="beside"/>.</summary>
+    private string SeedBeside(string beside) =>
+        SeedFileIn(StorageCompressionFolders.ShardPrefix + Path.GetFileName(Path.GetDirectoryName(beside)!)[StorageCompressionFolders.ShardPrefix.Length..],
+            userFolder: false);
+
+    [Fact]
+    public void AfterACleanRoundTheWorkerListsAndOpensNothingUntilSomethingChanges()
+    {
+        var files = Prepare(2);
+        long changes = 0;
+        var worker = Worker(changes: () => changes);
+        Drain(worker);
+        Assert.All(files, file => Assert.Contains(file, compression.Compressed));
+        compression.Log.Clear();
+        // Many idle polls: no listing round, so no file is opened.
+        Drain(worker);
+        Assert.Equal(0, Opens());
+
+        // One commit: exactly one round, which includes the new file; then idle again.
+        var added = SeedBeside(files[0]);
+        changes++;
+        Drain(worker);
+        Assert.Contains(added, compression.Compressed);
+        var afterOne = Opens();
+        Assert.True(afterOne > 0);
+        Drain(worker);
+        Assert.Equal(afterOne, Opens());
+    }
+
+    [Fact]
+    public void AChangeDuringARoundIsNotMarkedCoveredAndCausesOneMoreRound()
+    {
+        var files = Prepare(2);
+        long changes = 0;
+        var worker = Worker(changes: () => changes);
+        // The round lists its files at its first step; a commit lands while it runs.
+        worker.Step();
+        var added = SeedBeside(files[0]);
+        changes++;
+        Drain(worker);
+        // The round that was running did not cover the new file; the next round did.
+        Assert.Contains(added, compression.Compressed);
+        compression.Log.Clear();
+        Drain(worker);
+        Assert.Equal(0, Opens());
+    }
+
+    [Fact]
+    public void SeveralCommitsMakeOneRoundAndAWorkerWithoutASignalBehavesAsBefore()
+    {
+        var files = Prepare(1);
+        long changes = 0;
+        var worker = Worker(changes: () => changes);
+        Drain(worker);
+        var first = SeedBeside(files[0]);
+        var second = SeedBeside(files[0]);
+        changes += 2;
+        compression.Log.Clear();
+        Drain(worker);
+        Assert.Contains(first, compression.Compressed);
+        Assert.Contains(second, compression.Compressed);
+        // Each file is probed once by the one round that covered both commits (plus its own compression).
+        Assert.Equal(1, compression.Log.Count(line => line == "open-read " + files[0]));
+
+        // No change signal (an older composition): every idle step may start a round, as before C3.
+        compression.Log.Clear();
+        Drain(Worker());
+        Assert.True(Opens() > 0);
+    }
+
+    [Fact]
+    public void TheSafetyRoundRunsOnMonotonicTimeAndCheapPollsDoNotPostponeIt()
+    {
+        var files = Prepare(1);
+        long now = 0;
+        var worker = Worker(changes: () => 0, clock: () => now);
+        Drain(worker);
+        compression.Log.Clear();
+        // Polls before the deadline never move it.
+        for (var minute = 1; minute < 30; minute++)
+        {
+            now = minute * 60_000L;
+            Drain(worker);
+        }
+        Assert.Equal(0, Opens());
+        now = (long)StorageBackgroundWorker.SafetyRound.TotalMilliseconds;
+        Drain(worker);
+        Assert.True(Opens() > 0);
+        Assert.Contains(files[0], compression.Compressed);
+    }
+
+    [Fact]
+    public void TurningTheSettingOffAndOnAgainRunsARoundAndACheckStillRunsWhileClean()
+    {
+        var files = Prepare(1);
+        var on = true;
+        var worker = Worker(settingOn: () => on, changes: () => 0);
+        Drain(worker);
+        on = false;
+        Drain(worker);
+        compression.Log.Clear();
+        on = true;
+        Drain(worker);
+        Assert.True(Opens() > 0);
+        // A Check request runs although nothing changed.
+        var checkedFiles = 0;
+        worker.Checkpoint = (point, _) =>
+        {
+            if (point == "checked")
+                checkedFiles++;
+        };
+        Assert.Null(StorageWork.RequestCheck(layout, Locks(), Commit()));
+        Drain(worker);
+        Assert.True(checkedFiles > 0);
+        Assert.False(State().CheckRequested);
+    }
+
     // ---------- 4.1 and 4.3: the worker ----------
 
     [Fact]
@@ -1238,7 +1359,7 @@ public sealed class StorageR6Tests : IDisposable
     }
 
     private StorageBackgroundWorker Worker(Func<bool>? settingOn = null, Func<string, bool>? isHeld = null, Func<string, long?>? freeBytes = null,
-        StorageCommitRecord? commit = null) =>
+        StorageCommitRecord? commit = null, Func<long>? changes = null, Func<long>? clock = null) =>
         new(new StorageWorkerContext(layout, commit ?? Commit(), Locks(), slots, slots.TryTakeSlot()!, compression, lease, GameA, "hv6-shared")
         {
             SettingOn = settingOn ?? (() => true),
@@ -1248,6 +1369,8 @@ public sealed class StorageR6Tests : IDisposable
             Gate = new StorageActivityGate(),
             UtcNow = () => DateTime.UtcNow,
             Delay = (_, _) => Task.CompletedTask,
+            Changes = changes,
+            MonotonicMilliseconds = clock ?? (() => 0),
         });
 
     /// <summary>Steps the worker until it has had enough turns for every file, as idle moments would give it.</summary>
