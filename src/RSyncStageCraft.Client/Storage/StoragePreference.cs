@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
 namespace RSyncStageCraft.Core.Storage;
@@ -79,8 +80,12 @@ public sealed record StorageCompressionPreferenceRecord(string Format, string Va
 /// authority's publication history. S2's compression state record is not
 /// changed (older builds read it with unknown members refused).
 /// </summary>
-public sealed record StorageCompressionPreferenceReceipt(string Format, string AuthorityId, string State, string Origin, string? TemporaryName,
-    string? PreservedName)
+/// <remarks>
+/// Review fix: the two names may be null but never absent (the writer always
+/// writes both), so a receipt missing either key is unreadable.
+/// </remarks>
+public sealed record StorageCompressionPreferenceReceipt(string Format, string AuthorityId, string State, string Origin,
+    [property: JsonRequired] string? TemporaryName, [property: JsonRequired] string? PreservedName)
 {
     public const string CurrentFormat = "rsc-compression-preference-receipt-1";
     public const string Publishing = "Publishing";

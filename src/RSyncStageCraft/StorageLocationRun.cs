@@ -840,7 +840,10 @@ internal sealed class StorageLocationRun
                     return false;
                 // Superseded: the newer choice's own lines stand; nothing is reported as applied.
                 if (folders == StoragePreferenceStep.Superseded)
+                {
+                    EndSuperseded();
                     return true;
+                }
                 foldersApplied = true;
             }
             if (!stateDone)
@@ -875,6 +878,8 @@ internal sealed class StorageLocationRun
                 stateDone = recorded != StorageCompressionStates.Busy;
                 if (stateDone && recorded != StorageWork.Superseded)
                     Report(recorded, done);
+                else if (recorded == StorageWork.Superseded)
+                    EndSuperseded();
             }
             return stateDone;
         }, superseded, () => StorageActivityGate.Shared.ForegroundActive, () =>
@@ -987,6 +992,21 @@ internal sealed class StorageLocationRun
     internal StoragePreferenceState PreferenceView => preferenceView.Get(PreferenceCache.Refresh);
 
     private const string Saving = "Compression setting: saving…";
+
+    /// <summary>
+    /// C4 review fix: a superseded application ends without a status of
+    /// success, and its own waiting line ("saved; applying…", a lock or switch
+    /// wait) is removed so it does not stand beside the newer choice (made
+    /// here or by another game process). Any other line is kept.
+    /// </summary>
+    private void EndSuperseded()
+    {
+        lock (gate)
+        {
+            if (workMessage is Applying or LockWait or SwitchWait or RecordsUnreachable)
+                workMessage = null;
+        }
+    }
 
     private const string Applying = "Compression setting: saved; applying…";
 

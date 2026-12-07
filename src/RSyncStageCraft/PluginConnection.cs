@@ -197,6 +197,8 @@ internal sealed class PluginConnection
         // settings; a Ready load composes its first session now, and a switch composes later ones in the running load.
         Storage.UseTransfer(cache => new AppearanceTransferClient(CurrentSettings, cache));
         StorageSession? session = null;
+        // C4 review fix: the compatibility mirror is written after every committed choice, also in a load that is not Ready.
+        Storage.PreferenceSaved = SaveConfiguration;
         if (storage.Kind == StorageStartupKind.Ready)
         {
             session = Storage.ComposeAtLoad(out var sessionRefusal);
@@ -209,7 +211,6 @@ internal sealed class PluginConnection
                 // so a fresh install's first saves are compressed at this load.
                 // Grouped revision C4: the value comes from the preference authority, loaded first (the saved configuration is
                 // read only as the one-time migration input); an unavailable preference applies nothing.
-                Storage.PreferenceSaved = SaveConfiguration;
                 var preference = Storage.LoadPreference(ConfigurationFile(pluginInterface));
                 if (preference.Token is { } loaded)
                 {
