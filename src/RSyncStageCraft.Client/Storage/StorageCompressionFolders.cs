@@ -72,6 +72,13 @@ public static class StorageCompressionFolders
     /// <summary>The note when another load or game process holds the record lock (r6: the running process retries on it).</summary>
     public const string LockBusyNote = "Folder compression was not applied at this load: storage compression is in use by another load or game process.";
 
+    /// <summary>
+    /// Grouped revision C4 (addendum A2): the note when the preference
+    /// authority no longer reads the application's token. Nothing was changed;
+    /// it is never shown as applied.
+    /// </summary>
+    public const string SupersededNote = "Folder compression was not changed: a newer compression choice was saved.";
+
     /// <summary>The fixed folders, in the order they are set (after the shards): the parent of the shards last.</summary>
     private static readonly string[] SetOrder = [CacheTemporary, CatalogueBlobs, CacheBlobs];
 
@@ -79,9 +86,14 @@ public static class StorageCompressionFolders
     /// Applies the setting to the active layout's folders. Returns the notes
     /// for Settings, Storage (relative names, never paths).
     /// <paramref name="writer"/> is a test seam (it must read back).
+    /// C4: <paramref name="stillCurrent"/>, when given, is called once after
+    /// the record lock is taken and before anything is changed (it reads the
+    /// preference authority without the lock, which is never taken twice);
+    /// false ends the application with <see cref="SupersededNote"/>.
     /// </summary>
     public static IReadOnlyList<string> Apply(StorageLayout layout, bool settingOn, IFileCompression? compression, IStorageLocks locks,
-        Func<StorageLayout, StorageCompressionFolderRecord, bool>? writer = null, Func<string, bool>? isLocalFixed = null, bool perLocation = false)
+        Func<StorageLayout, StorageCompressionFolderRecord, bool>? writer = null, Func<string, bool>? isLocalFixed = null, bool perLocation = false,
+        Func<bool>? stillCurrent = null)
     {
         ArgumentNullException.ThrowIfNull(layout);
         ArgumentNullException.ThrowIfNull(locks);
@@ -99,6 +111,11 @@ public static class StorageCompressionFolders
         if (hold is null)
         {
             notes.Add(LockBusyNote);
+            return notes;
+        }
+        if (stillCurrent is not null && !stillCurrent())
+        {
+            notes.Add(SupersededNote);
             return notes;
         }
         if (StorageFiles.Read(layout.CommitPath, out StorageCommitRecord? commit) != StorageReadStatus.Read)
@@ -169,6 +186,15 @@ public static class StorageCompressionFolders
         {
             run.Disable(existing!);
         }
+    }
+
+    /// <summary>C4 (addendum A2): how an <see cref="Apply"/> carrying a token ended: Applied, Superseded or Busy.</summary>
+    public static StoragePreferenceStep Outcome(IReadOnlyList<string> notes)
+    {
+        ArgumentNullException.ThrowIfNull(notes);
+        return notes.Contains(LockBusyNote) ? StoragePreferenceStep.Busy
+            : notes.Contains(SupersededNote) ? StoragePreferenceStep.Superseded
+            : StoragePreferenceStep.Applied;
     }
 
     /// <summary>The record, if it can be read and every entry is one of the fixed names; otherwise Unreadable.</summary>

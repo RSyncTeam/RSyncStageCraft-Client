@@ -16,8 +16,17 @@ public sealed record StorageWorkerContext(
     HumanCatalogueProcess Process,
     string SharedHoldFolder)
 {
-    /// <summary>The "Compress RSC files" setting as it is now.</summary>
+    /// <summary>The "Compress RSC files" setting as it is now (read only when <see cref="Preference"/> is not given).</summary>
     public Func<bool> SettingOn { get; init; } = () => false;
+
+    /// <summary>
+    /// Grouped revision C4 (addendum A1): the preference authority as it is
+    /// now, read before each file and at each poll. While it is unavailable no
+    /// new file transformation is admitted, compression or decompression; a
+    /// recorded Decompress request and its entries are kept as they are. Null
+    /// (tests of earlier rows): <see cref="SettingOn"/> decides, as before.
+    /// </summary>
+    public Func<StoragePreferenceState>? Preference { get; init; }
 
     /// <summary>Free bytes on the volume holding a folder; null when unknown.</summary>
     public Func<string, long?> FreeBytes { get; init; } = _ => null;
@@ -184,7 +193,22 @@ public sealed class StorageBackgroundWorker
             return BlockedPoll;
         }
         var location = record.LocationOrNew(commit.CatalogueId, commit.Root);
-        var wanted = Wanted(record, location);
+        // C4 (addendum A1): admission reads the preference first, before Wanted, so a recorded Decompress does not run while it is
+        // unavailable. Only read-only work goes on: an explicit check. Nothing is cancelled (row 15 does not run), no entry is
+        // begun (so no interrupt count rises), and an open entry stays open until the preference is available again.
+        var preference = context.Preference?.Invoke();
+        if (preference is { Available: false })
+        {
+            if (location.CheckRequested)
+                return CheckStep(location);
+            if (location.Stop is not null)
+                return Stopped(location);
+            round = null;
+            clean = null;
+            progress = "Stored-file work is paused: " + preference.Reason + ".";
+            return IdlePoll;
+        }
+        var wanted = Wanted(record, location, preference);
         // Row 15 and the start of 16a: entries whose operation is no longer requested and that need no hash are cancelled without one.
         if (location.Entries.FirstOrDefault(entry => !entry.Open && !entry.NeedsHash && entry.Operation != StorageFileOperation.None &&
                 entry.Operation != wanted) is { } stale)
@@ -242,9 +266,9 @@ public sealed class StorageBackgroundWorker
     /// compression while "Compress RSC files" is on and D-A's one-time
     /// confirmation stands.
     /// </summary>
-    private StorageFileOperation Wanted(StorageCompressionStateRecord record, StorageLocationState location) =>
+    private StorageFileOperation Wanted(StorageCompressionStateRecord record, StorageLocationState location, StoragePreferenceState? preference) =>
         location.Wanted == StorageWorkMode.Decompress ? StorageFileOperation.Decompress
-        : context.SettingOn() && record.ExistingFilesConfirmed ? StorageFileOperation.Compress
+        : (preference?.On ?? context.SettingOn()) && record.ExistingFilesConfirmed ? StorageFileOperation.Compress
         : StorageFileOperation.None;
 
     /// <summary>Why no work may run at all now; null when it may.</summary>

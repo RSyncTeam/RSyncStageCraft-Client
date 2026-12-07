@@ -133,6 +133,9 @@ internal static class StorageFiles
         return true;
     }
 
+    /// <summary>Grouped revision C4: <paramref name="value"/> as <see cref="Write{T}"/> would write it (the same options).</summary>
+    internal static byte[] Bytes<T>(T value) => JsonSerializer.SerializeToUtf8Bytes(value, Options);
+
     /// <summary>r6 r3: the size of <paramref name="value"/> as <see cref="Write{T}"/> would write it.</summary>
     internal static int SerializedBytes<T>(T value) => JsonSerializer.SerializeToUtf8Bytes(value, Options).Length;
 

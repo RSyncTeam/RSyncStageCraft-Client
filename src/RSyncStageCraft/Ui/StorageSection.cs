@@ -80,7 +80,8 @@ internal sealed class StorageSection
         "Compression saves disk space only: the limits above still count each file's full size. \"Compress RSC files\" applies at once, " +
         "with no reload: new files are compressed from then on, and existing files in RSC's own folders are compressed in the background, " +
         "one at a time, while appearances are not in use. Turning it off stops compressing new files; nothing is decompressed " +
-        "automatically. Each changed file is checked against its hash; a mismatch stops the work and keeps the file as found.";
+        "automatically. Each changed file is checked against its hash; a mismatch stops the work and keeps the file as found. " +
+        "It is on by default when nothing was saved before; a choice saved by an earlier build is kept.";
     internal const string DecompressScope =
         "Decompresses every saved-look and download file in the folders RSC compressed at this data root. It cannot tell a file RSC " +
         "compressed from one you compressed yourself in the same folders, so it decompresses both. Files in folders you compressed " +
@@ -745,17 +746,26 @@ internal sealed class StorageSection
     {
         var storage = connection.Storage;
         ImGui.TextUnformatted(CompressionTitle);
-        var compressNew = connection.Configuration.CompressNewFiles;
-        if (ImGui.Checkbox("Compress RSC files##storage-compress-new", ref compressNew))
+        // Grouped revision C4: the checkbox shows the preference authority's value, or the owner's choice while it is not saved
+        // yet; the configuration's copy is never read here. Saving, applying and waiting are the status lines' own.
+        var preference = storage.PreferenceView;
+        var pending = storage.PreferenceCache.Pending;
+        var compressNew = pending ?? preference.On;
+        if (pending is null && preference.Repair == StoragePreferenceRepair.ByHand)
+        {
+            // Implementation note 3: choosing On or Off cannot repair a link or a folder, so no checkbox is offered for it.
+            ImGui.TextDisabled("Compress RSC files: unavailable");
+        }
+        else if (ImGui.Checkbox("Compress RSC files##storage-compress-new", ref compressNew))
         {
             connection.SetCompressNewFiles(compressNew);
-            compressionMessage = compressNew
-                ? "Saved: new files are compressed from now on, and existing files in RSC's folders when RSC is idle."
-                : "Saved: new files are no longer compressed. Nothing was decompressed.";
+            compressionMessage = null;
         }
         // Owner request (2026-11-26): the explanation is a word-wrapped tooltip on a small info marker.
         HumanLookControls.Info(CompressionNote);
-        if (storage.NeedsUpgradeConfirmation(connection.Configuration.CompressNewFiles))
+        if (StoragePreferenceCache.Line(preference, pending, storage.PreferenceCache.Waiting) is { } preferenceLine)
+            ImGui.TextColored(Waiting, preferenceLine);
+        if (storage.NeedsUpgradeConfirmation())
         {
             ImGui.TextColored(Waiting, UpgradeNotice);
             if (ImGui.Button("Compress existing files"))

@@ -81,15 +81,35 @@ public static class StorageWork
     public static string? StopDecompression(StorageLayout layout, IStorageLocks locks, StorageCommitRecord commit) =>
         ChangeLocation(layout, locks, commit, location => location.Wanted == StorageWorkMode.Decompress ? location with { Wanted = StorageWorkMode.None } : null, null);
 
-    /// <summary>"Compress RSC files" turned on or off: recorded for display; the worker reads the setting itself.</summary>
-    public static string? SettingChanged(StorageLayout layout, IStorageLocks locks, StorageCommitRecord commit, bool on) =>
-        StorageCompressionStates.Change(layout, locks, record =>
+    /// <summary>C4 (addendum A2): the refusal when the preference authority no longer reads the application's token; nothing was changed.</summary>
+    public const string Superseded = "a newer compression choice was saved; this one was not applied";
+
+    /// <summary>
+    /// "Compress RSC files" turned on or off: recorded for display; the worker reads the setting itself.
+    /// C4: <paramref name="stillCurrent"/>, when given, is called under the
+    /// record lock before anything is changed; false changes nothing and
+    /// returns <see cref="Superseded"/>. <paramref name="confirms"/> false (a
+    /// migrated On, addendum A3) never sets <c>ExistingFilesConfirmed</c>, so
+    /// the legacy notice still asks.
+    /// </summary>
+    public static string? SettingChanged(StorageLayout layout, IStorageLocks locks, StorageCommitRecord commit, bool on, Func<bool>? stillCurrent = null,
+        bool confirms = true)
+    {
+        var superseded = false;
+        var failure = StorageCompressionStates.Change(layout, locks, record =>
         {
+            if (stillCurrent is not null && !stillCurrent())
+            {
+                superseded = true;
+                return null;
+            }
             var location = record.LocationOrNew(commit.CatalogueId, commit.Root);
             // Turning compression on stops a decompression first, so the two never run against each other; this build's own choice confirms D-A.
             var wanted = on ? StorageWorkMode.Compress : location.Wanted == StorageWorkMode.Compress ? StorageWorkMode.None : location.Wanted;
-            return record.With(location with { Wanted = wanted }) with { ExistingFilesConfirmed = record.ExistingFilesConfirmed || on };
+            return record.With(location with { Wanted = wanted }) with { ExistingFilesConfirmed = record.ExistingFilesConfirmed || on && confirms };
         }, out _);
+        return failure ?? (superseded ? Superseded : null);
+    }
 
     /// <summary>"Check stored files": re-hashed when idle. A hash STOP is cleared by a check that finds every file matching.</summary>
     public static string? RequestCheck(StorageLayout layout, IStorageLocks locks, StorageCommitRecord commit) =>

@@ -207,7 +207,15 @@ internal sealed class PluginConnection
                 // S2: the folder attribute, after the cache's constructor created its folders and before any RSC write.
                 // r1: with the setting on, this also creates the saved-look store's blobs folder before the store is made,
                 // so a fresh install's first saves are compressed at this load.
-                Storage.ApplyFolderCompression(Configuration.CompressNewFiles);
+                // Grouped revision C4: the value comes from the preference authority, loaded first (the saved configuration is
+                // read only as the one-time migration input); an unavailable preference applies nothing.
+                Storage.PreferenceSaved = SaveConfiguration;
+                var preference = Storage.LoadPreference(ConfigurationFile(pluginInterface));
+                if (preference.Token is { } loaded)
+                {
+                    var folders = Storage.ApplyFolderCompression(preference.On, stillCurrent: () => Storage.PreferenceCache.IsCurrent(loaded));
+                    Storage.ApplyAfterLoad(preference, folders);
+                }
                 // Then, on a managed root, the store is made and its own leftover temporary names removed (as before r6).
                 Storage.PrepareStoreAtLoad(session);
             }
@@ -276,7 +284,7 @@ internal sealed class PluginConnection
             }
             // r6 (design section 4.3): the background worker starts once the cache, the store and the runner are composed (live data
             // root: for the current session, and for each later session at its switch).
-            Storage.StartBackground(() => Configuration.CompressNewFiles);
+            Storage.StartBackground(() => Storage.PreferenceCache.State.On);
         }
         framework.Update += OnFrameworkUpdate;
         location.Changed += OnLocationChanged;
@@ -389,7 +397,7 @@ internal sealed class PluginConnection
                 accessKey = newAccessKey.Trim();
                 stored = keyStore.Save(accessKey);
             }
-            pluginInterface.SavePluginConfig(Configuration);
+            SaveConfiguration();
         }
         Service.Wake();
         return stored;
@@ -412,15 +420,40 @@ internal sealed class PluginConnection
         return deleted;
     }
 
-    /// <summary>r6 (design section 4.2): "Compress RSC files", saved now and applied to the folders at once, with no reload.</summary>
-    internal void SetCompressNewFiles(bool on)
+    /// <summary>
+    /// r6 (design section 4.2): "Compress RSC files", saved now and applied to the folders at once, with no reload.
+    /// Grouped revision C4: saved to the preference authority (the configuration's copy is written after the commit).
+    /// </summary>
+    internal void SetCompressNewFiles(bool on) => Storage.ApplyCompressionNow(on);
+
+    /// <summary>
+    /// C4 (r2 6.6): this build's one whole-configuration save (the server
+    /// settings, Connect, and the compression mirror). The mirror is set from
+    /// the preference authority's last-read value first, so this build never
+    /// writes a copy that contradicts it. Best effort: another process or an
+    /// older build can still save its own whole configuration.
+    /// </summary>
+    private void SaveConfiguration()
     {
         lock (gate)
         {
-            Configuration.CompressNewFiles = on;
+            if (Storage?.PreferenceCache.State.Token?.Value is StorageCompressionValue.On or StorageCompressionValue.Off)
+                Configuration.CompressNewFiles = Storage.PreferenceCache.State.On;
             pluginInterface.SavePluginConfig(Configuration);
         }
-        Storage.ApplyCompressionNow(on);
+    }
+
+    /// <summary>C4 (r2 6.5): the saved Dalamud configuration file, read once as the migration input; null when it cannot be named.</summary>
+    private static string? ConfigurationFile(IDalamudPluginInterface pluginInterface)
+    {
+        try
+        {
+            return pluginInterface.ConfigFile.FullName;
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            return null;
+        }
     }
 
     /// <summary>
@@ -449,8 +482,9 @@ internal sealed class PluginConnection
     /// </summary>
     internal string? DecompressStoredFiles()
     {
-        if (Configuration.CompressNewFiles)
-            SetCompressNewFiles(false);
+        // Grouped revision C4 (r2 6.7): Off is committed first as an explicit choice; nothing is requested while it cannot be.
+        if (Storage.TurnOffForDecompression() is { } refusal)
+            return refusal;
         return Storage.RequestDecompression();
     }
 
@@ -493,7 +527,7 @@ internal sealed class PluginConnection
         lock (gate)
         {
             Configuration.ConnectEnabled = enabled;
-            pluginInterface.SavePluginConfig(Configuration);
+            SaveConfiguration();
         }
         if (enabled)
             Service.Reconnect();
