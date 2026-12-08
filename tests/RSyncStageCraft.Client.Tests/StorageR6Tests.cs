@@ -215,8 +215,7 @@ public sealed class StorageR6Tests : IDisposable
 
     /// <summary>A new cache file in the same (RSC's) shard folder as <paramref name="beside"/>.</summary>
     private string SeedBeside(string beside) =>
-        SeedFileIn(StorageCompressionFolders.ShardPrefix + Path.GetFileName(Path.GetDirectoryName(beside)!)[StorageCompressionFolders.ShardPrefix.Length..],
-            userFolder: false);
+        SeedFileIn(StorageCompressionFolders.ShardPrefix + Path.GetFileName(Path.GetDirectoryName(beside)!), userFolder: false);
 
     [Fact]
     public void AfterACleanRoundTheWorkerListsAndOpensNothingUntilSomethingChanges()
@@ -460,8 +459,8 @@ public sealed class StorageR6Tests : IDisposable
         Assert.Equal(tokenA.AuthorityId, tokenB.AuthorityId);
         Assert.Equal(tokenA.Revision + 1, tokenB.Revision);
         // B applies its Off.
-        Assert.Empty(StorageCompressionFolders.Apply(layout, false, compression, locks, isLocalFixed: _ => true, perLocation: true,
-            stillCurrent: () => StoragePreferences.IsCurrent(layout, tokenB)).Where(note => note == StorageCompressionFolders.SupersededNote));
+        Assert.DoesNotContain(StorageCompressionFolders.Apply(layout, false, compression, locks, isLocalFixed: _ => true, perLocation: true,
+            stillCurrent: () => StoragePreferences.IsCurrent(layout, tokenB)), note => note == StorageCompressionFolders.SupersededNote);
         Assert.Null(StorageWork.SettingChanged(layout, locks, Commit(), on: false, () => StoragePreferences.IsCurrent(layout, tokenB)));
         compression.Log.Clear();
 

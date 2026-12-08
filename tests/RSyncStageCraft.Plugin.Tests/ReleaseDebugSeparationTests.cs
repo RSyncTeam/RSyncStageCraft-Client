@@ -1635,7 +1635,7 @@ public sealed class ReleaseDebugSeparationTests
         Assert.All(writers, writer => Assert.True(writer.Type.StartsWith("RSyncStageCraft.Plugin", StringComparison.Ordinal) &&
             writer.Name.Contains("cctor", StringComparison.Ordinal), writer.ToString()));
         // The bootstrap line and the observation phases are routine; the run id is copied on demand from About.
-        Assert.True(Plugin.UserStrings.Contains("Copy diagnostic id##about-run-id"));
+        Assert.Contains("Copy diagnostic id##about-run-id", Plugin.UserStrings);
         // HV-5's diagnostics record keeps every line, and routine lines stay routine on the way to the game log.
         Assert.Contains(Plugin.CalledBy(caller => caller.Type == "RSyncStageCraft.HumanCatalogueRun" && caller.Name == ".ctor"),
             call => call.Type == "RSyncStageCraft.Core.Diagnostics.RscLog" && call.Name == "Wrap");
