@@ -1053,6 +1053,79 @@ public sealed class HumanCatalogueTests : IDisposable
         Assert.Equal(one.EntryId, store.FindEntry("RSC ONE", out _)!.EntryId);
     }
 
+    // ---------- Grouped r5: the log kind of a rename's or delete's result line ----------
+
+    [Fact]
+    public async Task ACleanDeleteIsRoutineAndItsLineIsUnchanged()
+    {
+        var (store, one, _) = await TwoLooksSharingFiles();
+
+        var result = await store.DeleteAsync(one.ShortId, "rsc one", CancellationToken.None);
+
+        Assert.Equal(new HumanCatalogueDeleteResult(true, null, 2, 2, 0), result);
+        Assert.Equal((HumanCatalogueManageCommand.Deleted("Rsc One", one.ShortId, result), HumanCatalogueManageLog.Routine),
+            HumanCatalogueManageCommand.DeleteOutcome(" Rsc One ", one.ShortId, result));
+    }
+
+    [WindowsFact]
+    public async Task ADeleteThatCouldNotRemoveOneOfItsStoredFilesIsAProblem()
+    {
+        var (store, one, two) = await TwoLooksSharingFiles();
+        var own = one.Blobs.Select(blob => blob.Hash).First(hash => two.Blobs.All(other => other.Hash != hash));
+        HumanCatalogueDeleteResult result;
+
+        // Held open without delete sharing, so Windows refuses to delete it; the look itself is still deleted.
+        using (new FileStream(BlobFile(own), FileMode.Open, FileAccess.Read, FileShare.Read))
+            result = await store.DeleteAsync(one.ShortId, "Rsc One", CancellationToken.None);
+
+        Assert.Equal(new HumanCatalogueDeleteResult(true, null, 1, 2, 1), result);
+        Assert.False(File.Exists(EntryFile(one)));
+        Assert.True(File.Exists(BlobFile(own)));
+        Assert.Equal((HumanCatalogueManageCommand.Deleted("Rsc One", one.ShortId, result), HumanCatalogueManageLog.Problem),
+            HumanCatalogueManageCommand.DeleteOutcome("Rsc One", one.ShortId, result));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void ADeleteThatLeftFilesItCouldNotRemoveIsAProblemOnAnySystem(int notRemoved)
+    {
+        var partial = new HumanCatalogueDeleteResult(true, null, 1, 0, notRemoved);
+
+        Assert.Equal((HumanCatalogueManageCommand.Deleted("Rsc One", "0123abcd", partial), HumanCatalogueManageLog.Problem),
+            HumanCatalogueManageCommand.DeleteOutcome("Rsc One", "0123abcd", partial));
+        Assert.Equal(HumanCatalogueManageLog.Routine,
+            HumanCatalogueManageCommand.DeleteOutcome("Rsc One", "0123abcd", partial with { NotRemoved = 0 }).Log);
+    }
+
+    [Fact]
+    public async Task ARefusedDeleteIsAProblemWithItsLineUnchanged()
+    {
+        var (store, _, two) = await TwoLooksSharingFiles();
+
+        var refused = await store.DeleteAsync(two.ShortId, "Rsc One", CancellationToken.None);
+
+        Assert.False(refused.Deleted);
+        Assert.Equal(("delete refused: no saved look has that name and id (it may have been renamed or deleted); nothing was removed.",
+            HumanCatalogueManageLog.Problem), HumanCatalogueManageCommand.DeleteOutcome("Rsc One", two.ShortId, refused));
+    }
+
+    [Fact]
+    public async Task ARenameThatWasMadeIsRoutineAndARefusedOneIsAProblem()
+    {
+        var (store, _, _) = await TwoLooksSharingFiles();
+
+        var made = await store.RenameAsync("rsc one", "  Rsc Prime ", CancellationToken.None);
+        var refused = await store.RenameAsync("Rsc Prime", "rsc two", CancellationToken.None);
+
+        Assert.True(made.Renamed);
+        Assert.Equal(("renamed saved look \"rsc one\" to \"Rsc Prime\" on this PC. Its published copy, My appearances and any placed actor are not changed.",
+            HumanCatalogueManageLog.Routine), HumanCatalogueManageCommand.RenameOutcome("rsc one", "  Rsc Prime ", made.Renamed, made.Refusal));
+        Assert.False(refused.Renamed);
+        Assert.Equal(("rename refused: that name is already used.", HumanCatalogueManageLog.Problem),
+            HumanCatalogueManageCommand.RenameOutcome("Rsc Prime", "rsc two", refused.Renamed, refused.Refusal));
+    }
+
     [Fact]
     public async Task ADeleteRemovesTheLookAndOnlyTheFilesNoOtherLookUsesAndLeavesEarlierOrphans()
     {
@@ -1309,5 +1382,15 @@ public sealed class HumanCatalogueTests : IDisposable
             x is not null && y is not null && x.RaceCode == y.RaceCode && x.Deformer == y.Deformer && x.Members.SequenceEqual(y.Members);
 
         public int GetHashCode(HumanCatalogueSkeleton? obj) => 0;
+    }
+}
+
+/// <summary>Runs only on Windows, where file sharing modes are enforced; reported as skipped elsewhere.</summary>
+file sealed class WindowsFactAttribute : FactAttribute
+{
+    public WindowsFactAttribute()
+    {
+        if (!OperatingSystem.IsWindows())
+            Skip = "Windows file sharing modes only; not run on this operating system.";
     }
 }

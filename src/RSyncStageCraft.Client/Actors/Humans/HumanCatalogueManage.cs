@@ -60,6 +60,43 @@ public static class HumanCatalogueManageCommand
         return $"deleted saved look \"{label}\" ({shortId}) from this PC: {result.Removed} stored file(s) removed, {result.Kept} kept for other saved looks, " +
             $"{result.NotRemoved} could not be removed and are counted as unused. Its published copy, if any, and any placed actor are not changed.";
     }
+
+    /// <summary>
+    /// Grouped r5 (the r4 offline attempt's STOP): a rename's line and how it
+    /// is logged. A rename that was made is routine; a refusal stays a problem.
+    /// The text is the one logged before r5, without the log prefix.
+    /// </summary>
+    public static (string Line, HumanCatalogueManageLog Log) RenameOutcome(string label, string newLabel, bool renamed, string? refusal)
+    {
+        ArgumentNullException.ThrowIfNull(label);
+        ArgumentNullException.ThrowIfNull(newLabel);
+        return renamed
+            ? ($"renamed saved look \"{label.Trim()}\" to \"{newLabel.Trim()}\" on this PC. Its published copy, My appearances and any placed actor are not changed.",
+                HumanCatalogueManageLog.Routine)
+            : ($"rename refused: {refusal}.", HumanCatalogueManageLog.Problem);
+    }
+
+    /// <summary>
+    /// Grouped r5: a delete's line and how it is logged. Only a delete that
+    /// removed the look and left no file it should have removed is routine. A
+    /// delete that left files it could not remove (they are counted as unused)
+    /// and a refusal stay problems. The text is the one logged before r5.
+    /// </summary>
+    public static (string Line, HumanCatalogueManageLog Log) DeleteOutcome(string label, string shortId, HumanCatalogueDeleteResult result)
+    {
+        ArgumentNullException.ThrowIfNull(label);
+        ArgumentNullException.ThrowIfNull(result);
+        if (!result.Deleted)
+            return ($"delete refused: {result.Refusal}.", HumanCatalogueManageLog.Problem);
+        return (Deleted(label.Trim(), shortId, result), result.NotRemoved == 0 ? HumanCatalogueManageLog.Routine : HumanCatalogueManageLog.Problem);
+    }
+}
+
+/// <summary>Grouped r5: the log kind of a rename's or delete's result line (C2: routine is Debug in Release; a problem is a Warning).</summary>
+public enum HumanCatalogueManageLog
+{
+    Routine,
+    Problem,
 }
 
 /// <summary>

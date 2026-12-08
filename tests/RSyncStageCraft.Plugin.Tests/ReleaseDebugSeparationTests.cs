@@ -1642,6 +1642,27 @@ public sealed class ReleaseDebugSeparationTests
     }
 
     [Fact]
+    public void ARenameOrDeleteResultIsLoggedAtTheKindItsOutcomeChose()
+    {
+        // Grouped r5 (the r4 offline attempt's STOP: a clean delete was logged as a Warning): ManageAsync logs a rename's or
+        // delete's result only through SayManaged, which sends a routine outcome to SayRoutine and a problem to Say. The
+        // result texts and their kind are decided in Core (HumanCatalogueManageCommand), where they are tested.
+        const string manage = "RSyncStageCraft.Core.Actors.Humans.HumanCatalogueManageCommand";
+        var machine = Plugin.TypeNames.Single(name => name.StartsWith(Hv5RunType, StringComparison.Ordinal) &&
+            name.Contains("<ManageAsync>", StringComparison.Ordinal));
+        var calls = Plugin.Sequence(new MethodName(machine, "MoveNext")).ToList();
+        Assert.Contains(calls, call => call.Type == manage && call.Name == "RenameOutcome");
+        Assert.Contains(calls, call => call.Type == manage && call.Name == "DeleteOutcome");
+        Assert.DoesNotContain(calls, call => call.Type == manage && call.Name == "Deleted");
+        Assert.Equal(2, calls.Count(call => call.Type == Hv5RunType && call.Name == "SayManaged"));
+        var said = Plugin.Sequence(new MethodName(Hv5RunType, "SayManaged"));
+        Assert.Contains(said, call => call.Type == Hv5RunType && call.Name == "SayRoutine");
+        Assert.Contains(said, call => call.Type == Hv5RunType && call.Name == "Say");
+        Assert.DoesNotContain(Plugin.UserStrings, value => value.Contains("renamed saved look", StringComparison.Ordinal) ||
+            value.Contains("rename refused", StringComparison.Ordinal) || value.Contains("delete refused", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void TheOldCacheStopsDeletingBeforeTheSwitchCommitsAndIsRestoredIfItDoesNot()
     {
         // Codex's review of 57aab98: the old session's cache is made hands-off (its eviction gate taken, so a running trim

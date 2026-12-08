@@ -654,6 +654,19 @@ internal sealed class HumanCatalogueRun
     }
 
     /// <summary>
+    /// Grouped r5: a rename's or delete's result, at the kind its outcome
+    /// chose. A clean success is routine; a refusal, or a delete that left
+    /// files it could not remove, stays a problem.
+    /// </summary>
+    private void SayManaged((string Line, HumanCatalogueManageLog Log) outcome)
+    {
+        if (outcome.Log == HumanCatalogueManageLog.Routine)
+            SayRoutine(LogPrefix + outcome.Line);
+        else
+            Say(LogPrefix + outcome.Line);
+    }
+
+    /// <summary>
     /// Lists the store and publishes it; T-1 r1: true once the shown list was
     /// replaced by this listing. <paramref name="quiet"/> (the automatic list
     /// after Scan/Refresh or a data root change; Release logging): the
@@ -829,16 +842,12 @@ internal sealed class HumanCatalogueRun
             if (HumanCatalogueManageCommand.TryParseRename(step, out var label, out var newLabel))
             {
                 var (renamed, refusal) = await Store().RenameAsync(label, newLabel, cancellationToken).ConfigureAwait(false);
-                Say(renamed
-                    ? LogPrefix + $"renamed saved look \"{label.Trim()}\" to \"{newLabel.Trim()}\" on this PC. Its published copy, My appearances and any placed actor are not changed."
-                    : $"RSC HV-5 rename refused: {refusal}.");
+                SayManaged(HumanCatalogueManageCommand.RenameOutcome(label, newLabel, renamed, refusal));
             }
             else if (HumanCatalogueManageCommand.TryParseDelete(step, out var shortId, out var deleted))
             {
                 var result = await Store().DeleteAsync(shortId, deleted, cancellationToken).ConfigureAwait(false);
-                Say(result.Deleted
-                    ? LogPrefix + HumanCatalogueManageCommand.Deleted(deleted.Trim(), shortId, result)
-                    : $"RSC HV-5 delete refused: {result.Refusal}.");
+                SayManaged(HumanCatalogueManageCommand.DeleteOutcome(deleted, shortId, result));
             }
         }
         catch (OperationCanceledException)
