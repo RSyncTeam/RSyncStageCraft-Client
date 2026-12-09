@@ -175,13 +175,9 @@ jobs:
         BUILD_LOG: ${{ runner.temp }}\build-${{ matrix.configuration }}.log
       run: |
         $ErrorActionPreference = 'Stop'
-        function Fail([string] $message) { Write-Host "::error title=Gate ${{ matrix.configuration }}::$message"; exit 1 }
-
-        # The one accepted warning (its location is unchanged at the source), matched on the file, line, column and code.
+        function Fail([string] $message) { Write-Host "::error title=Gate $($env:CONFIGURATION)::$message"; exit 1 }
         $accepted = '(?i)^(?:.*[\\/])?tests[\\/]RSyncStageCraft\.Plugin\.Tests[\\/]ReleaseDebugSeparationTests\.cs\(108,9\): warning xUnit2029: '
-        # Any warning line: "file(l,c): warning CODE:", "TOOL : warning CODE:", or a warning without a code.
         $anyWarning = '(?i)(^|[\s:])warning(\s+[A-Za-z]+[0-9]+)?\s*:'
-        # Null when the build output holds the accepted warning and no other; otherwise why not (naming no path).
         function Get-WarningProblem([string[]] $lines) {
           $found = @($lines | Where-Object { $_ -match $anyWarning } | ForEach-Object { ($_ -replace '\s+\[[^\]]*\]\s*$', '').Trim() } | Sort-Object -Unique)
           foreach ($line in $found) {
@@ -191,9 +187,6 @@ jobs:
               return "unexpected warning $code ($leaf)" } }
           if ($found.Count -ne 1) { return "the accepted xUnit2029 warning was found $($found.Count) time(s) (distinct)" }
           return $null }
-
-        # Null when exactly the expected suites have one readable TRX file each, with the expected total, every result
-        # passed and none skipped; otherwise why not. Read without the namespace, as the failed-test summary reads them.
         function Get-TrxProblem([string] $directory, [hashtable] $expected) {
           $files = @(Get-ChildItem -LiteralPath $directory -Filter *.trx -Recurse -File)
           if ($files.Count -ne $expected.Count) { return "$($files.Count) TRX file(s), expected $($expected.Count)" }
@@ -214,8 +207,6 @@ jobs:
             if ($seen.ContainsKey($key[0])) { return "suite $($key[0]) has more than one TRX file" }
             $seen[$key[0]] = $true
             $want = [string] $expected[$key[0]]
-            # Orchestration r7 (Codex's validation review r2, V6-1): the run summary must be a successful one, and the result
-            # entries actually present must number exactly the expected total (the counters are not trusted for that).
             if ($summary.GetAttribute('outcome') -cne 'Completed') { return "$($key[0]): the run summary is '$($summary.GetAttribute('outcome'))'" }
             $entries = @($trx.SelectNodes("/*[local-name()='TestRun']/*[local-name()='Results']/*"))
             foreach ($entry in $entries) { if ($entry.LocalName -cne 'UnitTestResult') { return "$($key[0]): a result entry is a $($entry.LocalName)" } }
@@ -237,13 +228,7 @@ jobs:
               if ($execution -eq '' -or $executions.ContainsKey($execution)) { return "$($key[0]): a result is missing or repeats its execution id" }
               $executions[$execution] = $true } }
           return $null }
-
-        # The expected totals come from the tracked file .github/test-totals.json, changed only in reviewed commits. It
-        # must hold exactly: "format" = "rsc-test-totals 1", and "Release" and "Debug", each an object with exactly the
-        # three suites, each a positive whole number written plainly. Names are compared case-sensitively, and a repeated
-        # or extra name, a missing entry, any other value or an unreadable file fails the job. There is no default.
         $suiteNames = @('RSyncStageCraft.Client.Tests', 'RSyncStageCraft.Protocol.Tests', 'RSyncStageCraft.Plugin.Tests')
-        # The expected totals for $configuration as a hashtable, or the reason they cannot be read (a string).
         function Read-ExpectedTotals([string] $path, [string] $configuration) {
           if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return 'the totals file is missing' }
           try { $text = [IO.File]::ReadAllText($path, [Text.UTF8Encoding]::new($false, $true)) } catch { return 'the totals file could not be read as UTF-8' }
@@ -276,8 +261,6 @@ jobs:
             if ($null -eq $chosen) { return "the totals file has no totals for '$configuration'" }
             return $chosen }
           finally { $document.Dispose() } }
-
-        # The fixtures, on this runner, before the real results.
         $fixtures = Join-Path $env:RUNNER_TEMP 'gate-fixtures'
         if (Test-Path -LiteralPath $fixtures) { Fail 'the fixture folder already exists' }
         function New-Trx([string] $folder, [string] $suite, [int] $count, [string] $skipOutcome = '', [hashtable] $override = @{}) {
@@ -316,8 +299,6 @@ jobs:
         $f = New-Set 'no-counters'; $first = @(Get-ChildItem -LiteralPath $f -Filter 'RSyncStageCraft.Plugin.Tests-*.trx')[0]; [IO.File]::WriteAllText($first.FullName, ([IO.File]::ReadAllText($first.FullName) -replace '<ResultSummary.*</ResultSummary>', '')); $cases['missing counters'] = $f
         $f = Join-Path $fixtures 'repeated'; New-Trx $f 'RSyncStageCraft.Client.Tests' 3; New-Trx $f 'RSyncStageCraft.Protocol.Tests' 2; New-Trx $f 'RSyncStageCraft.Plugin.Tests' 2
         $first = @(Get-ChildItem -LiteralPath $f -Filter 'RSyncStageCraft.Client.Tests-*.trx')[0]; [IO.File]::WriteAllText($first.FullName, ([IO.File]::ReadAllText($first.FullName) -replace 'e-RSyncStageCraft.Client.Tests-2', 'e-RSyncStageCraft.Client.Tests-1')); $cases['a repeated result'] = $f
-        # Orchestration r7: each of these changes only the one thing its check must catch (counters, definitions and the
-        # other results stay as in the passing set).
         $f = New-Set 'missing-results'; $first = @(Get-ChildItem -LiteralPath $f -Filter 'RSyncStageCraft.Client.Tests-*.trx')[0]
         [IO.File]::WriteAllText($first.FullName, ([IO.File]::ReadAllText($first.FullName) -replace '<UnitTestResult executionId="e-RSyncStageCraft\.Client\.Tests-[23]"[^>]*/>', '')); $cases['missing results'] = $f
         $f = New-Set 'extra-result'; $first = @(Get-ChildItem -LiteralPath $f -Filter 'RSyncStageCraft.Client.Tests-*.trx')[0]
@@ -382,18 +363,16 @@ jobs:
             [IO.File]::WriteAllText($path, $totalsCases[$case]) }
           if ((Read-ExpectedTotals $path 'Debug') -is [hashtable]) { Fail "the totals reader accepts $case" } }
         Remove-Item -LiteralPath $fixtures -Recurse -Force
-        Write-Host "::notice title=Gate fixtures ${{ matrix.configuration }}::passed (TRX: 1 passing set, $($cases.Count) refused; warnings: 1 passing log, $($badLogs.Count) refused; totals: 1 passing file, $($totalsCases.Count) refused)"
-
-        # The real results.
+        Write-Host "::notice title=Gate fixtures $($env:CONFIGURATION)::passed (TRX: 1 passing set, $($cases.Count) refused; warnings: 1 passing log, $($badLogs.Count) refused; totals: 1 passing file, $($totalsCases.Count) refused)"
         if (-not (Test-Path -LiteralPath $env:BUILD_LOG)) { Fail 'the build output was not kept' }
         $problem = Get-WarningProblem @(Get-Content -LiteralPath $env:BUILD_LOG)
         if ($null -ne $problem) { Fail "warnings: $problem" }
-        Write-Host "::notice title=Gate warnings ${{ matrix.configuration }}::only the accepted xUnit2029 at ReleaseDebugSeparationTests.cs(108,9)"
+        Write-Host "::notice title=Gate warnings $($env:CONFIGURATION)::only the accepted xUnit2029 at ReleaseDebugSeparationTests.cs(108,9)"
         $expected = Read-ExpectedTotals (Join-Path (Get-Location) '.github/test-totals.json') $env:CONFIGURATION
         if ($expected -isnot [hashtable]) { Fail "expected totals: $expected" }
         $problem = Get-TrxProblem (Join-Path (Get-Location) 'TestResults') $expected
         if ($null -ne $problem) { Fail "tests: $problem" }
-        Write-Host "::notice title=Gate tests ${{ matrix.configuration }}::Client $($expected['RSyncStageCraft.Client.Tests']), Protocol $($expected['RSyncStageCraft.Protocol.Tests']), Plugin $($expected['RSyncStageCraft.Plugin.Tests']) (from .github/test-totals.json): every result passed, none skipped"
+        Write-Host "::notice title=Gate tests $($env:CONFIGURATION)::Client $($expected['RSyncStageCraft.Client.Tests']), Protocol $($expected['RSyncStageCraft.Protocol.Tests']), Plugin $($expected['RSyncStageCraft.Plugin.Tests']) (from .github/test-totals.json): every result passed, none skipped"
 
     # Diagnostics on failure only: the failed tests' names and messages,
     # redacted, in their own short-lived artifact. The raw TRX files are
