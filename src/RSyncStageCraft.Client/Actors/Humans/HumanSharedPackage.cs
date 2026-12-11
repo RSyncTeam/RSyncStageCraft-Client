@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Text;
 using System.Text.Json;
 using RSyncStageCraft.Core.Appearance;
@@ -6,7 +5,7 @@ using RSyncStageCraft.Core.Protocol;
 
 namespace RSyncStageCraft.Core.Actors.Humans;
 
-// HV-6 (Debug only): the shared human package. A sender builds a format-3
+// HV-6: the shared human package. A sender builds a format-3
 // appearance bundle from one of its own local catalogue entries (read only);
 // a receiver rebuilds an in-memory entry of format hv6-shared-1 from the
 // bundle's verified blobs and spawns it through HV-5's unchanged sequence.
@@ -412,7 +411,15 @@ public static class HumanSharedSpawnPreparation
                 var keep = members.Contains(blob.Hash.Value) ? blob.Size : 0;
                 var (state, lease) = await cache.AcquireHeldAsync(blob, keep, cancellationToken).ConfigureAwait(false);
                 if (lease is null)
-                    return (null, $"a file of the bundle is {(state == AppearanceCacheState.Missing ? "missing from" : "unavailable in")} the cache ({blob.Hash.Value[..8]}); nothing was created");
+                {
+                    var where = state switch
+                    {
+                        AppearanceCacheState.Missing => "missing from",
+                        AppearanceCacheState.Damaged => "damaged in",
+                        _ => "unavailable in",
+                    };
+                    return (null, $"a file of the bundle is {where} the cache ({blob.Hash.Value[..8]}); nothing was created");
+                }
                 leases.Add(blob.Hash.Value, lease);
             }
             byte[]? Bytes(ContentHash hash) =>
@@ -425,6 +432,8 @@ public static class HumanSharedSpawnPreparation
                 return (null, "the shared human's Customize+ profile needs Customize+ loaded");
             if (!HumanCatalogueSkeletonSummary.Comparable(entry.SkeletonSummary))
                 return (null, "the shared human's skeleton summary cannot be compared");
+            if (HumanCatalogueSpawnPreparation.IdentityRefusal(entry) is { } identity)
+                return (null, identity);
             if (await HumanCatalogueSpawnPreparation.DeformerMismatchAsync(entry, current, cancellationToken).ConfigureAwait(false) is { } deformer)
                 return (null, deformer);
 
@@ -549,7 +558,7 @@ public static class HumanSharedPublisher
     }
 }
 
-/// <summary>HV-6's steps inside <c>/rschv5</c>.</summary>
+/// <summary>HV-6's steps, queued by the human-look controls.</summary>
 public enum HumanSharedStep
 {
     None,
@@ -559,14 +568,22 @@ public enum HumanSharedStep
     Move,
     Remove,
     Status,
+
+    /// <summary>I1: uploads the entry's package as an own, private bundle; never publishes.</summary>
+    Upload,
+
+    /// <summary>Upload &amp; Publish: the same upload, then (only when confirmed) publication and the choice for Actors; never places.</summary>
+    UploadPublish,
 }
 
 /// <summary>
-/// HV-6: the steps typed after <c>/rschv5</c>. <c>share</c>, <c>unshare</c>
+/// HV-6: the step texts the human-look controls queue. <c>share</c>, <c>unshare</c>
 /// and <c>place-shared</c> name one of the sender's own local entries by its
 /// label (the bundle id is derived from it, never typed), with the optional
 /// <c> with-customize+</c> suffix; <c>move-shared</c>, <c>remove-shared</c> and
-/// <c>shared-status</c> take nothing.
+/// <c>shared-status</c> take nothing. I1: <c>upload</c> names an entry the
+/// same way and only uploads it (the bundle stays private). Upload &amp; Publish:
+/// <c>upload-publish</c> names an entry the same way.
 /// </summary>
 public static class HumanSharedCommand
 {
@@ -576,6 +593,8 @@ public static class HumanSharedCommand
     public const string MoveVerb = "move-shared";
     public const string RemoveVerb = "remove-shared";
     public const string StatusVerb = "shared-status";
+    public const string UploadVerb = "upload";
+    public const string UploadPublishVerb = "upload-publish";
 
     public static HumanSharedStep TryParse(string? step, out string label, out bool withProfile)
     {
@@ -592,7 +611,8 @@ public static class HumanSharedCommand
             case StatusVerb:
                 return HumanSharedStep.Status;
         }
-        foreach (var (verb, kind) in new[] { (ShareVerb, HumanSharedStep.Share), (UnshareVerb, HumanSharedStep.Unshare), (PlaceVerb, HumanSharedStep.Place) })
+        foreach (var (verb, kind) in new[] { (ShareVerb, HumanSharedStep.Share), (UnshareVerb, HumanSharedStep.Unshare), (PlaceVerb, HumanSharedStep.Place),
+                     (UploadVerb, HumanSharedStep.Upload), (UploadPublishVerb, HumanSharedStep.UploadPublish) })
         {
             var lead = verb + " ";
             if (!step.StartsWith(lead, StringComparison.Ordinal))
@@ -614,4 +634,3 @@ public static class HumanSharedCommand
         return HumanSharedStep.None;
     }
 }
-#endif

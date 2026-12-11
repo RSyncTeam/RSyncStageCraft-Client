@@ -14,18 +14,21 @@ public sealed class AppearanceMemoryCollection
 
 /// <summary>
 /// The client encodes, uploads, downloads, decodes and verifies a
-/// maximum-size blob (64 MiB raw) as a stream with bounded managed memory.
+/// maximum-size blob (256 MiB raw, P256) as a stream with bounded managed memory.
+/// The blob is a redirected file beside a small Glamourer state: formats 1
+/// and 2 bound that state at 64 MiB, so it can never be the large blob.
 /// The server side is stubbed so the process-wide allocation counter measures
 /// only the client; runs alone with the other memory tests.
 /// </summary>
 [Collection(AppearanceMemoryCollection.Name)]
 public sealed class AppearanceClientMemoryTests : IDisposable
 {
-    /// <summary>Far below the 64 MiB a buffered implementation would need.</summary>
+    /// <summary>Far below the 256 MiB a buffered implementation would need; unchanged by P256.</summary>
     private const long AllocationBudget = 16L * 1024 * 1024;
 
     private readonly string root = Path.Combine(Path.GetTempPath(), "rsc-client-memory-" + Guid.NewGuid().ToString("N"));
     private readonly string key = "rsc1." + new string('a', 32) + "." + new string('b', 64);
+    private const string FileGamePath = "chara/equipment/e0001/texture/v01_c0101e0001_top_n.tex";
 
     public AppearanceClientMemoryTests() => Directory.CreateDirectory(root);
 
@@ -41,25 +44,35 @@ public sealed class AppearanceClientMemoryTests : IDisposable
     public async Task AMaximumSizeBlobIsUploadedAndDownloadedWithBoundedMemory(bool compressible)
     {
         // Compressible content travels as Brotli; random content as a raw
-        // 64 MiB body (the encoder's second pass, the upload body and the
+        // 256 MiB body (the encoder's second pass, the upload body and the
         // download stream all carry the full size).
         var (bigRaw, bigEnvelope) = await WriteBlobAsync("big", AppearanceLimits.MaximumBlobBytes, compressible);
         var (smallRaw, smallEnvelope) = await WriteBlobAsync("small", 200_000, compressible);
+        var (stateRaw, stateEnvelope) = await WriteStateAsync();
 
         // Exercise every path once on a small blob outside the measurement.
-        await RoundTripAsync(smallRaw, smallEnvelope);
+        await RoundTripAsync(smallRaw, smallEnvelope, stateRaw, stateEnvelope);
 
-        var (upload, download) = await RoundTripAsync(bigRaw, bigEnvelope);
-        Assert.True(upload < AllocationBudget, $"{upload:N0} bytes allocated while encoding and uploading 64 MiB");
-        Assert.True(download < AllocationBudget, $"{download:N0} bytes allocated while downloading and verifying 64 MiB");
+        // The small state travels inside the measurement, under the same budget.
+        var (upload, download) = await RoundTripAsync(bigRaw, bigEnvelope, stateRaw, stateEnvelope);
+        Assert.True(upload < AllocationBudget, $"{upload:N0} bytes allocated while encoding and uploading 256 MiB");
+        Assert.True(download < AllocationBudget, $"{download:N0} bytes allocated while downloading and verifying 256 MiB");
     }
 
-    /// <summary>Uploads then downloads one blob (as a one-blob bundle) and returns the bytes allocated by each.</summary>
-    private async Task<(long Upload, long Download)> RoundTripAsync(string rawPath, string envelopePath)
+    /// <summary>
+    /// Uploads then downloads one blob, as the one redirected file of a bundle
+    /// beside a small Glamourer state, and returns the bytes allocated by each.
+    /// </summary>
+    private async Task<(long Upload, long Download)> RoundTripAsync(string rawPath, string envelopePath, string stateRawPath, string stateEnvelopePath)
     {
         var blob = await RefOfFileAsync(rawPath);
-        var manifest = AppearanceBundleManifest.TryCreate(new RscUserId("alice"), blob, null, null, [], out var error)!;
+        var state = await RefOfFileAsync(stateRawPath);
+        Assert.True(state.Size <= AppearanceLimits.MaximumLegacyMemberBytes);
+        var manifest = AppearanceBundleManifest.TryCreate(new RscUserId("alice"), state, null, null,
+            [new AppearanceFileEntry(FileGamePath, blob)], out var error)!;
         Assert.Null(error);
+        string EnvelopeFor(string requestPath) =>
+            requestPath.Contains(state.Hash.Value, StringComparison.Ordinal) ? stateEnvelopePath : envelopePath;
         var commits = 0;
         long uploaded = 0;
         var handler = new StubHandler(async (request, cancellationToken) =>
@@ -68,19 +81,20 @@ public sealed class AppearanceClientMemoryTests : IDisposable
             if (request.Method == HttpMethod.Post)
             {
                 return Interlocked.Increment(ref commits) == 1
-                    ? Json(HttpStatusCode.Conflict, $$"""{"code":"missingBlobs","missing":["{{blob.Hash.Value}}"]}""")
+                    ? Json(HttpStatusCode.Conflict, $$"""{"code":"missingBlobs","missing":["{{state.Hash.Value}}","{{blob.Hash.Value}}"]}""")
                     : Json(HttpStatusCode.Created, "{}");
             }
             if (request.Method == HttpMethod.Put)
             {
                 var sink = new CountingSink();
                 await request.Content!.CopyToAsync(sink, cancellationToken);
-                uploaded = sink.Length;
+                if (!path.Contains(state.Hash.Value, StringComparison.Ordinal))
+                    uploaded = sink.Length;
                 return Json(HttpStatusCode.Created, "{}");
             }
             if (path.EndsWith("/manifest", StringComparison.Ordinal))
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(manifest.CanonicalBytes) };
-            var content = new StreamContent(File.OpenRead(envelopePath), 81920);
+            var content = new StreamContent(File.OpenRead(EnvelopeFor(path)), 81920);
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
         });
         Func<ServerConnectionSettings> settings = () => new ServerConnectionSettings("wss://rsc.example.test/rsc/v1/control", key, true);
@@ -89,7 +103,7 @@ public sealed class AppearanceClientMemoryTests : IDisposable
         using (var owner = new AppearanceTransferClient(settings, new AppearanceBlobCache(Path.Combine(root, "owner-" + Guid.NewGuid().ToString("N"))), null, handler))
         {
             var before = GC.GetTotalAllocatedBytes(precise: true);
-            var result = await owner.UploadBundleAsync(manifest, new Dictionary<ContentHash, string> { [blob.Hash] = rawPath });
+            var result = await owner.UploadBundleAsync(manifest, new Dictionary<ContentHash, string> { [state.Hash] = stateRawPath, [blob.Hash] = rawPath });
             uploadAllocated = GC.GetTotalAllocatedBytes(precise: true) - before;
             Assert.Equal(AppearanceTransferStatus.Succeeded, result.Status);
             Assert.True(uploaded > AppearanceBlobEnvelopeHeader.Length);
@@ -99,7 +113,7 @@ public sealed class AppearanceClientMemoryTests : IDisposable
         var receiverHandler = new StubHandler((request, _) => Task.FromResult(
             request.RequestUri!.AbsolutePath.EndsWith("/manifest", StringComparison.Ordinal)
                 ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(manifest.CanonicalBytes) }
-                : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(File.OpenRead(envelopePath), 81920) }));
+                : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(File.OpenRead(EnvelopeFor(request.RequestUri.AbsolutePath)), 81920) }));
         using (var receiver = new AppearanceTransferClient(settings, new AppearanceBlobCache(Path.Combine(root, "receiver-" + Guid.NewGuid().ToString("N"))), null, receiverHandler))
         {
             var before = GC.GetTotalAllocatedBytes(precise: true);
@@ -107,6 +121,7 @@ public sealed class AppearanceClientMemoryTests : IDisposable
             downloadAllocated = GC.GetTotalAllocatedBytes(precise: true) - before;
             Assert.Equal(AppearanceTransferStatus.Succeeded, result.Result.Status);
             Assert.Equal(blob.Size, new FileInfo(receiver.Cache.PathOf(blob.Hash)).Length);
+            Assert.Equal(state.Size, new FileInfo(receiver.Cache.PathOf(state.Hash)).Length);
         }
         return (uploadAllocated, downloadAllocated);
     }
@@ -139,6 +154,18 @@ public sealed class AppearanceClientMemoryTests : IDisposable
         await using (var envelope = File.Create(envelopePath))
             Assert.Equal(compressible ? AppearanceBlobCodec.Brotli : AppearanceBlobCodec.Raw,
                 (await AppearanceBlobEnvelope.EncodeAsync(raw, envelope, Path.Combine(root, name + ".br"))).Codec);
+        return (rawPath, envelopePath);
+    }
+
+    /// <summary>A small Glamourer state (canonical base64 text, a few KiB) and its envelope.</summary>
+    private async Task<(string Raw, string Envelope)> WriteStateAsync()
+    {
+        var rawPath = Path.Combine(root, "state.raw");
+        await File.WriteAllTextAsync(rawPath, Convert.ToBase64String(Enumerable.Range(0, 3072).Select(index => (byte)index).ToArray()));
+        var envelopePath = Path.Combine(root, "state.rscb");
+        await using (var raw = File.OpenRead(rawPath))
+        await using (var envelope = File.Create(envelopePath))
+            await AppearanceBlobEnvelope.EncodeAsync(raw, envelope, Path.Combine(root, "state.br"));
         return (rawPath, envelopePath);
     }
 

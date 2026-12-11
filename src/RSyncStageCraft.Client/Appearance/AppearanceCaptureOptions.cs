@@ -2,9 +2,8 @@ namespace RSyncStageCraft.Core.Appearance;
 
 /// <summary>
 /// What a capture may include beyond allowlist version 1. Every option is
-/// off by default, and a Release build never turns one on: the plugin
-/// composes these once, from its development switch (a Debug build loaded
-/// as a dev plugin).
+/// off by default; only the human catalogue's capture turns them on, in
+/// both builds.
 /// </summary>
 /// <param name="AllowSkeletonGroups">
 /// Capture the character's redirected human skeleton resources as one

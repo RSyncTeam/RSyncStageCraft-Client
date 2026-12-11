@@ -6,13 +6,9 @@ namespace RSyncStageCraft.Core.Protocol;
 /// </summary>
 public static class HumanActorLimits
 {
-    /// <summary>
-    /// Candidate capacity rule: at most this many human actors in one scene,
-    /// and no base-game (BNpc) actor in a scene that holds one, or the
-    /// reverse. Humans also count towards
-    /// <see cref="ActorCapacityPolicy.ActiveMaximumActorsPerScene"/>.
-    /// </summary>
-    public const int MaximumHumansPerScene = 1;
+    // C20: there is no separate human cap. Humans share their scene with
+    // base-game (BNpc) actors, furniture and lights, and humans and BNpc actors
+    // together count towards ActorCapacityPolicy.ActiveMaximumActorsPerScene.
 
     /// <summary>
     /// The bundle id is the bundle's content hash: exactly 64 lowercase
@@ -32,12 +28,31 @@ public static class HumanActorLimits
 }
 
 /// <summary>
+/// Protocol 8: how a shared human's sheathed weapon is shown. Every client
+/// applies it through Glamourer at <c>Equipment.Weapon</c> of the bundle's
+/// stored state, in memory; the bundle itself never changes. There is no
+/// zero member, so a missing value is never a valid default.
+/// </summary>
+public enum HumanWeaponVisibility
+{
+    /// <summary>The saved look's own setting, unchanged.</summary>
+    AsSavedLook = 1,
+
+    /// <summary>The sheathed weapon is hidden. New humans start here.</summary>
+    Hidden = 2,
+
+    /// <summary>The sheathed weapon is shown, over a hidden saved look.</summary>
+    Shown = 3,
+}
+
+/// <summary>
 /// Protocol 7: a shared human actor. It names one immutable appearance bundle
 /// by its id (the SHA-256 of the canonical manifest); the bundle id never
 /// changes after creation and has no patch path. It carries no label, name,
 /// synthetic puppet name, object index, collection or receipt; every client
 /// derives those locally. Position and yaw only: no scale and no controls.
-/// Owner-only editing, as for every actor.
+/// Owner-only editing, as for every actor. Protocol 8 adds the required
+/// <see cref="WeaponVisibility"/>, changed only by <see cref="HumanDisplayPatch"/>.
 /// </summary>
 public sealed record HumanActorState(
     RscObjectId ObjectId,
@@ -46,7 +61,8 @@ public sealed record HumanActorState(
     RscSceneId? SceneId,
     string AppearanceBundleId,
     Vector3State Position,
-    float Yaw)
+    float Yaw,
+    HumanWeaponVisibility WeaponVisibility)
     : AuthoritativeObjectState(ObjectId, Revision, SceneId)
 {
     public override RscObjectKind Kind => RscObjectKind.Human;
@@ -56,19 +72,23 @@ public sealed record HumanActorState(
         OwnerId.IsValid &&
         HumanActorLimits.IsValidBundleId(AppearanceBundleId) &&
         ActorLimits.IsValidPosition(Position) &&
-        ActorLimits.IsValidYaw(Yaw);
+        ActorLimits.IsValidYaw(Yaw) &&
+        Enum.IsDefined(WeaponVisibility);
 }
 
 /// <summary>
 /// Protocol 7: creates a shared human actor from one of the caller's own,
 /// group-published, format-3 appearance bundles. The server checks the
-/// bundle; a create never carries appearance content.
+/// bundle; a create never carries appearance content. Protocol 8 adds the
+/// required <see cref="WeaponVisibility"/>; the client creates every new
+/// human with <see cref="HumanWeaponVisibility.Hidden"/>.
 /// </summary>
 public sealed record HumanActorCreatePayload(
     RscSceneId? SceneId,
     string AppearanceBundleId,
     Vector3State Position,
     float Yaw,
+    HumanWeaponVisibility WeaponVisibility,
     SceneLocation? Location = null)
     : ObjectCreatePayload(SceneId, Location)
 {
@@ -78,7 +98,8 @@ public sealed record HumanActorCreatePayload(
         SceneIsValid &&
         HumanActorLimits.IsValidBundleId(AppearanceBundleId) &&
         ActorLimits.IsValidPosition(Position) &&
-        ActorLimits.IsValidYaw(Yaw);
+        ActorLimits.IsValidYaw(Yaw) &&
+        Enum.IsDefined(WeaponVisibility);
 }
 
 /// <summary>
@@ -95,4 +116,16 @@ public sealed record HumanTransformPatch(
         (Position is not null || Yaw is not null) &&
         (Position is not { } position || ActorLimits.IsValidPosition(position)) &&
         (Yaw is not { } yaw || ActorLimits.IsValidYaw(yaw));
+}
+
+/// <summary>
+/// Protocol 8: the owner's change to how a human is displayed: the weapon
+/// visibility only. It never changes the bundle, position or yaw, and it is
+/// separate from <see cref="HumanTransformPatch"/>. Every client redraws the
+/// human locally when it applies the change.
+/// </summary>
+public sealed record HumanDisplayPatch(HumanWeaponVisibility WeaponVisibility) : ObjectPatch
+{
+    public override RscObjectKind Kind => RscObjectKind.Human;
+    public override bool IsValid => Enum.IsDefined(WeaponVisibility);
 }

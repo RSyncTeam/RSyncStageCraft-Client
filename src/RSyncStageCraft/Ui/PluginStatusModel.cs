@@ -25,12 +25,16 @@ internal sealed class PluginStatusModel
     {
         ArgumentNullException.ThrowIfNull(dependencies);
         health = new DependencyHealthMonitor(dependencies, observations);
+        RunId = observations?.RunId;
         this.optionalHostProbe = optionalHostProbe ??
             (static () => Array.Empty<OptionalHostMetadata>());
         this.log = log;
     }
 
     internal bool HasObservation { get; private set; }
+
+    /// <summary>Grouped revision C2 (D2): this load's observation run id, copied on demand from Settings, About; null without a trace.</summary>
+    internal Guid? RunId { get; }
 
     internal bool IsReady =>
         HasObservation &&

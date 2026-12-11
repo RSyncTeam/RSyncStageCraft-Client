@@ -11,6 +11,12 @@ public enum FurnitureGizmoMode
     Move,
     /// <summary>Turn around the vertical (Y) axis only.</summary>
     Rotate,
+    /// <summary>
+    /// UI 2: the movement arrows and the facing ring together. A drag moves or
+    /// turns (one handle at a time); each part changes only when the gizmo
+    /// really changed it. A point light still only moves.
+    /// </summary>
+    MoveAndTurn,
 }
 
 public enum FurnitureGizmoPhase
@@ -109,6 +115,15 @@ public sealed class FurnitureGizmoController
     private string changeNoun = "the change";
     private string? message;
 
+    // UI 3 r1: the operation's own context, captured when the UI begins it
+    // (every path: a drag, typed fields, Move to me, a light value, a dye),
+    // and the exact basis its one update was sent from.
+    private readonly Func<long> generation;
+    private EditOrigin origin;
+    private long operationSession;
+    private long operationGeneration;
+    private AuthoritativeObjectState? sentBasis;
+
     /// <param name="sessionSerial">
     /// The current signed-in connection's serial, or 0 while not connected. A
     /// change during a drag (drop or reconnect) cancels it.
@@ -118,11 +133,16 @@ public sealed class FurnitureGizmoController
     /// null when it is gone. A stain update stays saving until this shows a
     /// newer revision than the one it was based on (the event arrived).
     /// </param>
+    /// <param name="generation">
+    /// UI 3 r1: the transform history's generation, captured when each
+    /// operation begins and carried in its <see cref="Confirmed"/> receipt.
+    /// </param>
     public FurnitureGizmoController(
         ILocalObjectPreviewHost host,
         FurnitureEditor editor,
         Func<long> sessionSerial,
-        Func<RscObjectId, AuthoritativeObjectState?>? authoritative = null)
+        Func<RscObjectId, AuthoritativeObjectState?>? authoritative = null,
+        Func<long>? generation = null)
     {
         ArgumentNullException.ThrowIfNull(host);
         ArgumentNullException.ThrowIfNull(editor);
@@ -131,7 +151,19 @@ public sealed class FurnitureGizmoController
         this.editor = editor;
         this.sessionSerial = sessionSerial;
         this.authoritative = authoritative ?? (_ => null);
+        this.generation = generation ?? (() => 0);
     }
+
+    /// <summary>
+    /// UI 3 r1: raised once per update this controller sent, on the game
+    /// thread, when the server's completion for exactly that request arrives:
+    /// an update of the same object and kind at a newer revision than the
+    /// basis it was sent from, in the same signed-in session the operation
+    /// began in. Never raised for a rejection, a dropped connection, a
+    /// cancelled or superseded drag, a click without a move, or the return
+    /// to idle itself.
+    /// </summary>
+    public Action<TransformReceipt>? Confirmed { get; set; }
 
     public FurnitureGizmoView View
     {
@@ -185,6 +217,7 @@ public sealed class FurnitureGizmoController
             pendingEnd = false;
             pendingCancel = null;
             message = null;
+            CaptureUnsafe(EditOrigin.Edit);
             previewPosition = PositionOf(state);
             previewRotation = RotationOf(state);
         }
@@ -193,7 +226,7 @@ public sealed class FurnitureGizmoController
     /// <summary>
     /// The gizmo's current transform. Only the part the mode allows is used:
     /// Move keeps the rotation, Rotate keeps the position and takes only the
-    /// heading. Invalid values are ignored.
+    /// heading, MoveAndTurn takes the position and the heading. Invalid values are ignored.
     /// </summary>
     public void Drag(Vector3 position, Quaternion rotation)
     {
@@ -213,6 +246,12 @@ public sealed class FurnitureGizmoController
                     return;
                 nextPosition = position;
                 nextRotation = startRotation;
+            }
+            else if (mode == FurnitureGizmoMode.MoveAndTurn)
+            {
+                if (!FurnitureTransforms.IsValidPosition(position) || !FurnitureTransforms.TryNormalize(rotation, out var turned))
+                    return;
+                (nextPosition, nextRotation) = FurnitureTransforms.MoveAndTurn(startPosition, startRotation, position, turned);
             }
             else
             {
@@ -235,7 +274,8 @@ public sealed class FurnitureGizmoController
     /// drag's (wait for the server's event; restore on rejection). Refused
     /// (returns false) while anything else is in progress or queued.
     /// </summary>
-    public bool ApplyTransform(FurnitureState basis, Vector3 position, Quaternion rotation)
+    public bool ApplyTransform(FurnitureState basis, Vector3 position, Quaternion rotation,
+        EditOrigin origin = EditOrigin.Edit)
     {
         ArgumentNullException.ThrowIfNull(basis);
         if (!FurnitureTransforms.IsValidPosition(position) || !FurnitureTransforms.TryNormalize(rotation, out var normalized))
@@ -248,6 +288,7 @@ public sealed class FurnitureGizmoController
             pendingApply = (basis, position, normalized);
             pendingCancel = null;
             message = null;
+            CaptureUnsafe(origin);
             return true;
         }
     }
@@ -278,6 +319,8 @@ public sealed class FurnitureGizmoController
             changeNoun = "the dye";
             accepted = false;
             previewId = Guid.Empty;
+            CaptureUnsafe(EditOrigin.Edit);
+            sentBasis = basis;
             commit = editor.SetStainAsync(basis, stain);
             return true;
         }
@@ -291,7 +334,7 @@ public sealed class FurnitureGizmoController
     /// dropped connection ends it with a message. No local preview. A patch
     /// that changes nothing is refused here and sends nothing.
     /// </summary>
-    public bool ApplyLight(LightState basis, LightPointPatch patch)
+    public bool ApplyLight(LightState basis, LightPointPatch patch, EditOrigin origin = EditOrigin.Edit)
     {
         ArgumentNullException.ThrowIfNull(basis);
         ArgumentNullException.ThrowIfNull(patch);
@@ -309,6 +352,8 @@ public sealed class FurnitureGizmoController
             changeNoun = "the light";
             accepted = false;
             previewId = Guid.Empty;
+            CaptureUnsafe(origin);
+            sentBasis = basis;
             commit = editor.SetLightAsync(basis, patch);
             return true;
         }
@@ -321,7 +366,7 @@ public sealed class FurnitureGizmoController
     /// authoritative state shows a newer revision; a rejection or a dropped
     /// connection ends it with a message. No local preview.
     /// </summary>
-    public bool ApplyActor(ActorState basis, ActorTransformPatch patch)
+    public bool ApplyActor(ActorState basis, ActorTransformPatch patch, EditOrigin origin = EditOrigin.Edit)
     {
         ArgumentNullException.ThrowIfNull(basis);
         ArgumentNullException.ThrowIfNull(patch);
@@ -337,6 +382,8 @@ public sealed class FurnitureGizmoController
             changeNoun = "the actor";
             accepted = false;
             previewId = Guid.Empty;
+            CaptureUnsafe(origin);
+            sentBasis = basis;
             commit = editor.SetActorTransformAsync(basis, patch);
             return true;
         }
@@ -464,6 +511,7 @@ public sealed class FurnitureGizmoController
             return;
         }
         phase = FurnitureGizmoPhase.Committing;
+        sentBasis = end.Basis;
         commit = editor.SetPlacementAsync(end.Basis, end.Position, end.Rotation);
     }
 
@@ -504,6 +552,7 @@ public sealed class FurnitureGizmoController
             return;
         }
         phase = FurnitureGizmoPhase.Committing;
+        sentBasis = end.Basis;
         commit = editor.SetPlacementAsync(end.Basis, end.Position, end.Rotation);
     }
 
@@ -545,6 +594,7 @@ public sealed class FurnitureGizmoController
             }
             // Accepted, but a reply is not authority: wait for the event.
             accepted = true;
+            ConfirmUnsafe(result);
         }
 
         switch (status)
@@ -592,6 +642,7 @@ public sealed class FurnitureGizmoController
             }
             // Accepted, but a reply is not authority: wait for the event.
             accepted = true;
+            ConfirmUnsafe(result);
         }
 
         var current = authoritative(start.ObjectId);
@@ -628,9 +679,42 @@ public sealed class FurnitureGizmoController
         ResetUnsafe(reason);
     }
 
+    /// <summary>UI 3 r1: the operation's own context, when the UI begins it (never from a drag-only field).</summary>
+    private void CaptureUnsafe(EditOrigin next)
+    {
+        origin = next;
+        operationSession = sessionSerial();
+        operationGeneration = generation();
+        sentBasis = null;
+    }
+
+    /// <summary>
+    /// UI 3 r1: the completion receipt for exactly the update this operation
+    /// sent. The connection already matched the completion to this request's
+    /// id; this also requires an update of the same object and kind at a
+    /// newer revision than the sent basis, in the session the operation began
+    /// in. Anything else raises nothing.
+    /// </summary>
+    private void ConfirmUnsafe(ServerCommandResult result)
+    {
+        if (Confirmed is not { } confirmed || sentBasis is not { } sent ||
+            operationSession == 0 || operationSession != sessionSerial())
+            return;
+        if (result.Completion is not { Kind: ObjectMutationCompletionKind.Update, State: { } after } ||
+            after.ObjectId != sent.ObjectId || after.GetType() != sent.GetType() ||
+            after.Revision.Value <= sent.Revision.Value)
+            return;
+        // Under the gate: the history sees the receipt before the controller can be seen idle.
+        confirmed(new TransformReceipt(origin, operationGeneration, sent, after));
+    }
+
     private void ResetUnsafe(string? reason)
     {
         phase = FurnitureGizmoPhase.Idle;
+        origin = EditOrigin.Edit;
+        operationSession = 0;
+        operationGeneration = 0;
+        sentBasis = null;
         previewId = Guid.Empty;
         basis = null;
         basisSession = 0;

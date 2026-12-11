@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using RSyncStageCraft.Core.Actors.Humans;
 using RSyncStageCraft.Core.Appearance;
 
@@ -610,6 +609,10 @@ internal sealed class FakeHumanActorPenumbra(FakeHumanActorScene scene) : IHuman
     public bool ParentWriteIgnored { get; set; }
     public HashSet<int> IndividualFor { get; } = [];
     public bool CreateAnswers { get; set; } = true;
+    /// <summary>G8 r1: the lost receipt: a collection is made, but its id does not come back.</summary>
+    public bool CreateWithoutAnswer { get; set; }
+    /// <summary>G8 r2: runs once, inside the next <see cref="CollectionFor"/>, before it answers.</summary>
+    public Action? DuringCollectionQuery { get; set; }
     public bool ModAnswer { get; set; } = true;
     public HumanAssignmentResult? AssignAnswer { get; set; }
     public bool AssignmentReachesPlayer { get; set; }
@@ -683,10 +686,16 @@ internal sealed class FakeHumanActorPenumbra(FakeHumanActorScene scene) : IHuman
         return true;
     }
 
-    public HumanCollectionReading? CollectionFor(int globalIndex) =>
-        Scene.Exists(globalIndex)
+    public HumanCollectionReading? CollectionFor(int globalIndex)
+    {
+        // G8 r2: runs once, inside the next collection query, as something acting during a provider call would.
+        var during = DuringCollectionQuery;
+        DuringCollectionQuery = null;
+        during?.Invoke();
+        return Scene.Exists(globalIndex)
             ? new HumanCollectionReading(true, IndividualFor.Contains(Identity(globalIndex)), Effective(globalIndex))
             : new HumanCollectionReading(false, false, DefaultCollection);
+    }
 
     public Guid? CreateTemporaryCollection(string name)
     {
@@ -694,6 +703,11 @@ internal sealed class FakeHumanActorPenumbra(FakeHumanActorScene scene) : IHuman
         CollectionName = name;
         if (!CreateAnswers)
             return null;
+        if (CreateWithoutAnswer)
+        {
+            collections[Guid.NewGuid()] = null;
+            return null;
+        }
         var id = Guid.NewGuid();
         collections[id] = null;
         Created.Add(id);
@@ -789,9 +803,12 @@ internal sealed class StickyModelBackend(FakeHumanActorScene scene) : IHumanActo
     public void WriteName(nint actor, string name) => scene.WriteName(actor, name);
 
     public void WriteHomeWorld(nint actor, ushort homeWorld) => scene.WriteHomeWorld(actor, homeWorld);
+    public void WriteAppearance(nint actor, byte[] customize) => scene.WriteAppearance(actor, customize);
     public void CopyCharacter(nint actor, nint source) => scene.CopyCharacter(actor, source);
     public HumanActorPlacement? ReadPlacement(nint address) => scene.ReadPlacement(address);
     public void Place(nint actor, HumanActorPlacement placement) => scene.Place(actor, placement);
+    public HumanActorPlacement? ReadDrawnPlacement(nint address) => scene.ReadDrawnPlacement(address);
+    public void PlaceDrawn(nint actor, HumanActorPlacement placement) => scene.PlaceDrawn(actor, placement);
     public void MakeUntargetable(nint actor) => scene.MakeUntargetable(actor);
     public void SetAlpha(nint actor, float alpha) => scene.SetAlpha(actor, alpha);
     public bool IsReadyToDraw(nint actor) => scene.IsReadyToDraw(actor);
@@ -799,4 +816,3 @@ internal sealed class StickyModelBackend(FakeHumanActorScene scene) : IHumanActo
     public void DisableDraw(nint actor) => scene.DisableDraw(actor);
     public void DeleteComObject(int comIndex) => scene.DeleteComObject(comIndex);
 }
-#endif

@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
@@ -197,6 +196,23 @@ public sealed class HumanCatalogueTests : IDisposable
     }
 
     [Fact]
+    public async Task AHumanLookCaptureWhoseRacesDisagreeIsRefusedNamingBothCodes()
+    {
+        // RD-1: a mod-served base skeleton for c1801 while the customize data reads Viera, Rava, male (c1701).
+        var read = Read(Local(Write("base.sklb", Sklb()), BaseSklb), Local(Write("a.mdl", Bytes(9)), Model)) with
+        {
+            Race = new AppearanceCharacterRace(8, 15, 0),
+        };
+
+        var (plan, refusal) = await HumanCataloguePlanner.PlanAsync(read, CancellationToken.None);
+
+        Assert.Null(plan);
+        Assert.StartsWith("the skeleton group was refused: RaceMismatch, the look's identity and Penumbra's base skeleton disagree; capture again after checking the look", refusal, StringComparison.Ordinal);
+        Assert.Contains("[codes compared: character c1701 (from the game object's customize data); Penumbra base skeleton c1801. " +
+            "The codes show which sources disagree, not why.]", refusal, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task ASwappedGroupMemberRefusesTheCapture()
     {
         var read = Read(Swap(BaseSklb, "chara/human/c0101/skeleton/base/b0001/skl_c0101b0001.sklb"), Local(Write("a.mdl", Bytes(9)), Model));
@@ -356,21 +372,87 @@ public sealed class HumanCatalogueTests : IDisposable
     {
         Directory.CreateDirectory(Path.Combine(catalogue, "blobs"));
         Directory.CreateDirectory(Path.Combine(catalogue, "entries"));
-        var leftover = Path.Combine(catalogue, "blobs", "x.tmp");
+        // A name the store makes (a blob's hash and a GUID). A foreign .tmp is kept (Codex's review of 30583d4: own names only).
+        var leftover = Path.Combine(catalogue, "blobs", new string('b', 64) + "." + Guid.NewGuid().ToString("N") + ".tmp");
+        var foreign = Path.Combine(catalogue, "blobs", "x.tmp");
         var kept = Path.Combine(catalogue, "blobs", new string('a', 64) + ".blob");
         File.WriteAllBytes(leftover, [1]);
+        File.WriteAllBytes(foreign, [1]);
         File.WriteAllBytes(kept, [1]);
 
         _ = new HumanCatalogueStore(catalogue);
 
         Assert.False(File.Exists(leftover));
+        Assert.True(File.Exists(foreign));
         Assert.True(File.Exists(kept));
     }
 
     [Fact]
-    public void TheDefaultLimitIsTwoGibibytes() => Assert.Equal(2L * 1024 * 1024 * 1024, HumanCatalogueStore.DefaultLimitBytes);
+    public void TheDefaultLimitIsTwentyGibibytesForTheStoreAndItsReadOnlyListing()
+    {
+        // The owner's decision of 2026-12-06: exactly 21,474,836,480 bytes, separate from the download cache's own limit.
+        Assert.Equal(21_474_836_480L, HumanCatalogueStore.DefaultLimitBytes);
+        Assert.Equal(20L * 1024 * 1024 * 1024, HumanCatalogueStore.DefaultLimitBytes);
+        Assert.Equal(HumanCatalogueStore.DefaultLimitBytes, new HumanCatalogueStore(catalogue).LimitBytes);
+        Assert.Equal(HumanCatalogueStore.DefaultLimitBytes, HumanCatalogueStore.ListReadOnly(catalogue).LimitBytes);
+        Assert.Empty(Directory.EnumerateFiles(catalogue, "*", SearchOption.AllDirectories));
+    }
 
     // ---------- the capture ----------
+
+    // ---------- the capture's identity: Glamourer's structured state ----------
+
+    [Fact]
+    public async Task ACaptureTakesItsIdentityFromGlamourersStateNotTheGameObject()
+    {
+        // The game object still reads Hyur, Midlander, male, body 1; Glamourer's state and Penumbra's base skeleton are Viera (c1801).
+        var store = new HumanCatalogueStore(catalogue);
+        var read = FullRead() with { Race = new AppearanceCharacterRace(1, 1, 0), BodyType = 1 };
+
+        var result = await HumanCatalogueCapture.CaptureAsync("Rsc One", store, Reads(read, read), () => Now, CancellationToken.None);
+
+        Assert.Null(result.Refusal);
+        var entry = result.Entry!;
+        Assert.Equal(((byte)8, (byte)15, (byte)1, (byte)2), (entry.Race, entry.Tribe, entry.Sex, entry.BodyType));
+        Assert.Equal(Viera, entry.Skeleton!.RaceCode);
+        // The stored reference decodes against the stored identity, as the spawn requires.
+        var (initialization, contradiction) = HumanCustomizeInitialization.Decode(entry.GlamourerReference, entry.Race, entry.Tribe, entry.Sex, entry.BodyType);
+        Assert.Null(contradiction);
+        Assert.NotNull(initialization);
+        Assert.Contains(result.Lines, line => line.StartsWith("customize 8/15/1, body 2 (from Glamourer's structured state)", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ACaptureWhoseGlamourerStateAndPenumbraDisagreeIsStillRefused()
+    {
+        // Glamourer's state is Viera, Rava, male (c1701); Penumbra's one base skeleton is c1801.
+        var store = new HumanCatalogueStore(catalogue);
+        var read = FullRead() with { GlamourerReference = CustomizeReferences.For(Look(8, 15, 0, 1)) };
+
+        var result = await HumanCatalogueCapture.CaptureAsync("Rsc One", store, Reads(read, read), () => Now, CancellationToken.None);
+
+        Assert.Null(result.Entry);
+        Assert.StartsWith("the skeleton group was refused: RaceMismatch, ", result.Refusal, StringComparison.Ordinal);
+        Assert.Contains("[codes compared: character c1701 (from Glamourer's structured state); Penumbra base skeleton c1801. ", result.Refusal,
+            StringComparison.Ordinal);
+        Assert.Empty(Directory.EnumerateFiles(Path.Combine(catalogue, "entries")));
+    }
+
+    [Theory]
+    [InlineData("{\"FileVersion\":1,\"Equipment\":{}}", "the entry's Glamourer reference has no Customize")]
+    [InlineData("not json", "the entry's Glamourer reference is not valid JSON")]
+    public async Task ACaptureWithoutACompleteGlamourerIdentityIsRefusedBeforeAnyFileIsStored(string reference, string why)
+    {
+        var store = new HumanCatalogueStore(catalogue);
+        var read = FullRead() with { GlamourerReference = reference };
+
+        var result = await HumanCatalogueCapture.CaptureAsync("Rsc One", store, Reads(read, read), () => Now, CancellationToken.None);
+
+        Assert.Null(result.Entry);
+        Assert.Equal($"Glamourer's structured state gives no complete identity ({why})", result.Refusal);
+        Assert.Empty(Directory.EnumerateFiles(Path.Combine(catalogue, "entries")));
+        Assert.Empty(Directory.EnumerateFiles(Path.Combine(catalogue, "blobs")));
+    }
 
     [Fact]
     public async Task ACaptureWritesOneImmutableEntryWithNoLocalPath()
@@ -719,6 +801,53 @@ public sealed class HumanCatalogueTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task AListedFileOfExactlyTheP256LimitIsValidAndOneByteMoreIsAnInvalidFileList()
+    {
+        var store = new HumanCatalogueStore(catalogue);
+        var read = FullRead();
+        var entry = (await HumanCatalogueCapture.CaptureAsync("Rsc One", store, Reads(read, read), () => Now, CancellationToken.None)).Entry!;
+        Assert.Null(HumanCatalogueEntryCodec.Problem(entry));
+
+        // The first listed file declared at a size, with the byte count kept consistent.
+        HumanCatalogueEntry Sized(long size)
+        {
+            var first = entry.Blobs[0];
+            var blobs = entry.Blobs.Select((blob, index) => index == 0 ? blob with { Size = size } : blob).ToArray();
+            return entry with { Blobs = blobs, Counts = entry.Counts with { Bytes = entry.Counts.Bytes - first.Size + size } };
+        }
+
+        Assert.Null(HumanCatalogueEntryCodec.Problem(Sized(AppearanceLimits.MaximumBlobBytes)));
+        Assert.Equal("invalid file list", HumanCatalogueEntryCodec.Problem(Sized(AppearanceLimits.MaximumBlobBytes + 1)));
+    }
+
+    [Fact]
+    public async Task ASavedLookFileOfExactlyTheP256LimitIsCapturedAndOneByteMoreIsRefusedWhileItIsHashed()
+    {
+        // This capture reads no length first: only the count of bytes hashed
+        // can pass the limit. The files are sized, never written (they read as zeros).
+        var (refusedPlan, refusal) = await HumanCataloguePlanner.PlanAsync(
+            Read(Local(SizedFile("over.mdl", AppearanceLimits.MaximumBlobBytes + 1), Model)), CancellationToken.None);
+        Assert.Null(refusedPlan);
+        Assert.Equal($"a mod file could not be stored ({Model}: {AppearanceCaptureExclusion.TooLarge})", refusal);
+
+        // FullRead with its model at exactly the limit.
+        var exact = Read(
+            Local(Write("ivcs/base.sklb", Sklb()), BaseSklb),
+            Local(Write("ivcs/human.pbd", Pbd()), ReportedDeformer),
+            Local(SizedFile("exact.mdl", AppearanceLimits.MaximumBlobBytes), Model),
+            Local(Write("fx.avfx", Bytes(300)), Effect),
+            Swap(Hair, OtherHair),
+            Vanilla("chara/common/texture/sample_a.tex"));
+        var store = new HumanCatalogueStore(catalogue);
+        var result = await HumanCatalogueCapture.CaptureAsync("Rsc One", store, Reads(exact, exact), () => Now, CancellationToken.None);
+        Assert.Null(result.Refusal);
+        var entry = result.Entry!;
+        Assert.Contains(entry.Blobs, blob => blob.Size == AppearanceLimits.MaximumBlobBytes);
+        Assert.Null(HumanCatalogueEntryCodec.Problem(entry));
+        Assert.True(Assert.Single(store.List().Entries).Complete);
+    }
+
     [Theory]
     [InlineData("capture Rsc One", true, "Rsc One", false)]
     [InlineData("capture Rsc One CP with-customize+", true, "Rsc One CP", true)]
@@ -731,13 +860,422 @@ public sealed class HumanCatalogueTests : IDisposable
     [InlineData("spawn Rsc One", false, "", false)]
     public void TheCaptureStepTakesTheFlagOnlyAsItsLastWord(string step, bool parsed, string label, bool withProfile)
     {
-        Assert.Equal(parsed, HumanCatalogueCaptureCommand.TryParse(step, out var foundLabel, out var foundFlag));
+        Assert.Equal(parsed, HumanCatalogueCaptureCommand.TryParse(step, out var foundLabel, out HumanCatalogueProfileMode foundMode));
         Assert.Equal(label, foundLabel);
-        Assert.Equal(withProfile, foundFlag);
+        Assert.Equal(withProfile, foundMode == HumanCatalogueProfileMode.Required);
     }
 
     [Fact]
     public void TheFlagCannotBePartOfALabel() => Assert.Null(HumanCatalogueLabel.Normalize("with-customize+", out _));
+
+    // ---------- Candidate S: the Save button's current profile ----------
+
+    [Theory]
+    [InlineData("capture Rsc One CP current-customize+", true, "Rsc One CP", HumanCatalogueProfileMode.Current)]
+    [InlineData("capture Rsc One CP with-customize+", true, "Rsc One CP", HumanCatalogueProfileMode.Required)]
+    [InlineData("capture Rsc One", true, "Rsc One", HumanCatalogueProfileMode.None)]
+    [InlineData("capture Rsc One current-customize", true, "Rsc One current-customize", HumanCatalogueProfileMode.None)]
+    [InlineData("capture  current-customize+", false, "", HumanCatalogueProfileMode.Current)]
+    public void TheSaveButtonsStepTakesTheCurrentFlagOnlyAsItsLastWord(string step, bool parsed, string label, HumanCatalogueProfileMode mode)
+    {
+        Assert.Equal(parsed, HumanCatalogueCaptureCommand.TryParse(step, out var foundLabel, out HumanCatalogueProfileMode foundMode));
+        Assert.Equal(label, foundLabel);
+        Assert.Equal(mode, foundMode);
+        Assert.Null(HumanCatalogueLabel.Normalize("current-customize+", out _));
+    }
+
+    [Fact]
+    public async Task ACurrentCaptureStoresTheActiveProfileExactlyAsTheRequiredOne()
+    {
+        var store = new HumanCatalogueStore(catalogue);
+        var read = WithProfile(FullRead());
+
+        var result = await HumanCatalogueCapture.CaptureAsync("Rsc One CP", store, Reads(read, read), () => Now, CancellationToken.None, currentProfile: true);
+
+        Assert.Null(result.Refusal);
+        var entry = result.Entry!;
+        Assert.Equal(HumanCatalogueEntry.ProfileFormat, entry.Format);
+        Assert.Equal(HumanCatalogueEntry.OwnerApproved, entry.ProfileSource);
+        Assert.Equal(read.Profile!.Profile, entry.Profile);
+        Assert.Equal(ProfileSample.Counts, entry.ProfileCounts);
+        Assert.StartsWith("profile: owner-approved (active), id 5a17c0de, 3 bone(s)", result.Lines[^1], StringComparison.Ordinal);
+        Assert.Equal(0, store.Uses);
+    }
+
+    [Theory]
+    [InlineData(HumanCatalogueProfileReader.NotLoaded)]
+    [InlineData(HumanCatalogueProfileReader.NoActiveProfile)]
+    public async Task ACurrentCaptureWithAConfirmedAbsenceInBothReadsSavesWithoutAProfileAndSaysSo(string absent)
+    {
+        var store = new HumanCatalogueStore(catalogue);
+        var read = FullRead() with { ProfileAbsent = absent };
+
+        var result = await HumanCatalogueCapture.CaptureAsync("Rsc One", store, Reads(read, read), () => Now, CancellationToken.None, currentProfile: true);
+
+        Assert.Null(result.Refusal);
+        var entry = result.Entry!;
+        Assert.Equal(HumanCatalogueEntry.CurrentFormat, entry.Format);
+        Assert.Equal(HumanCatalogueEntry.NoProfile, entry.ProfileSource);
+        Assert.Null(entry.Profile);
+        Assert.Equal($"profile: none stored ({absent}, in both reads); temporary profiles, the editor and the global default profile cannot be read",
+            result.Lines[^1]);
+        var bytes = File.ReadAllBytes(Assert.Single(Directory.EnumerateFiles(Path.Combine(catalogue, "entries"))));
+        Assert.DoesNotContain("\"profile\"", Encoding.UTF8.GetString(bytes), StringComparison.Ordinal);
+        Assert.DoesNotContain(absent, Encoding.UTF8.GetString(bytes), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ACurrentCaptureWhoseProfileReadFailedIsRefusedAndNeverSavedWithoutAProfile()
+    {
+        var store = new HumanCatalogueStore(catalogue);
+        const string failed = "Customize+ profile: a read failed (InvalidOperationException)";
+        var refused = await HumanCatalogueCapture.CaptureAsync("Rsc One", store,
+            _ => Task.FromResult(HumanCatalogueReadResult.Refused(failed)), () => Now, CancellationToken.None, currentProfile: true);
+        var plain = FullRead();
+        var neither = await HumanCatalogueCapture.CaptureAsync("Rsc One", store, Reads(plain, plain), () => Now, CancellationToken.None, currentProfile: true);
+        var both = WithProfile(plain) with { ProfileAbsent = HumanCatalogueProfileReader.NoActiveProfile };
+        var inconsistent = await HumanCatalogueCapture.CaptureAsync("Rsc One", store, Reads(both, both), () => Now, CancellationToken.None, currentProfile: true);
+
+        Assert.Equal(failed, refused.Refusal);
+        Assert.Equal("the Customize+ profile was not read", neither.Refusal);
+        Assert.Equal("the Customize+ profile read is not consistent", inconsistent.Refusal);
+        Assert.All(new[] { refused, neither, inconsistent }, result => Assert.Null(result.Entry));
+        Assert.Empty(Directory.EnumerateFiles(Path.Combine(catalogue, "entries")));
+        Assert.Equal(0, store.Uses);
+    }
+
+    [Theory]
+    [InlineData("present then absent", "your Customize+ profile changed during the capture")]
+    [InlineData("absent then present", "your Customize+ profile changed during the capture")]
+    [InlineData("absence reason changed", "the appearance changed during the capture")]
+    [InlineData("profile changed", "the appearance changed during the capture")]
+    public async Task ACurrentCaptureNeedsTheSameProfileOrTheSameAbsenceInBothReads(string how, string why)
+    {
+        var store = new HumanCatalogueStore(catalogue);
+        var plain = FullRead();
+        var present = WithProfile(plain);
+        var absent = present with { Profile = null, ProfileAbsent = HumanCatalogueProfileReader.NoActiveProfile };
+        var (first, second) = how switch
+        {
+            "present then absent" => (present, absent),
+            "absent then present" => (absent, present),
+            "absence reason changed" => (absent, absent with { ProfileAbsent = HumanCatalogueProfileReader.NotLoaded }),
+            _ => (present, WithProfile(plain, ProfileSample.Json.Replace("1.05", "1.06", StringComparison.Ordinal))),
+        };
+
+        var result = await HumanCatalogueCapture.CaptureAsync("Rsc One CP", store, Reads(first, second), () => Now, CancellationToken.None, currentProfile: true);
+
+        Assert.Null(result.Entry);
+        Assert.Equal(why, result.Refusal);
+        Assert.Empty(Directory.EnumerateFiles(Path.Combine(catalogue, "entries")));
+    }
+
+    [Fact]
+    public async Task AnAbsenceIsAcceptedOnlyInTheCurrentMode()
+    {
+        var store = new HumanCatalogueStore(catalogue);
+        var read = FullRead() with { ProfileAbsent = HumanCatalogueProfileReader.NoActiveProfile };
+
+        var required = await HumanCatalogueCapture.CaptureAsync("Rsc One", store, Reads(read, read), () => Now, CancellationToken.None, withProfile: true);
+        var none = await HumanCatalogueCapture.CaptureAsync("Rsc One", store, Reads(read, read), () => Now, CancellationToken.None);
+
+        Assert.Equal("the Customize+ profile was not read", required.Refusal);
+        Assert.Equal("a Customize+ profile was read without the flag", none.Refusal);
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            HumanCatalogueCapture.CaptureAsync("Rsc One", store, Reads(read), () => Now, CancellationToken.None, withProfile: true, currentProfile: true));
+    }
+
+    // ---------- Candidate S: rename and confirmed delete ----------
+
+    private async Task<(HumanCatalogueStore Store, HumanCatalogueEntry One, HumanCatalogueEntry Two)> TwoLooksSharingFiles()
+    {
+        var store = new HumanCatalogueStore(catalogue);
+        // FullRead writes the skeleton and deformer with fixed bytes and the model and effect with random ones:
+        // the two looks share two stored files and each has two of its own.
+        var one = FullRead();
+        var first = (await HumanCatalogueCapture.CaptureAsync("Rsc One", store, Reads(one, one), () => Now, CancellationToken.None)).Entry!;
+        var two = FullRead();
+        var second = (await HumanCatalogueCapture.CaptureAsync("Rsc Two", store, Reads(two, two), () => Now, CancellationToken.None)).Entry!;
+        Assert.Equal(2, first.Blobs.Select(blob => blob.Hash).Intersect(second.Blobs.Select(blob => blob.Hash)).Count());
+        Assert.Equal(4, first.Blobs.Count);
+        return (store, first, second);
+    }
+
+    private string EntryFile(HumanCatalogueEntry entry) => Path.Combine(catalogue, "entries", entry.EntryId.ToString("N") + ".json");
+
+    private string BlobFile(string hash) => Path.Combine(catalogue, "blobs", hash + ".blob");
+
+    [Fact]
+    public async Task ARenameRewritesOnlyTheLabelAndLeavesEveryOtherEntryAndFileUnchanged()
+    {
+        var (store, one, two) = await TwoLooksSharingFiles();
+        var twoBytes = File.ReadAllBytes(EntryFile(two));
+        var blobs = Directory.EnumerateFiles(Path.Combine(catalogue, "blobs")).Order(StringComparer.Ordinal).ToArray();
+
+        var (renamed, refusal) = await store.RenameAsync("rsc one", "  Rsc Prime ", CancellationToken.None);
+
+        Assert.True(renamed, refusal);
+        Assert.Equal(HumanCatalogueEntryCodec.Serialize(one with { Label = "Rsc Prime" }), File.ReadAllBytes(EntryFile(one)));
+        Assert.Equal(twoBytes, File.ReadAllBytes(EntryFile(two)));
+        Assert.Equal(blobs, Directory.EnumerateFiles(Path.Combine(catalogue, "blobs")).Order(StringComparer.Ordinal).ToArray());
+        Assert.Equal(2, Directory.EnumerateFiles(Path.Combine(catalogue, "entries")).Count());
+        Assert.Equal(one.EntryId, store.FindEntry("Rsc Prime", out _)!.EntryId);
+        Assert.Null(store.FindEntry("Rsc One", out _));
+        Assert.Equal(0, store.List().UnreadableEntries);
+    }
+
+    [Theory]
+    [InlineData("rsc two", "that name is already used")]
+    [InlineData("Rsc One", "the new name is the current name")]
+    [InlineData("", "a label is required")]
+    [InlineData("Rsc+One", "a label has only ASCII letters, digits, spaces and hyphens")]
+    public async Task ARenameToAnInvalidOrUsedNameIsRefusedWithNothingWritten(string name, string why)
+    {
+        var (store, one, _) = await TwoLooksSharingFiles();
+        var bytes = File.ReadAllBytes(EntryFile(one));
+
+        var (renamed, refusal) = await store.RenameAsync("Rsc One", name, CancellationToken.None);
+
+        Assert.False(renamed);
+        Assert.Equal(why, refusal);
+        Assert.Equal(bytes, File.ReadAllBytes(EntryFile(one)));
+        Assert.Empty(Directory.EnumerateFiles(Path.Combine(catalogue, "entries"), "*.tmp"));
+    }
+
+    [Fact]
+    public async Task ARenameMayChangeOnlyTheCaseAndAnUnknownLookIsRefused()
+    {
+        var (store, one, _) = await TwoLooksSharingFiles();
+
+        Assert.True((await store.RenameAsync("Rsc One", "RSC ONE", CancellationToken.None)).Renamed);
+        Assert.Equal("RSC ONE", store.FindEntry("rsc one", out _)!.Label);
+        Assert.Equal((false, "no saved look has that name"), await store.RenameAsync("Rsc Three", "Rsc Four", CancellationToken.None));
+        Assert.Equal(one.EntryId, store.FindEntry("RSC ONE", out _)!.EntryId);
+    }
+
+    // ---------- Grouped r5: the log kind of a rename's or delete's result line ----------
+
+    [Fact]
+    public async Task ACleanDeleteIsRoutineAndItsLineIsUnchanged()
+    {
+        var (store, one, _) = await TwoLooksSharingFiles();
+
+        var result = await store.DeleteAsync(one.ShortId, "rsc one", CancellationToken.None);
+
+        Assert.Equal(new HumanCatalogueDeleteResult(true, null, 2, 2, 0), result);
+        Assert.Equal((HumanCatalogueManageCommand.Deleted("Rsc One", one.ShortId, result), HumanCatalogueManageLog.Routine),
+            HumanCatalogueManageCommand.DeleteOutcome(" Rsc One ", one.ShortId, result));
+    }
+
+    [WindowsFact]
+    public async Task ADeleteThatCouldNotRemoveOneOfItsStoredFilesIsAProblem()
+    {
+        var (store, one, two) = await TwoLooksSharingFiles();
+        var own = one.Blobs.Select(blob => blob.Hash).First(hash => two.Blobs.All(other => other.Hash != hash));
+        HumanCatalogueDeleteResult result;
+
+        // Held open without delete sharing, so Windows refuses to delete it; the look itself is still deleted.
+        using (new FileStream(BlobFile(own), FileMode.Open, FileAccess.Read, FileShare.Read))
+            result = await store.DeleteAsync(one.ShortId, "Rsc One", CancellationToken.None);
+
+        Assert.Equal(new HumanCatalogueDeleteResult(true, null, 1, 2, 1), result);
+        Assert.False(File.Exists(EntryFile(one)));
+        Assert.True(File.Exists(BlobFile(own)));
+        Assert.Equal((HumanCatalogueManageCommand.Deleted("Rsc One", one.ShortId, result), HumanCatalogueManageLog.Problem),
+            HumanCatalogueManageCommand.DeleteOutcome("Rsc One", one.ShortId, result));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void ADeleteThatLeftFilesItCouldNotRemoveIsAProblemOnAnySystem(int notRemoved)
+    {
+        var partial = new HumanCatalogueDeleteResult(true, null, 1, 0, notRemoved);
+
+        Assert.Equal((HumanCatalogueManageCommand.Deleted("Rsc One", "0123abcd", partial), HumanCatalogueManageLog.Problem),
+            HumanCatalogueManageCommand.DeleteOutcome("Rsc One", "0123abcd", partial));
+        Assert.Equal(HumanCatalogueManageLog.Routine,
+            HumanCatalogueManageCommand.DeleteOutcome("Rsc One", "0123abcd", partial with { NotRemoved = 0 }).Log);
+    }
+
+    [Fact]
+    public async Task ARefusedDeleteIsAProblemWithItsLineUnchanged()
+    {
+        var (store, _, two) = await TwoLooksSharingFiles();
+
+        var refused = await store.DeleteAsync(two.ShortId, "Rsc One", CancellationToken.None);
+
+        Assert.False(refused.Deleted);
+        Assert.Equal(("delete refused: no saved look has that name and id (it may have been renamed or deleted); nothing was removed.",
+            HumanCatalogueManageLog.Problem), HumanCatalogueManageCommand.DeleteOutcome("Rsc One", two.ShortId, refused));
+    }
+
+    [Fact]
+    public async Task ARenameThatWasMadeIsRoutineAndARefusedOneIsAProblem()
+    {
+        var (store, _, _) = await TwoLooksSharingFiles();
+
+        var made = await store.RenameAsync("rsc one", "  Rsc Prime ", CancellationToken.None);
+        var refused = await store.RenameAsync("Rsc Prime", "rsc two", CancellationToken.None);
+
+        Assert.True(made.Renamed);
+        Assert.Equal(("renamed saved look \"rsc one\" to \"Rsc Prime\" on this PC. Its published copy, My appearances and any placed actor are not changed.",
+            HumanCatalogueManageLog.Routine), HumanCatalogueManageCommand.RenameOutcome("rsc one", "  Rsc Prime ", made.Renamed, made.Refusal));
+        Assert.False(refused.Renamed);
+        Assert.Equal(("rename refused: that name is already used.", HumanCatalogueManageLog.Problem),
+            HumanCatalogueManageCommand.RenameOutcome("Rsc Prime", "rsc two", refused.Renamed, refused.Refusal));
+    }
+
+    [Fact]
+    public async Task ADeleteRemovesTheLookAndOnlyTheFilesNoOtherLookUsesAndLeavesEarlierOrphans()
+    {
+        var (store, one, two) = await TwoLooksSharingFiles();
+        var orphan = BlobFile(new string('e', 64));
+        File.WriteAllBytes(orphan, [1, 2, 3]);
+        var twoBytes = File.ReadAllBytes(EntryFile(two));
+
+        var result = await store.DeleteAsync(one.ShortId, "rsc one", CancellationToken.None);
+
+        Assert.Equal(new HumanCatalogueDeleteResult(true, null, 2, 2, 0), result);
+        Assert.False(File.Exists(EntryFile(one)));
+        Assert.Equal(twoBytes, File.ReadAllBytes(EntryFile(two)));
+        Assert.All(two.Blobs, blob => Assert.True(File.Exists(BlobFile(blob.Hash))));
+        Assert.All(one.Blobs.Where(blob => two.Blobs.All(other => other.Hash != blob.Hash)), blob => Assert.False(File.Exists(BlobFile(blob.Hash))));
+        Assert.True(File.Exists(orphan));
+        var listed = Assert.Single(store.List().Entries);
+        Assert.Equal("Rsc Two", listed.Label);
+        Assert.True(listed.Complete);
+        Assert.Equal("deleted saved look \"Rsc One\" (" + one.ShortId + ") from this PC: 2 stored file(s) removed, 2 kept for other saved looks, " +
+            "0 could not be removed and are counted as unused. Its published copy, if any, and any placed actor are not changed.",
+            HumanCatalogueManageCommand.Deleted("Rsc One", one.ShortId, result));
+    }
+
+    [Fact]
+    public async Task AnUnreadableOtherEntryOrAMismatchedIdRefusesTheDeleteWithNothingRemoved()
+    {
+        var (store, one, two) = await TwoLooksSharingFiles();
+        var blobs = Directory.EnumerateFiles(Path.Combine(catalogue, "blobs")).Order(StringComparer.Ordinal).ToArray();
+
+        var wrongId = await store.DeleteAsync(two.ShortId, "Rsc One", CancellationToken.None);
+        File.WriteAllText(Path.Combine(catalogue, "entries", Guid.NewGuid().ToString("N") + ".json"), "{ not an entry");
+        var unreadable = await store.DeleteAsync(one.ShortId, "Rsc One", CancellationToken.None);
+
+        Assert.False(wrongId.Deleted);
+        Assert.Equal("no saved look has that name and id (it may have been renamed or deleted); nothing was removed", wrongId.Refusal);
+        Assert.False(unreadable.Deleted);
+        Assert.Equal("1 saved-look file(s) could not be read, and one might use the same files; nothing was removed", unreadable.Refusal);
+        Assert.True(File.Exists(EntryFile(one)));
+        Assert.True(File.Exists(EntryFile(two)));
+        Assert.Equal(blobs, Directory.EnumerateFiles(Path.Combine(catalogue, "blobs")).Order(StringComparer.Ordinal).ToArray());
+    }
+
+    [Fact]
+    public async Task ADeleteIsRefusedWhileAStoredFileIsHeldAndAdmittedOnceTheHoldIsReleased()
+    {
+        var (store, one, _) = await TwoLooksSharingFiles();
+        var (hold, problem) = await store.HoldAsync(one.Blobs[0], CancellationToken.None);
+        Assert.True(hold is not null, problem);
+        Assert.Equal(1, store.Uses);
+
+        var refused = await store.DeleteAsync(one.ShortId, "Rsc One", CancellationToken.None);
+        hold!.Dispose();
+        hold.Dispose();
+
+        Assert.Equal("a save, an upload or a held file is using the saved looks; nothing was removed", refused.Refusal);
+        Assert.True(File.Exists(EntryFile(one)));
+        Assert.Equal(0, store.Uses);
+        Assert.True((await store.DeleteAsync(one.ShortId, "Rsc One", CancellationToken.None)).Deleted);
+    }
+
+    [Fact]
+    public async Task AHoldThatFailsReleasesItsUse()
+    {
+        var store = new HumanCatalogueStore(catalogue);
+        var (hold, problem) = await store.HoldAsync(new HumanCatalogueBlob(new string('a', 64), 3), CancellationToken.None);
+
+        Assert.Null(hold);
+        Assert.Equal("is missing", problem);
+        Assert.Equal(0, store.Uses);
+    }
+
+    [Fact]
+    public async Task ADeleteIsRefusedWhileACaptureIsRunning()
+    {
+        var (store, one, _) = await TwoLooksSharingFiles();
+        HumanCatalogueDeleteResult? during = null;
+        var uses = -1;
+        var read = FullRead();
+
+        var result = await HumanCatalogueCapture.CaptureAsync("Rsc Three", store, async token =>
+        {
+            uses = store.Uses;
+            during ??= await store.DeleteAsync(one.ShortId, "Rsc One", token);
+            return new HumanCatalogueReadResult(read, null);
+        }, () => Now, CancellationToken.None);
+
+        Assert.Null(result.Refusal);
+        Assert.Equal(1, uses);
+        Assert.Equal("a save, an upload or a held file is using the saved looks; nothing was removed", during!.Refusal);
+        Assert.True(File.Exists(EntryFile(one)));
+        Assert.Equal(0, store.Uses);
+    }
+
+    [Theory]
+    [InlineData("rename Rsc One => Rsc Prime", true, "Rsc One", "Rsc Prime")]
+    [InlineData("rename Rsc One => ", false, "Rsc One", "")]
+    [InlineData("rename Rsc One => A => B", false, "", "")]
+    [InlineData("rename Rsc One", false, "", "")]
+    [InlineData("rename  => Rsc Prime", false, "", "Rsc Prime")]
+    public void TheRenameStepHasExactlyOneSeparator(string step, bool parsed, string label, string newLabel)
+    {
+        Assert.Equal(parsed, HumanCatalogueManageCommand.TryParseRename(step, out var foundLabel, out var foundNew));
+        Assert.Equal(label, foundLabel);
+        Assert.Equal(newLabel, foundNew);
+        Assert.Equal(parsed, HumanCatalogueManageCommand.IsManageStep(step));
+    }
+
+    [Theory]
+    [InlineData("delete-look 0a1b2c3d Rsc One", true, "0a1b2c3d", "Rsc One")]
+    [InlineData("delete-look 0A1B2C3D Rsc One", false, "", "")]
+    [InlineData("delete-look 0a1b2c3 Rsc One", false, "", "")]
+    [InlineData("delete-look 0a1b2c3d ", false, "", "")]
+    [InlineData("delete-look Rsc One", false, "", "")]
+    public void TheDeleteStepNamesAShortIdAndALabel(string step, bool parsed, string shortId, string label)
+    {
+        Assert.Equal(parsed, HumanCatalogueManageCommand.TryParseDelete(step, out var foundId, out var foundLabel));
+        Assert.Equal(shortId, foundId);
+        Assert.Equal(label, foundLabel);
+        Assert.True(HumanCatalogueManageCommand.IsManageStep(HumanCatalogueManageCommand.Redraw));
+        Assert.False(HumanCatalogueManageCommand.IsManageStep("redraw-self now"));
+    }
+
+    // ---------- Candidate S: Redraw my character ----------
+
+    [Fact]
+    public void RedrawMyCharacterCallsOnceForThePlayerOnly()
+    {
+        var calls = new List<ushort>();
+        Assert.Equal(HumanPlayerRedraw.Requested, HumanPlayerRedraw.Request(() => null, () => 7, calls.Add));
+        Assert.Equal(new ushort[] { 7 }, calls);
+    }
+
+    [Fact]
+    public void RedrawMyCharacterIsRefusedOrReportedWithoutARetry()
+    {
+        var calls = 0;
+        Assert.Equal("redraw refused: Penumbra is not available. Nothing was redrawn.",
+            HumanPlayerRedraw.Request(() => "Penumbra is not available", () => 7, _ => calls++));
+        Assert.Equal("redraw refused: your character was not found. Nothing was redrawn.",
+            HumanPlayerRedraw.Request(() => null, () => null, _ => calls++));
+        Assert.Equal(0, calls);
+        Assert.Equal("redraw failed (InvalidOperationException); it is not retried.",
+            HumanPlayerRedraw.Request(() => null, () => 7, _ =>
+            {
+                calls++;
+                throw new InvalidOperationException("a path C:/x");
+            }));
+        Assert.Equal(1, calls);
+    }
 
     // ---------- helpers ----------
 
@@ -756,8 +1294,18 @@ public sealed class HumanCatalogueTests : IDisposable
         Swap(Hair, OtherHair),
         Vanilla("chara/common/texture/sample_a.tex"));
 
+    /// <summary>Viera, Rava, female, body 2, as Glamourer's structured state writes it (the read's identity).</summary>
+    private static readonly string VieraReference = CustomizeReferences.For(Look(8, 15, 1, 2));
+
+    private static byte[] Look(byte race, byte tribe, byte sex, byte body)
+    {
+        var bytes = CustomizeReferences.Identity(race, tribe, sex);
+        bytes[2] = body;
+        return bytes;
+    }
+
     private HumanCatalogueRead Read(params AppearanceResourceEntry[] entries) =>
-        new(mods, entries, Convert.ToBase64String(Encoding.UTF8.GetBytes("synthetic glamourer state")), "{\"FileVersion\":1,\"Equipment\":{}}",
+        new(mods, entries, Convert.ToBase64String(Encoding.UTF8.GetBytes("synthetic glamourer state")), VieraReference,
             "synthetic-manipulations", VieraRava, 2, ["skeleton partials: 1", "skeleton 0: file 0000000000000000, bones 100"], Versions, "0:1:2");
 
     /// <summary>Each call returns the next read; the last one repeats.</summary>
@@ -778,6 +1326,16 @@ public sealed class HumanCatalogueTests : IDisposable
         var path = Path.Combine(mods, name);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         File.WriteAllBytes(path, bytes);
+        return path;
+    }
+
+    /// <summary>A file of <paramref name="length"/> bytes, sized but never written.</summary>
+    private string SizedFile(string name, long length)
+    {
+        var path = Path.Combine(mods, name);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        using (var file = File.Create(path))
+            file.SetLength(length);
         return path;
     }
 
@@ -826,4 +1384,13 @@ public sealed class HumanCatalogueTests : IDisposable
         public int GetHashCode(HumanCatalogueSkeleton? obj) => 0;
     }
 }
-#endif
+
+/// <summary>Runs only on Windows, where file sharing modes are enforced; reported as skipped elsewhere.</summary>
+file sealed class WindowsFactAttribute : FactAttribute
+{
+    public WindowsFactAttribute()
+    {
+        if (!OperatingSystem.IsWindows())
+            Skip = "Windows file sharing modes only; not run on this operating system.";
+    }
+}

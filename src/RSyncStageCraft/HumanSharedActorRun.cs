@@ -1,4 +1,5 @@
-#if RSC_DEVELOPMENT
+using System.Collections.Concurrent;
+using System.Numerics;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using RSyncStageCraft.Adapters;
@@ -10,40 +11,80 @@ using RSyncStageCraft.Core.Furniture;
 using RSyncStageCraft.Core.Location;
 using RSyncStageCraft.Core.Protocol;
 using RSyncStageCraft.Core.Receiver;
+using RSyncStageCraft.Core.Storage;
+using RSyncStageCraft.Core.Diagnostics;
 
 namespace RSyncStageCraft;
 
-/// <summary>What HV-6 needs from the connection: the appearance transfer and cache, the object sends, the account and the place.</summary>
+/// <summary>
+/// What HV-6 needs from the connection: the storage sessions (each with its appearance transfer, cache and store), the object
+/// sends, the account and the place.
+/// I1: the connection state, for the Upload entry gate (SyncReady); unknown is treated as not SyncReady.
+/// Upload &amp; Publish: the human-look selection Actors reads, and the synced connection's serial
+/// (<c>ServerConnectionService.SessionSerial</c>), which ties the action's completion to the connection it started on.
+/// Live data root (design r6, section 4): each preparation, share, unshare and editor send is one top-level storage operation
+/// (<paramref name="Operations"/>), and works in the one session it captured at its start (<paramref name="Sessions"/>).
+/// Null sessions only under the host test seam, whose ports download nothing.
+/// </summary>
 internal sealed record HumanSharedServices(
-    AppearanceTransferClient Transfer,
-    AppearanceBlobCache Cache,
+    StorageSessionSource? Sessions,
     FurnitureEditor Editor,
     Func<RscUserId?> Self,
-    Func<SceneLocation?> Here);
+    Func<SceneLocation?> Here,
+    Func<ServerConnectionState>? State = null,
+    HumanLookSelection? Looks = null,
+    Func<long>? Session = null,
+    StorageOperations? Operations = null);
 
 /// <summary>
-/// HV-6 only: the shared human actor's connected host and its steps, a Debug
-/// build loaded as a dev plugin only (a Release build binds
-/// <see cref="UnavailableHumanActorHost"/>). It is composed by
-/// <see cref="HumanCatalogueRun"/>, whose <c>/rschv5</c> command routes HV-6's
-/// steps here.
+/// HV-6: the shared human actor's connected host and its steps, in both
+/// builds (<see cref="UnavailableHumanActorHost"/> is bound only when it
+/// could not be composed). It is composed by
+/// <see cref="HumanCatalogueRun"/>, whose step queue routes HV-6's steps
+/// here.
 /// <list type="bullet">
-/// <item>The host: given the desired shared humans on every framework update,
-/// it draws at most one, the first in object-id order whose scene is the
-/// player's current scene, while no GPose, cutscene or loading screen is
-/// active and no other RSC actor or puppet exists. It downloads and verifies
-/// the bundle into the appearance cache, holds every blob there, rebuilds an
-/// in-memory entry (format <c>hv6-shared-1</c>, never written to the
-/// catalogue) and spawns it through HV-5's unchanged sequence at the shared
-/// position and yaw. A later revision moves it; a delete, another scene, a
-/// suppression or the session's end removes it. The holds are released last,
-/// only once the actor's deletion and the collection's removal are both
-/// confirmed; otherwise retained with the journal and detached at unload.</item>
+/// <item>The host (C20): given the desired shared humans on every framework
+/// update, it draws every one whose scene is the player's current scene, up to
+/// the shared actor limit with the creatures (20, in any mix), while no GPose,
+/// cutscene or loading screen is active. Humans are admitted in object-id
+/// order while the client's ledger has a free place, and an admitted human
+/// keeps its place. Each has its own pipeline, keyed by its object id: it
+/// downloads and verifies the bundle into the appearance cache, holds every
+/// blob there through its own hold set, rebuilds an in-memory entry (format
+/// <c>hv6-shared-1</c>, never written to the catalogue) and spawns it through
+/// HV-5's unchanged sequence, in its own baseline with its own Penumbra,
+/// Glamourer and Customize+ stages, at the shared position and yaw. A later
+/// revision moves it; a delete, another scene, a suppression or the session's
+/// end removes it. At most one scheduled step (a spawn, draw, apply,
+/// assignment, redraw, move or removal) is taken per update across the
+/// pipelines (<see cref="HumanStepScheduler"/>); every safety check runs on
+/// every update. Each pipeline's holds are released last, only once its
+/// actor's deletion and its collection's removal are both confirmed;
+/// otherwise retained through the one <see cref="HumanRetentionCoordinator"/>,
+/// which writes the union to the journal, blocks new humans for the rest of
+/// the load, and detaches every handle at unload.</item>
 /// <item>The sender's steps: <c>share</c>, <c>unshare</c>,
 /// <c>place-shared</c>, <c>move-shared</c>, <c>remove-shared</c> and
 /// <c>shared-status</c>. A local entry is read only; its package is a
 /// format-3 bundle; placement, editing and removal are the bundle owner's
 /// only (the server checks).</item>
+/// <item>I1: <c>upload</c> uploads an entry's package as an own bundle and
+/// sends no publication edit (a new bundle starts private; an identical
+/// existing one keeps its state); the Actors tab places, moves and deletes
+/// through this run's senders; and each tick ends by publishing an
+/// immutable status snapshot (<see cref="HostStatus"/>) built only from the
+/// state above. None of these changes the spawn, confirmation or cleanup
+/// sequence.</item>
+/// <item>Protocol 8: each human is drawn with its weapon visibility. As saved
+/// look applies the stored Glamourer state unchanged; Hidden and Shown apply
+/// M1a's in-memory copy (<see cref="HumanWeaponDisplay.Payload"/>), made in
+/// the background preparation with C20's limits and slots unchanged. The
+/// value a pipeline was admitted with is fixed for it. A later revision with
+/// another value takes the existing removal path, and the human is admitted
+/// again through <see cref="HumanSharedAdmission"/> with a fresh preparation:
+/// a brief local redraw at the same shared object, place and facing. A
+/// preparation result for a pipeline that has left (a success or a failure)
+/// is never applied, and a display change clears that human's refusal.</item>
 /// </list>
 /// Its records go to the Dalamud log with no name, address, path, key, full
 /// hash or receipt: objects and bundles by their first 8 hex characters only.
@@ -52,45 +93,167 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
 {
     internal const string LogPrefix = "RSC HV-6 ";
 
-    /// <summary>HV-6's own temporary mod tag and collection name.</summary>
+    /// <summary>
+    /// HV-6's own temporary mod tag and collection name. C20: each human
+    /// pipeline uses it with its own suffix (<see cref="PenumbraNameFor"/>), so
+    /// no two pipelines share a name.
+    /// </summary>
     internal const string PenumbraName = "RSC HV-6";
 
     /// <summary>HV-6's retention journal folder, beside the HV-5 catalogue (never inside it).</summary>
     internal const string HoldFolder = "hv6-shared";
 
-    private readonly IFramework framework;
-    private readonly IDalamudPluginInterface pluginInterface;
+    // C20 r1: the plugin interface for the plugin-list subscription (null under the host test seam).
+    private readonly IDalamudPluginInterface? pluginInterface;
+    // C20 r1: the host's native, provider, framework and preparation calls (production: NativePorts, built in the constructor).
+    private readonly IHumanSharedHostPorts ports;
     private readonly Func<string?> sceneExit;
+    // Coexistence: the creature host's current places (owned plus unresolved); read only before a new shared human is admitted.
+    private readonly Func<int>? creaturePlaces;
     private readonly Func<HumanCatalogueStore> store;
     private readonly Func<HumanCatalogueVersions> versions;
     private readonly HumanSharedServices services;
     private readonly Action<string> log;
-    private readonly string? loadRefusal;
-    private readonly HumanActorNativeBackend backend = new();
-    private readonly HumanActorPenumbraIpc penumbraIpc;
-    private readonly HumanActorBaseline baseline;
-    private readonly HumanCatalogueHoldSet holds;
-    private readonly HumanCatalogueSpawnSession session;
+    // Live data root: the current session's refusal (with the shared journal's), read when it is needed.
+    private readonly Func<string?> loadRefusal;
+    // C20: one retention coordinator for the hold root, one scheduler token for every human pipeline.
+    private readonly HumanRetentionCoordinator retention;
+    private readonly HumanStepScheduler scheduler = new();
     private readonly object gate = new();
     private readonly CancellationTokenSource stopping = new();
+    // C20: one pipeline per human object id; written on the game thread under the gate.
+    private readonly Dictionary<RscObjectId, Pipeline> pipelines = [];
     private readonly Dictionary<RscObjectId, string> refused = [];
+    // Protocol 8: the weapon visibility each refusal was latched for; a desired human with another value is tried again.
+    private readonly Dictionary<RscObjectId, HumanWeaponVisibility> refusedFor = [];
+
+    /// <summary>
+    /// Protocol 8 (game thread): humans whose pipeline left for a new weapon
+    /// setting and that are not admitted again yet. Admission considers them
+    /// first, so a redraw takes back the place it held instead of losing it to
+    /// a human that was waiting.
+    /// </summary>
+    private readonly HashSet<RscObjectId> redrawing = [];
+    // Protocol 8: each bundle's saved weapon setting, read from its reference in a preparation (bundles are immutable); for the UI only.
+    private readonly ConcurrentDictionary<string, HumanSavedWeapon> savedWeapons = new(StringComparer.Ordinal);
+    // I1: humans this host drew and removed for the scene rule, while that rule still holds (status only).
+    private readonly Dictionary<RscObjectId, string> removed = [];
+    // C20: desired humans of this scene not yet admitted, with the reason (status only).
+    private readonly Dictionary<RscObjectId, string> waiting = [];
+    // TP (Codex finding 2): this tick's place queue, in the planner's order; cleared with waiting (status only).
+    private readonly List<RscObjectId> placeQueue = [];
+    private HumanHostStatusSnapshot hostStatus = HumanHostStatusSnapshot.Empty;
+    private bool statusFailed;
+    private int uploadsEnded;
+    // TP: the running upload's stage and the last outcome line, one immutable record.
+    private readonly HumanUploadView uploadView = new();
     private HumanActorDesiredView latest = HumanActorDesiredView.Empty;
-    private Tracked? current;
-    private (RscObjectId ObjectId, HumanCatalogueSpawnReady Ready)? prepared;
-    private (RscObjectId ObjectId, string Refusal)? preparationRefused;
     private Task? command;
     private string? waitingReason;
     private volatile bool shutDown;
     private long generation;
+    private long admissions;
     private bool subscribed;
+    // C20: the first STOP any pipeline latched (the existing path: no new human until unload), and the
+    // unresolved objects of pipelines that ended (their places stay reserved until unload).
+    private string? hostStop;
+    private long endedUnresolved;
+    // C20 r1 (F1): preparations in flight on this client, counted from the grant of a slot until the preparation task
+    // ends (a cancelled one keeps its slot until it has actually ended), under the gate.
+    private int preparing;
 
-    /// <summary>The one shared human this host follows: prepared, then spawned (<see cref="Started"/>).</summary>
-    private sealed class Tracked(HumanActorState state, CancellationTokenSource cancel)
+    /// <summary>
+    /// C20 r1 (F1): at most this many shared-human preparations (bundle
+    /// download and verification, then the spawn preparation) run at once on
+    /// this client. Two clients therefore send at most four concurrent
+    /// appearance requests, within the unchanged server's eight. A human
+    /// waiting for a slot keeps its admission and its place; the wait is
+    /// never a failure and has no deadline. Nothing is retried.
+    /// </summary>
+    internal const int PreparationSlots = 2;
+
+    /// <summary>Protocol 8: at most this many bundles' saved weapon settings are kept for the UI in one load.</summary>
+    internal const int SavedWeaponEntries = 256;
+
+    /// <summary>Protocol 8: why a drawn human leaves for its redraw.</summary>
+    internal const string DisplayChanged = "its weapon setting changed; it is drawn again";
+
+    /// <summary>
+    /// C20: one shared human's own pipeline: its preparation and cancellation,
+    /// its baseline (puppet and slot), its Penumbra stage (collection and mod),
+    /// its Glamourer stage (key and lock), its Customize+ stage (receipt), its
+    /// hold set (opened by the coordinator) and its spawn session. No pipeline
+    /// reads or writes another's. A preparation result is matched by object id
+    /// and admission number, so a late one is never applied to another human.
+    /// </summary>
+    private sealed class Pipeline(HumanActorState state, long admission, CancellationTokenSource cancel)
     {
         public HumanActorState State { get; set; } = state;
+        public long Admission { get; } = admission;
+
+        /// <summary>
+        /// Protocol 8: the weapon visibility this pipeline was admitted, prepared
+        /// and spawned with. It never changes: <see cref="State"/> follows later
+        /// revisions, so it cannot hold the applied value.
+        /// </summary>
+        public HumanWeaponVisibility Visibility { get; } = state.WeaponVisibility;
         public CancellationTokenSource Cancel { get; } = cancel;
         public bool Started { get; set; }
+
+        /// <summary>C20: no longer wanted here; its removal waits for a release step.</summary>
+        public string? Leaving { get; set; }
+
+        /// <summary>Set by the preparation, under the host's gate.</summary>
+        public HumanCatalogueSpawnReady? Prepared { get; set; }
+
+        /// <summary>Protocol 8: the Glamourer payload for <see cref="Visibility"/>, set and cleared with <see cref="Prepared"/>.</summary>
+        public HumanGlamourerPayload? PreparedGlamourer { get; set; }
+
+        public string? PreparationRefused { get; set; }
+
+        private StorageSessionUse? storageUse;
+
+        /// <summary>
+        /// Live data root: the session the preparation captured, kept with its
+        /// result until the hold set is tagged and has taken the files.
+        /// </summary>
+        public StorageSessionUse? StorageUse => Volatile.Read(ref storageUse);
+
+        public void KeepStorageUse(StorageSessionUse? use) => Interlocked.Exchange(ref storageUse, use)?.Dispose();
+
+        public void DropStorageUse() => Interlocked.Exchange(ref storageUse, null)?.Dispose();
+
+        /// <summary>C20 r1 (F1): admitted, waiting for a preparation slot (game thread).</summary>
+        public bool AwaitingSlot { get; set; } = true;
+
+        private AppearanceDownloadProgress? download;
+
+        /// <summary>
+        /// TP: this pipeline's own last download report (display only). It is
+        /// written only by this pipeline's preparation, through a sink that
+        /// holds this instance, so a later pipeline for the same id never sees
+        /// an older preparation's figures; it leaves with the pipeline.
+        /// </summary>
+        public AppearanceDownloadProgress? Download => Volatile.Read(ref download);
+
+        public void Report(AppearanceDownloadProgress progress) => Volatile.Write(ref download, progress);
+
+        public HumanActorBaseline Baseline { get; set; } = null!;
+        public HumanActorPenumbraStage Penumbra { get; set; } = null!;
+        public HumanCatalogueHoldSet Holds { get; set; } = null!;
+        public HumanCatalogueSpawnSession Session { get; set; } = null!;
+        public RscObjectId ObjectId => State.ObjectId;
         public string Short => ShortId(State.ObjectId);
+
+        /// <summary>The pipeline's own unresolved objects: its baseline's unconfirmed deletions and residue.</summary>
+        public int Unresolved => (int)Math.Min((long)Baseline.UnconfirmedDeletions + Baseline.Residue, int.MaxValue);
+    }
+
+    /// <summary>C20: a pipeline's gate on the shared token; a leaving pipeline takes no progress step.</summary>
+    private sealed class PipelineGate(HumanStepScheduler scheduler, Pipeline pipeline) : IHumanActorStepGate
+    {
+        public bool Request(HumanStepClass stepClass) =>
+            (stepClass != HumanStepClass.Progress || pipeline.Leaving is null) && scheduler.Request(pipeline.ObjectId.Value, stepClass);
     }
 
     internal HumanSharedActorRun(
@@ -105,50 +268,193 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         HumanCatalogueProcess process,
         HumanSharedServices services,
         Action<string> log,
-        string? loadRefusal = null)
+        Func<string?>? loadRefusal = null,
+        Func<int>? creaturePlaces = null)
     {
-        this.pluginInterface = pluginInterface ?? throw new ArgumentNullException(nameof(pluginInterface));
-        this.framework = framework ?? throw new ArgumentNullException(nameof(framework));
+        ArgumentNullException.ThrowIfNull(framework);
         ArgumentNullException.ThrowIfNull(data);
         ArgumentNullException.ThrowIfNull(playerState);
+        this.creaturePlaces = creaturePlaces;
+        this.pluginInterface = pluginInterface ?? throw new ArgumentNullException(nameof(pluginInterface));
         this.sceneExit = sceneExit ?? throw new ArgumentNullException(nameof(sceneExit));
         this.store = store ?? throw new ArgumentNullException(nameof(store));
         this.versions = versions ?? throw new ArgumentNullException(nameof(versions));
         this.services = services ?? throw new ArgumentNullException(nameof(services));
         this.log = log ?? throw new ArgumentNullException(nameof(log));
-        this.loadRefusal = loadRefusal;
+        this.loadRefusal = loadRefusal ?? (() => null);
         ArgumentException.ThrowIfNullOrWhiteSpace(holdRoot);
-        penumbraIpc = new HumanActorPenumbraIpc(pluginInterface);
+        // The native backend, the three adapters and the world data: built here only, shared by every pipeline.
+        var backend = new HumanActorNativeBackend();
+        var penumbraIpc = new HumanActorPenumbraIpc(pluginInterface);
         var glamourerIpc = new HumanActorGlamourerIpc(pluginInterface, () => Interlocked.Read(ref generation));
         var customizePlusIpc = new HumanActorCustomizePlusIpc(pluginInterface, () => Interlocked.Read(ref generation));
-        var penumbra = new HumanActorPenumbraStage(penumbraIpc, log, LogPrefix)
+        ports = new NativePorts(framework, backend, penumbraIpc, glamourerIpc, customizePlusIpc, new HumanActorWorldData(data, playerState), versions);
+        retention = new HumanRetentionCoordinator(holdRoot, process, log, LogPrefix);
+    }
+
+    /// <summary>
+    /// C20 r1 (F2): the host test seam. The same host, with
+    /// <paramref name="ports"/> in place of the native backend, the provider
+    /// adapters, the framework and the bundle download; no plugin-list
+    /// subscription. Every coordination path (Tick, admission, the preparation
+    /// queue, Leave, Retire, PrepareAsync, Shutdown, the senders) is the
+    /// production code. Tests only.
+    /// </summary>
+    internal HumanSharedActorRun(
+        IHumanSharedHostPorts ports,
+        Func<string?> sceneExit,
+        Func<HumanCatalogueStore> store,
+        Func<HumanCatalogueVersions> versions,
+        HumanRetentionCoordinator retention,
+        HumanSharedServices services,
+        Action<string> log,
+        Func<string?>? loadRefusal = null,
+        Func<int>? creaturePlaces = null)
+    {
+        this.ports = ports ?? throw new ArgumentNullException(nameof(ports));
+        this.creaturePlaces = creaturePlaces;
+        this.sceneExit = sceneExit ?? throw new ArgumentNullException(nameof(sceneExit));
+        this.store = store ?? throw new ArgumentNullException(nameof(store));
+        this.versions = versions ?? throw new ArgumentNullException(nameof(versions));
+        this.retention = retention ?? throw new ArgumentNullException(nameof(retention));
+        this.services = services ?? throw new ArgumentNullException(nameof(services));
+        this.log = log ?? throw new ArgumentNullException(nameof(log));
+        this.loadRefusal = loadRefusal ?? (() => null);
+    }
+
+    /// <summary>
+    /// C20: the temporary mod tag and collection name of the
+    /// <paramref name="admission"/>-th pipeline of this load: the HV-6 name with
+    /// its own number, never shared by two pipelines.
+    /// </summary>
+    internal static string PenumbraNameFor(long admission) => FormattableString.Invariant($"{PenumbraName} {admission}");
+
+    /// <summary>
+    /// C20, game thread: one pipeline's own stages, baseline, hold set and
+    /// session, composed exactly as the single shared human's were, with the
+    /// per-pipeline name, the shared token, the other puppets' surname
+    /// initials and the identity checks around the split Penumbra steps.
+    /// </summary>
+    private void Compose(Pipeline pipeline)
+    {
+        var name = PenumbraNameFor(pipeline.Admission);
+        var prefix = LogPrefix + $"{pipeline.Short}: ";
+        var penumbra = new HumanActorPenumbraStage(ports.Penumbra, log, prefix)
         {
             ReleaseByDeletion = true,
-            ModTag = PenumbraName,
-            TemporaryCollectionName = PenumbraName,
+            ModTag = name,
+            TemporaryCollectionName = name,
             Split = true,
-            PackageSource = CurrentPackage,
+            PackageSource = () => pipeline.Session.CurrentPackage(),
         };
-        var glamourer = new HumanActorGlamourerStage(glamourerIpc, log, LogPrefix);
-        var customizePlus = new HumanActorCustomizePlusStage(customizePlusIpc, log, LogPrefix) { AllowAbsent = true };
+        var glamourer = new HumanActorGlamourerStage(ports.Glamourer, log, prefix);
+        var customizePlus = new HumanActorCustomizePlusStage(ports.CustomizePlus, log, prefix) { AllowAbsent = true };
         // The scene rule here is the host's own (GPose, cutscene, loading screen, other RSC actors); a server session is required, not refused.
-        baseline = new HumanActorBaseline(backend, sceneExit, log, penumbra, glamourer, customizePlus, new HumanActorWorldData(data, playerState),
-            LogPrefix);
-        holds = new HumanCatalogueHoldSet(holdRoot, process, log, LogPrefix);
-        session = new HumanCatalogueSpawnSession(baseline, penumbra, holds);
+        var baseline = new HumanActorBaseline(ports.Backend, sceneExit, log, penumbra, glamourer, customizePlus, ports.World, prefix)
+        {
+            StepGate = new PipelineGate(scheduler, pipeline),
+            RecheckIdentityAroundAssignment = true,
+            InitialsInUse = () => InitialsBesides(pipeline),
+        };
+        pipeline.Penumbra = penumbra;
+        pipeline.Baseline = baseline;
+        pipeline.Holds = retention.Open(prefix);
+        pipeline.Session = new HumanCatalogueSpawnSession(baseline, penumbra, pipeline.Holds);
+    }
+
+    /// <summary>C20: the surname initials the other live pipelines' puppets carry.</summary>
+    private IReadOnlySet<char> InitialsBesides(Pipeline self)
+    {
+        var used = new HashSet<char>();
+        foreach (var other in Ordered())
+        {
+            if (!ReferenceEquals(other, self) && other.Baseline.SurnameInitial is { } initial)
+                used.Add(initial);
+        }
+        return used;
     }
 
     /// <summary>The plugin-list subscription, called last by <see cref="HumanCatalogueRun"/>'s constructor.</summary>
     internal void Subscribe()
     {
-        if (subscribed)
+        if (subscribed || pluginInterface is null)
             return;
         pluginInterface.ActivePluginsChanged += OnActivePluginsChanged;
         subscribed = true;
     }
 
-    /// <summary>1 while the baseline holds a shared human (any phase); read by the other runners' scene checks.</summary>
-    public int LiveCount => baseline.LiveCount;
+    /// <summary>C20: the human actors every pipeline's baseline holds (any phase); read by the other runners' scene checks.</summary>
+    public int LiveCount
+    {
+        get
+        {
+            lock (gate)
+                return pipelines.Values.Sum(pipeline => pipeline.Baseline.LiveCount);
+        }
+    }
+
+    /// <summary>
+    /// Coexistence (game thread), C20's admission ledger on the human side:
+    /// the actor places every pipeline holds, by
+    /// <see cref="HumanCoexistence.HumanPlaces(IEnumerable{HumanPipelinePlaces})"/>
+    /// (one while its human is pending, prepared or held by its baseline, plus
+    /// its own unresolved objects), plus the unresolved objects of pipelines
+    /// that ended, kept until unload. The creature host counts it before
+    /// admitting a new creature.
+    /// </summary>
+    internal int Occupied
+    {
+        get
+        {
+            List<HumanPipelinePlaces> places;
+            long ended;
+            lock (gate)
+            {
+                places = pipelines.Values.Select(pipeline => new HumanPipelinePlaces(
+                    HumanCoexistence.TrackingOf(true, pipeline.Started), pipeline.Prepared is not null, pipeline.Baseline.LiveCount, pipeline.Unresolved)).ToList();
+                ended = endedUnresolved;
+            }
+            places.Add(new HumanPipelinePlaces(HumanCoexistence.HumanTracking.None, false, 0, (int)Math.Min(ended, int.MaxValue)));
+            return HumanCoexistence.HumanPlaces(places);
+        }
+    }
+
+    /// <summary>C20: the first STOP any pipeline latched; no new human is admitted until unload (the existing path).</summary>
+    internal string? StopReason
+    {
+        get
+        {
+            lock (gate)
+                return hostStop ?? pipelines.Values.Select(pipeline => pipeline.Baseline.Stop).FirstOrDefault(stop => stop is not null);
+        }
+    }
+
+    /// <summary>I1: the last published per-object status (any thread; an immutable snapshot, never a native or provider read).</summary>
+    internal HumanHostStatusSnapshot HostStatus => Volatile.Read(ref hostStatus);
+
+    /// <summary>
+    /// I1 r1 (any thread): why no human may be placed from this client now (a
+    /// load-time journal refusal, a latched STOP or retained holds), from the
+    /// load refusal and the last published snapshot only; null when none holds.
+    /// </summary>
+    internal string? PlaceBlock => HumanPlaceGuard.Block(loadRefusal(), HostStatus);
+
+    /// <summary>I1 r1 (any thread): counts each Upload entry that ended (any outcome), so Appearances refreshes once after it.</summary>
+    internal int UploadsEnded => Volatile.Read(ref uploadsEnded);
+
+    /// <summary>I1 r1 (any thread): the last Upload entry's outcome line, without the log prefix.</summary>
+    internal string? LastUpload => uploadView.Last;
+
+    /// <summary>TP (any thread): the running Upload entry's stage (null when none runs) and the last outcome, read as one record.</summary>
+    internal HumanUploadState Upload => uploadView.Current;
+    internal bool CommandRunning { get { lock (gate) return command is { IsCompleted: false }; } }
+
+    /// <summary>
+    /// Live data root (design r6, section 5), any thread: true while a hold set
+    /// tagged with <paramref name="session"/> holds a file (active, or retained
+    /// until the game exits). That session is then not disposed.
+    /// </summary>
+    internal bool Holding(StorageSession session) => retention.Holding(session);
 
     /// <summary>True while a shared human is followed, prepared or drawn, or any hold is active or retained (a capture or an HV-5 spawn is then refused).</summary>
     internal bool Busy
@@ -157,65 +463,258 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         {
             lock (gate)
             {
-                if (current is not null || prepared is not null)
+                if (pipelines.Count != 0)
                     return true;
             }
-            return baseline.LiveCount != 0 || holds.Active + holds.Retained > 0;
+            return retention.Active + retention.Retained > 0;
         }
     }
 
-    /// <summary>Game thread, every framework update: converge on the desired shared humans, then the draw steps, then the holds.</summary>
+    /// <summary>
+    /// Game thread, every framework update (C20): every pipeline's per-update
+    /// work, then the admissions, then the status. In object-id order each
+    /// pipeline: leaves when its human is no longer wanted here (its removal
+    /// waits for a release step); spawns once prepared (a progress step);
+    /// follows a later revision (a progress step); and runs its baseline's
+    /// update, whose ownership checks and read-only waits never wait for the
+    /// token. Then, while no scene exit holds, new humans are admitted in
+    /// object-id order while the ledger has a free place.
+    /// </summary>
     public void Tick(HumanActorDesiredView desired)
     {
         ArgumentNullException.ThrowIfNull(desired);
         if (shutDown)
             return;
-        (RscObjectId ObjectId, HumanCatalogueSpawnReady Ready)? next;
-        (RscObjectId ObjectId, string Refusal)? failed;
         lock (gate)
-        {
             latest = desired;
-            next = prepared;
-            prepared = null;
-            failed = preparationRefused;
-            preparationRefused = null;
-        }
+        scheduler.BeginUpdate();
         var exit = SafeSceneExit();
-        var target = exit is null ? Target(desired) : null;
-        // A refusal holds only while its human stays the drawable target: leaving
-        // the scene (or GPose, a cutscene, a loading screen) and coming back tries
-        // again, so a transient failure is not permanent. A lasting cause simply
-        // refuses again, logged once per return.
-        foreach (var gone in refused.Keys.Where(id => id != target?.ObjectId).ToArray())
+        IReadOnlyList<HumanActorState> here = exit is null ? HumanActorsHere.In(desired, services.Here()) : [];
+        var wanted = here.ToDictionary(human => human.ObjectId);
+        // Strict release priority while the host is leaving (a scene exit, a suppression or the session's end).
+        scheduler.Leaving = exit is not null;
+        // A refusal holds only while its human stays desired here: leaving the scene (or GPose, a cutscene, a loading
+        // screen) and coming back tries again, so a transient failure is not permanent.
+        foreach (var gone in refused.Keys.Where(id => !wanted.ContainsKey(id)).ToArray())
+        {
             refused.Remove(gone);
-        if (failed is { } refusal && refusal.ObjectId == target?.ObjectId)
-            Refuse(refusal.ObjectId, refusal.Refusal);
-        Report(exit, target);
+            refusedFor.Remove(gone);
+        }
+        redrawing.RemoveWhere(id => !wanted.ContainsKey(id));
+        // Protocol 8: a display change clears that human's refusal, so it is tried again with the new value.
+        foreach (var (id, value) in refusedFor.ToArray())
+        {
+            if (wanted.TryGetValue(id, out var now) && now.WeaponVisibility != value)
+            {
+                refused.Remove(id);
+                refusedFor.Remove(id);
+            }
+        }
+        Report(exit);
+        if (exit is null)
+            removed.Clear();
 
-        if (current is { } followed)
+        foreach (var pipeline in Ordered())
         {
-            if (target is null || target.ObjectId != followed.State.ObjectId)
-                Drop(followed, target is null && exit is not null ? exit : "it is no longer shared in this scene");
-            else if (followed.Started && baseline.LiveCount == 0)
-                EndedByItself(followed);
+            HumanCatalogueSpawnReady? ready;
+            HumanGlamourerPayload? glamourer;
+            string? refusal;
+            lock (gate)
+            {
+                ready = pipeline.Prepared;
+                glamourer = pipeline.PreparedGlamourer;
+                pipeline.Prepared = null;
+                pipeline.PreparedGlamourer = null;
+                refusal = pipeline.PreparationRefused;
+                pipeline.PreparationRefused = null;
+            }
+            wanted.TryGetValue(pipeline.ObjectId, out var target);
+            if (pipeline.Leaving is null && target is null)
+            {
+                // I1, status only: a drawn human removed by the scene rule is reported as removed while the rule holds.
+                if (pipeline.Started && exit is not null)
+                    removed[pipeline.ObjectId] = exit;
+                pipeline.Leaving = exit ?? "it is no longer shared in this scene";
+            }
+            // Protocol 8: another weapon visibility, at any stage: this pipeline leaves by the existing removal path
+            // (a release step once spawned) and the human is admitted again, with a fresh preparation, on a later tick.
+            // Its prepared result or refusal, if any, is stale and is dropped below.
+            if (pipeline.Leaving is null && target is not null && target.WeaponVisibility != pipeline.Visibility)
+                pipeline.Leaving = DisplayChanged;
+            if (pipeline.Leaving is not null)
+            {
+                ready?.Abandon();
+                pipeline.DropStorageUse();
+                Leave(pipeline);
+                continue;
+            }
+            if (refusal is not null && !pipeline.Started)
+            {
+                ready?.Abandon();
+                pipeline.DropStorageUse();
+                End(pipeline, refusal, "no longer prepared");
+                continue;
+            }
+            if (ready is not null && glamourer is null && !pipeline.Started)
+            {
+                // Never set apart from its payload; refused rather than left waiting.
+                ready.Abandon();
+                pipeline.DropStorageUse();
+                End(pipeline, "its weapon setting could not be applied", "no longer prepared");
+                continue;
+            }
+            if (ready is not null)
+            {
+                if (pipeline.Started)
+                {
+                    ready.Abandon();
+                    pipeline.DropStorageUse();
+                }
+                else if (scheduler.Request(pipeline.ObjectId.Value, HumanStepClass.Progress))
+                {
+                    Start(pipeline, ready, glamourer!, target!);
+                    if (!pipelines.ContainsKey(pipeline.ObjectId))
+                        continue;
+                }
+                else
+                {
+                    lock (gate)
+                    {
+                        pipeline.Prepared = ready;
+                        pipeline.PreparedGlamourer = glamourer;
+                    }
+                }
+            }
+            if (pipeline.Started && pipeline.Baseline.LiveCount == 0)
+            {
+                EndedByItself(pipeline);
+                continue;
+            }
+            if (pipeline.Started && target!.Revision.Value > pipeline.State.Revision.Value)
+                Follow(pipeline, target);
+            pipeline.Baseline.OnFrameworkUpdate();
+            pipeline.Session.Settle();
         }
-        if (next is { } spawn)
+
+        waiting.Clear();
+        placeQueue.Clear();
+        if (exit is null)
         {
-            if (current is { Started: false } waiting && waiting.State.ObjectId == spawn.ObjectId && target?.ObjectId == spawn.ObjectId)
-                Start(waiting, spawn.Ready, target);
-            else
-                spawn.Ready.Abandon();
+            AdmitNew(here);
+            StartPreparations();
         }
-        if (target is not null && current is null && !refused.ContainsKey(target.ObjectId))
-            Admit(target);
-        else if (target is not null && current is { Started: true } shown && shown.State.ObjectId == target.ObjectId &&
-                 target.Revision.Value > shown.State.Revision.Value)
-            Follow(shown, target);
-        baseline.OnFrameworkUpdate();
-        session.Settle();
+        scheduler.EndUpdate();
+        // I1, status only and last: a failure here never touches the steps above; it is logged once.
+        try
+        {
+            PublishStatus(desired, exit);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            if (!statusFailed)
+                log(LogPrefix + $"status snapshot failed ({exception.GetType().Name}); the Actors tab shows the last published status.");
+            statusFailed = true;
+        }
     }
 
-    /// <summary>Game thread: one HV-6 step, routed here by <c>/rschv5</c>.</summary>
+    /// <summary>The pipelines in object-id order (game thread; a copy, so a pipeline may end while iterating).</summary>
+    private Pipeline[] Ordered()
+    {
+        lock (gate)
+            return pipelines.Values.OrderBy(pipeline => pipeline.ObjectId.Value).ToArray();
+    }
+
+    /// <summary>
+    /// C20, game thread: the admissions of this tick, from the planner. A
+    /// lasting block (the load refusal, a latched STOP, or holds retained after
+    /// an unconfirmed cleanup) refuses every new human; otherwise humans are
+    /// admitted in object-id order while a place is free.
+    /// </summary>
+    private void AdmitNew(IReadOnlyList<HumanActorState> here)
+    {
+        HashSet<RscObjectId> followed;
+        lock (gate)
+            followed = new HashSet<RscObjectId>(pipelines.Keys);
+        var plan = HumanSharedAdmission.Decide(here.Select(human => human.ObjectId).ToArray(), followed, refused.Keys.ToHashSet(),
+            AdmissionBlock(), SafeCreaturePlaces(out var unreadable), Occupied, redrawing);
+        if (unreadable is not null)
+        {
+            foreach (var human in here.Where(human => !followed.Contains(human.ObjectId) && !refused.ContainsKey(human.ObjectId)))
+                waiting[human.ObjectId] = unreadable;
+            return;
+        }
+        foreach (var (id, why) in plan.Refuse)
+        {
+            if (here.FirstOrDefault(human => human.ObjectId == id) is { } human)
+                Refuse(id, why, human.WeaponVisibility);
+        }
+        foreach (var (id, why) in plan.Waiting)
+            waiting[id] = why;
+        // TP: only when the planner's decision is used (never on an unreadable scene count, which returned above).
+        placeQueue.AddRange(plan.WaitingOrder);
+        foreach (var id in plan.Admit)
+        {
+            redrawing.Remove(id);
+            if (here.FirstOrDefault(human => human.ObjectId == id) is { } human)
+                Admit(human);
+        }
+    }
+
+    /// <summary>
+    /// C20: the lasting conditions under which no new human is admitted: the
+    /// load refusal, a latched STOP (the existing path), and holds retained
+    /// after a genuinely uncertain cleanup (the owner's conservative rule).
+    /// Existing pipelines continue and clean up normally.
+    /// </summary>
+    private string? AdmissionBlock()
+    {
+        if (loadRefusal() is { } refusal)
+            return refusal;
+        if (StopReason is not null)
+            return "an earlier step stopped; nothing is retried until unload";
+        return retention.Retained is var held and > 0
+            ? $"{held} hold(s) are retained after an unconfirmed cleanup; no new shared human until unload"
+            : null;
+    }
+
+    /// <summary>
+    /// I1, game thread, last in the tick: the per-object status of the
+    /// current scene's desired humans, from the host's own fields only,
+    /// published whole when it changed. C20: each human's own pipeline.
+    /// </summary>
+    private void PublishStatus(HumanActorDesiredView desired, string? exit)
+    {
+        var here = HumanActorsHere.In(desired, services.Here());
+        var ids = here.Select(human => human.ObjectId).ToHashSet();
+        foreach (var gone in removed.Keys.Where(id => !ids.Contains(id)).ToArray())
+            removed.Remove(gone);
+        Dictionary<RscObjectId, HumanPipelineStatus> states;
+        var queues = new Dictionary<RscObjectId, HumanQueuePosition>();
+        lock (gate)
+        {
+            states = pipelines.Values.Where(pipeline => pipeline.Leaving is null)
+                .ToDictionary(pipeline => pipeline.ObjectId, pipeline => new HumanPipelineStatus(pipeline.Started, pipeline.Baseline.Phase, pipeline.Baseline.Stop,
+                    pipeline.AwaitingSlot, pipeline.Download is { } download ? HumanDownloadStatus.Of(download) : null));
+            // TP (Codex finding 2): the slot queue, in the order StartPreparations grants slots.
+            var slots = pipelines.Values.Where(pipeline => pipeline.AwaitingSlot && pipeline.Leaving is null).OrderBy(pipeline => pipeline.Admission).ToArray();
+            for (var index = 0; index < slots.Length; index++)
+                queues[slots[index].ObjectId] = new HumanQueuePosition(HumanQueueKind.Slot, index + 1, slots.Length);
+        }
+        // The place queue, in the planner's order (redrawing humans first), as this tick's AdmitNew left it.
+        var places = placeQueue.Where(id => ids.Contains(id) && !states.ContainsKey(id)).ToArray();
+        for (var index = 0; index < places.Length; index++)
+            queues[places[index]] = new HumanQueuePosition(HumanQueueKind.Place, index + 1, places.Length);
+        // Built synchronously here: the snapshot keeps none of these collections.
+        var built = HumanHostStatus.Build(new HumanHostStatusInputs(
+            here.Select(human => human.ObjectId).ToArray(), exit, null, null, false,
+            HumanActorPhase.None, refused, removed, StopReason,
+            retention.Active > 0 || LiveCount != 0,
+            loadRefusal(), retention.Retained, here.Select(human => human.AppearanceBundleId).ToArray(), states, waiting, queues));
+        if (!built.Same(Volatile.Read(ref hostStatus)))
+            Volatile.Write(ref hostStatus, built);
+    }
+
+    /// <summary>Game thread: one HV-6 step, routed here by the catalogue run's step queue.</summary>
     internal void Step(string text)
     {
         if (shutDown)
@@ -236,6 +735,13 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
                 return;
             }
         }
+        // I1: Upload entry is gated on SyncReady and a signed-in account, before any request (Upload & Publish too).
+        if ((step is HumanSharedStep.Upload or HumanSharedStep.UploadPublish) &&
+            HumanUploadGate.Refusal(services.State?.Invoke() ?? ServerConnectionState.Disabled, services.Self()) is { } gateRefusal)
+        {
+            Uploaded($"upload refused: {gateRefusal}. Nothing was uploaded.");
+            return;
+        }
         if (services.Self() is not { } self)
         {
             log(LogPrefix + "refused: not signed in to the RSC server.");
@@ -245,6 +751,26 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         Task? task = null;
         switch (step)
         {
+            case HumanSharedStep.Upload:
+            {
+                var running = versions();
+                task = Task.Run(() => UploadAsync(label, withProfile, self, running, token), token);
+                break;
+            }
+            case HumanSharedStep.UploadPublish:
+            {
+                // The connection this action started on: its completion chooses a look only while it is still the current one.
+                var serial = services.Session?.Invoke() ?? 0;
+                if (services.Looks is not { } looks || serial == 0)
+                {
+                    Uploaded("upload refused: Upload & Publish is unavailable on this connection. Nothing was uploaded.");
+                    return;
+                }
+                var running = versions();
+                task = Task.Run(() => UploadPublishAsync(label, withProfile, self, running, looks,
+                    () => services.Session!.Invoke() == serial && services.Self() == self, token), token);
+                break;
+            }
             case HumanSharedStep.Share:
             case HumanSharedStep.Unshare:
             {
@@ -268,14 +794,18 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             case HumanSharedStep.Move:
             case HumanSharedStep.Remove:
             {
-                if (OwnHuman(self) is not { } own)
+                // C20 r1: the console step acts only on an unambiguous object; with several own humans the Actors tab chooses one.
+                var owned = OwnHumans(self);
+                if (owned is not [var own])
                 {
-                    log(LogPrefix + $"{(step == HumanSharedStep.Move ? "move" : "remove")} refused: you have no shared human in this scene.");
+                    log(LogPrefix + $"{(step == HumanSharedStep.Move ? "move" : "remove")} refused: " + (owned.Count == 0
+                        ? "you have no shared human in this scene."
+                        : $"you have {owned.Count} shared humans in this scene; choose one in the Actors tab. Nothing was sent."));
                     return;
                 }
                 if (step == HumanSharedStep.Remove)
                 {
-                    task = Report("remove", services.Editor.DeleteAsync(own, token), own.ObjectId);
+                    task = Report("remove", CountedAsync(() => services.Editor.DeleteAsync(own, token)), own.ObjectId);
                     break;
                 }
                 if (OwnPlacementNow(out _, out var refusal) is not { } placement)
@@ -283,7 +813,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
                     log(LogPrefix + $"move refused: {refusal}.");
                     return;
                 }
-                task = Report("move", services.Editor.SetHumanTransformAsync(own, placement.Position, placement.Rotation, token), own.ObjectId);
+                task = Report("move", CountedAsync(() => services.Editor.SetHumanTransformAsync(own, placement.Position, placement.Rotation, token)), own.ObjectId);
                 break;
             }
         }
@@ -292,12 +822,19 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     }
 
     /// <summary>
-    /// Unload, after the last tick, within the caller's one 5-second bound:
-    /// any preparation and step are cancelled (a preparation that finishes
-    /// later closes its own holds); a prepared spawn's holds are closed; then
-    /// the actor and its provider state (by the baseline) on the game thread;
-    /// then the holds: released if both confirmations hold, otherwise
-    /// retained and detached. Nothing is sent to the server.
+    /// Unload, after the last tick, within the caller's one 5-second bound
+    /// (C20, design r2, 6.3): admissions, preparations and the scheduler stop
+    /// and every pending preparation is cancelled (a preparation that finishes
+    /// later closes its own holds); every prepared spawn's holds are closed;
+    /// then, on the game thread, in object-id order with the leaving ones
+    /// first, each pipeline's existing unload sequence (the actor and its
+    /// provider state, by its baseline) until the bound is spent; then its
+    /// holds, released if both confirmations hold, otherwise retained through
+    /// the coordinator. A pipeline not reached keeps its objects as residue and
+    /// its holds retained. The coordinator then writes the union once and
+    /// detaches every handle left. A provider call already running is never
+    /// interrupted: it finishes, however long it takes. Nothing is sent to the
+    /// server.
     /// </summary>
     public void Shutdown(Func<TimeSpan> remaining)
     {
@@ -307,26 +844,36 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         lock (gate)
         {
             shutDown = true;
-            prepared?.Ready.Abandon();
-            prepared = null;
-            current?.Cancel.Cancel();
+            foreach (var pipeline in pipelines.Values)
+            {
+                pipeline.Prepared?.Abandon();
+                pipeline.Prepared = null;
+                pipeline.PreparedGlamourer = null;
+                pipeline.DropStorageUse();
+                pipeline.Cancel.Cancel();
+            }
         }
         stopping.Cancel();
         var finished = false;
         try
         {
             Task unload;
-            if (framework.IsInFrameworkUpdateThread)
+            if (ports.OnFrameworkThread)
             {
-                UnloadOnFramework();
+                UnloadOnFramework(remaining);
                 unload = Task.CompletedTask;
             }
             else
             {
-                unload = framework.RunOnFrameworkThread(new Action(UnloadOnFramework));
+                unload = ports.RunOnFramework(() => UnloadOnFramework(remaining));
             }
             var left = remaining();
             finished = unload.IsCompletedSuccessfully || (left > TimeSpan.Zero && unload.Wait(left));
+            if (finished)
+            {
+                lock (gate)
+                    finished = pipelines.Count == 0;
+            }
             if (!finished)
                 log(LogPrefix + "unload did not finish within the 5 s bound; any actor, collection, Glamourer state or Customize+ profile left is residue; " +
                     "CLEANUP FAILURE.");
@@ -355,31 +902,41 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         finally
         {
             if (!finished)
-                holds.Retain("the unload did not finish");
-            holds.DetachAll();
-            if (subscribed)
+                retention.RetainAll("the unload did not finish");
+            retention.DetachAll();
+            if (subscribed && pluginInterface is not null)
                 pluginInterface.ActivePluginsChanged -= OnActivePluginsChanged;
             subscribed = false;
+            Volatile.Write(ref hostStatus, HumanHostStatusSnapshot.Empty);
         }
     }
 
-    private void UnloadOnFramework()
+    /// <summary>
+    /// C20, game thread: each pipeline's existing unload sequence, the leaving
+    /// ones first, then by object id, while the bound lasts. One that is not
+    /// reached is left as it is: its actor, if any, is residue, and its holds
+    /// are retained by <see cref="Shutdown"/>.
+    /// </summary>
+    private void UnloadOnFramework(Func<TimeSpan> remaining)
     {
-        baseline.Unload();
-        session.Settle();
-        current = null;
+        var order = Ordered().OrderBy(pipeline => pipeline.Leaving is null ? 1 : 0).ToArray();
+        var reached = 0;
+        foreach (var pipeline in order)
+        {
+            if (remaining() <= TimeSpan.Zero)
+                break;
+            pipeline.Baseline.Unload();
+            pipeline.Session.Settle();
+            Retire(pipeline);
+            reached++;
+        }
+        if (reached < order.Length)
+            log(LogPrefix + $"unload: {order.Length - reached} of {order.Length} shared human(s) not reached within the bound; their actors, collections, " +
+                "Glamourer states and Customize+ profiles are residue; their holds are retained.");
     }
 
-    /// <summary>The first desired human, in object-id order, of the player's current scene; null when none or the place is unknown.</summary>
-    private HumanActorState? Target(HumanActorDesiredView desired)
-    {
-        if (services.Here() is not { IsValid: true } here || LocationScenes.SceneFor(here) is not { } scene)
-            return null;
-        return desired.Humans.FirstOrDefault(human => human.SceneId == scene);
-    }
-
-    /// <summary>Logs once each time the reason a desired human waits changes (never per frame).</summary>
-    private void Report(string? exit, HumanActorState? target)
+    /// <summary>Logs once each time the reason the desired humans wait changes (never per frame).</summary>
+    private void Report(string? exit)
     {
         string? reason = null;
         if (exit is not null && latest.Humans.Count != 0)
@@ -388,102 +945,226 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             return;
         waitingReason = reason;
         if (reason is not null)
-            log(LogPrefix + $"shared humans wait: {reason}.");
+            log.Routine(LogPrefix + $"shared humans wait: {reason}.");
     }
 
-    /// <summary>Game thread: the quick refusals, one framework read, then the download and preparation off the framework thread.</summary>
+    /// <summary>
+    /// Game thread: a new human is admitted. Its pipeline is composed and holds
+    /// its place at once; its download and preparation wait for a slot
+    /// (<see cref="StartPreparations"/>), in admission order.
+    /// </summary>
     private void Admit(HumanActorState target)
     {
-        if (loadRefusal is not null)
-        {
-            Refuse(target.ObjectId, loadRefusal);
-            return;
-        }
-        if (baseline.Stop is not null)
-        {
-            Refuse(target.ObjectId, "an earlier step stopped; nothing is retried until unload");
-            return;
-        }
-        if (holds.Retained > 0)
-        {
-            Refuse(target.ObjectId, $"{holds.Retained} hold(s) are retained after an unconfirmed cleanup; no shared human until unload");
-            return;
-        }
-        if (holds.Active > 0 || baseline.LiveCount != 0)
-            return;
-        if (ReadNow() is not { } read)
-        {
-            Refuse(target.ObjectId, "the versions or the player's resources could not be read");
-            return;
-        }
         var cancel = CancellationTokenSource.CreateLinkedTokenSource(stopping.Token);
-        var followed = new Tracked(target, cancel);
-        current = followed;
-        log(LogPrefix + $"shared human {followed.Short} (bundle {target.AppearanceBundleId[..8]}): fetching and preparing.");
-        var token = cancel.Token;
-        _ = Task.Run(() => PrepareAsync(target, read, token), token);
+        var pipeline = new Pipeline(target, ++admissions, cancel);
+        Compose(pipeline);
+        int count;
+        lock (gate)
+        {
+            pipelines[target.ObjectId] = pipeline;
+            count = pipelines.Count;
+        }
+        log.Routine(LogPrefix + $"shared human {pipeline.Short} (bundle {ShortBundle(target.AppearanceBundleId)}): admitted ({count} human pipeline(s)), " +
+            $"weapon {Weapon(pipeline.Visibility)}; waiting for a download slot.");
     }
 
-    private async Task PrepareAsync(HumanActorState target, HumanCatalogueSpawnRead read, CancellationToken cancellationToken)
+    /// <summary>
+    /// C20 r1 (F1), game thread, after the admissions: grants free
+    /// preparation slots to the admitted pipelines still waiting, in admission
+    /// order (the admission number; within one tick that is object-id order).
+    /// At a grant the one framework read is taken, then the download and
+    /// preparation run off the framework thread. A pipeline that left before
+    /// its grant never starts one. A slot is freed only when its preparation
+    /// task has ended, whatever became of its pipeline.
+    /// </summary>
+    private void StartPreparations()
+    {
+        while (true)
+        {
+            Pipeline? next;
+            lock (gate)
+            {
+                if (preparing >= PreparationSlots)
+                    return;
+                next = pipelines.Values.Where(pipeline => pipeline.AwaitingSlot && pipeline.Leaving is null)
+                    .OrderBy(pipeline => pipeline.Admission).FirstOrDefault();
+                if (next is null)
+                    return;
+                next.AwaitingSlot = false;
+            }
+            if (ReadNow() is not { } read)
+            {
+                End(next, "the versions or the player's resources could not be read", "not prepared");
+                continue;
+            }
+            lock (gate)
+                preparing++;
+            log.Routine(LogPrefix + $"shared human {next.Short}: fetching and preparing ({PreparationSlots} at a time).");
+            var pipeline = next;
+            var token = pipeline.Cancel.Token;
+            ports.Background(() => PrepareAsync(pipeline, pipeline.State, pipeline.Visibility, read, token));
+        }
+    }
+
+    /// <summary>C20 r1 (F1): preparations in flight now (tests and the status).</summary>
+    internal int Preparing
+    {
+        get
+        {
+            lock (gate)
+                return preparing;
+        }
+    }
+
+    /// <summary>
+    /// Off the framework thread, in one of the preparation slots: the bundle's
+    /// download and spawn preparation, then (protocol 8) the Glamourer payload
+    /// for <paramref name="visibility"/>, the value the pipeline was admitted
+    /// with. M1a's bounded decompression and self-check run here, never on the
+    /// game thread. The result reaches only the same pipeline while it is still
+    /// wanted; a stale success or failure is dropped and its holds closed.
+    /// </summary>
+    private async Task PrepareAsync(Pipeline pipeline, HumanActorState target, HumanWeaponVisibility visibility, HumanCatalogueSpawnRead read,
+        CancellationToken cancellationToken)
     {
         string? refusal = null;
         HumanCatalogueSpawnReady? ready = null;
+        HumanGlamourerPayload? glamourer = null;
+        // Live data root (design r6, section 4): one top-level storage operation from the download to the hold, in the one
+        // session captured once the switch's latch let it through; the session's use stays with a stored result.
+        StorageWork? storage = null;
         try
         {
-            if (!ContentHash.TryParse(target.AppearanceBundleId, out var bundleId))
+            try
             {
-                refusal = "its bundle id is not valid";
-            }
-            else
-            {
-                var download = await services.Transfer.DownloadBundleAsync(bundleId, cancellationToken, AppearanceManifestReadOptions.AllowHumanPackages)
-                    .ConfigureAwait(false);
-                if (download.Manifest is not { } manifest)
-                    refusal = $"the bundle could not be fetched ({download.Result.Status})";
-                else if (manifest.OwnerId != target.OwnerId)
-                    refusal = "the bundle's owner is not the shared human's owner";
+                storage = await EnterStorageAsync(cancellationToken).ConfigureAwait(false);
+                if (storage is null)
+                    refusal = StorageUnavailable;
+                else if (storage.Session?.JournalRefusal is { } sessionRefusal)
+                    // Live data root: the refusal of the session captured now (a switch may have committed while this waited).
+                    refusal = sessionRefusal;
                 else
+                    // TP: the sink holds this pipeline instance, never the object id.
+                    (ready, refusal) = await ports.PrepareAsync(target, storage.Session, read, Say, pipeline.Report, cancellationToken).ConfigureAwait(false);
+                if (ready is not null)
                 {
-                    Say($"shared human {ShortId(target.ObjectId)}: bundle verified, {download.DownloadedBlobs} of {manifest.Blobs.Count} blob(s) downloaded " +
-                        "(the rest were already verified in the cache).");
-                    (ready, refusal) = await HumanSharedSpawnPreparation.PrepareAsync(manifest, services.Cache, read, cancellationToken)
-                        .ConfigureAwait(false);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    RememberSavedWeapon(target.AppearanceBundleId, ready.Entry.GlamourerReference);
+                    glamourer = HumanWeaponDisplay.Payload(ready.Entry.GlamourerState, ready.Entry.GlamourerReference, visibility, out var weaponRefusal);
+                    if (glamourer is null)
+                    {
+                        ready.Abandon();
+                        ready = null;
+                        refusal = weaponRefusal;
+                    }
                 }
             }
-        }
-        catch (OperationCanceledException)
-        {
-            ready?.Abandon();
-            return;
-        }
-        catch (Exception exception) when (exception is not OutOfMemoryException)
-        {
-            // The type only: an exception message may name a path.
-            ready?.Abandon();
-            refusal = $"its preparation failed ({exception.GetType().Name})";
-            ready = null;
-        }
-        lock (gate)
-        {
-            if (!shutDown && !cancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException)
             {
-                if (ready is not null)
-                    prepared = (target.ObjectId, ready);
-                else
-                    preparationRefused = (target.ObjectId, refusal ?? "it could not be prepared");
+                ready?.Abandon();
                 return;
             }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
+            {
+                // The type only: an exception message may name a path.
+                ready?.Abandon();
+                refusal = $"its preparation failed ({exception.GetType().Name})";
+                ready = null;
+            }
+            lock (gate)
+            {
+                // C20: applied only to the same pipeline (object id and admission), never to another human or a later admission.
+                // Protocol 8: a pipeline is admitted with one fixed weapon value and leaves (Leaving set) when the setting
+                // changes, so a result for an earlier value finds its pipeline leaving or replaced and is dropped.
+                if (!shutDown && !cancellationToken.IsCancellationRequested &&
+                    pipelines.TryGetValue(target.ObjectId, out var now) && ReferenceEquals(now, pipeline) && pipeline.Leaving is null)
+                {
+                    if (ready is not null && glamourer is not null)
+                    {
+                        pipeline.Prepared = ready;
+                        pipeline.PreparedGlamourer = glamourer;
+                        pipeline.KeepStorageUse(storage?.TakeUse());
+                    }
+                    else
+                    {
+                        pipeline.PreparationRefused = refusal ?? "it could not be prepared";
+                    }
+                    return;
+                }
+            }
+            // A stale result: its holds are closed; nothing reaches the pipeline that replaced it.
+            ready?.Abandon();
         }
-        ready?.Abandon();
+        finally
+        {
+            storage?.Dispose();
+            lock (gate)
+                preparing--;
+        }
     }
 
-    /// <summary>Game thread: the holds are taken, then the baseline spawns with the received entry's plan at the shared placement.</summary>
-    private void Start(Tracked followed, HumanCatalogueSpawnReady ready, HumanActorState target)
+    internal const string StorageUnavailable = "saved looks and downloads are unavailable (see Settings, Storage)";
+
+    /// <summary>
+    /// Live data root (design r6, section 4): one top-level storage operation,
+    /// counted where it starts (it waits, asynchronously, while a switch holds
+    /// the latch), then one use of the session current at that moment. Null
+    /// when no session is current. Under the host test seam (no session
+    /// source) only the operation is counted.
+    /// </summary>
+    private async Task<StorageWork?> EnterStorageAsync(CancellationToken cancellationToken)
     {
-        if (baseline.LiveCount != 0 || holds.Active + holds.Retained > 0)
+        var operation = services.Operations is { } operations ? await operations.EnterAsync(cancellationToken).ConfigureAwait(false) : null;
+        if (services.Sessions is not { } sessions)
+            return new StorageWork(operation, null);
+        if (sessions.Capture() is { } use)
+            return new StorageWork(operation, use);
+        operation?.Dispose();
+        return null;
+    }
+
+    /// <summary>An editor send: one top-level operation around it (no session: it writes no stored file).</summary>
+    private async Task<T> CountedAsync<T>(Func<Task<T>> send)
+    {
+        using var storage = await EnterStorageAsync(stopping.Token).ConfigureAwait(false);
+        return await send().ConfigureAwait(false);
+    }
+
+    /// <summary>The store a step reads: the captured session's (the test seam's own store otherwise).</summary>
+    private HumanCatalogueStore StoreOf(StorageWork storage) => storage.Session?.Store() ?? store();
+
+    /// <summary>A counted operation and the session use it captured; disposing ends both (a use taken out stays).</summary>
+    private sealed class StorageWork(StorageOperations.StorageOperation? operation, StorageSessionUse? use) : IDisposable
+    {
+        private StorageSessionUse? use = use;
+
+        public StorageSession? Session { get; } = use?.Session;
+
+        /// <summary>The use, handed to a stored preparation result; it is no longer ended here.</summary>
+        public StorageSessionUse? TakeUse() => Interlocked.Exchange(ref use, null);
+
+        public void Dispose()
+        {
+            Interlocked.Exchange(ref use, null)?.Dispose();
+            operation?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Game thread, a granted progress step: the holds are taken, then the
+    /// baseline spawns with the received entry's plan at the shared placement,
+    /// applying <paramref name="glamourer"/> (protocol 8: the payload for the
+    /// pipeline's own weapon visibility) in its one keyed apply.
+    /// </summary>
+    private void Start(Pipeline pipeline, HumanCatalogueSpawnReady ready, HumanGlamourerPayload glamourer, HumanActorState target)
+    {
+        var baseline = pipeline.Baseline;
+        // C20: holds retained by any pipeline since this one was admitted block its spawn too (the owner's conservative rule).
+        if (AdmissionBlock() is { } blocked)
         {
             ready.Abandon();
-            current = null;
+            pipeline.DropStorageUse();
+            End(pipeline, blocked, "no longer prepared");
             return;
         }
         var entry = ready.Entry;
@@ -491,90 +1172,196 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         if (profileRefusal is not null)
         {
             ready.Abandon();
-            current = null;
-            Refuse(target.ObjectId, profileRefusal);
+            pipeline.DropStorageUse();
+            End(pipeline, profileRefusal, "no longer prepared");
             return;
         }
-        var plan = new HumanActorSpawnPlan(entry.Race, entry.Tribe, entry.Sex, entry.BodyType, ready.PhaseOneRequired,
-            address => HumanCatalogueSkeletonSummary.BaseMismatch(entry.SkeletonSummary, ActorSkeleton(address)),
-            address => HumanCatalogueSkeletonSummary.Mismatch(entry.SkeletonSummary, ActorSkeleton(address)),
-            new HumanGlamourerPayload(entry.GlamourerState, HumanActorGlamourerStage.EquipmentAndCustomization, entry.GlamourerReference),
-            ready.Deformer, TestScale: false, new HumanCatalogueDeformerRecheck(entry, ReadNow, followed.Cancel.Token), HumanPuppetNativeBackend.HumanDrawObject,
-            profile, PlacementOf(target));
+        var plan = ports.Plan(ready, glamourer, PlacementOf(target), profile, ReadNow, pipeline.Cancel.Token);
         var counts = entry.Counts;
-        log(LogPrefix + $"spawning shared human {followed.Short}: versions as recorded; {ready.Holds.Count} file(s) held and verified in the cache; " +
+        log.Routine(LogPrefix + $"spawning shared human {pipeline.Short}: versions as recorded; {ready.Holds.Count} file(s) held and verified in the cache; " +
             $"package {ready.Package.Redirects} redirect(s); skeleton group " +
             (entry.Skeleton is { } group ? $"c{group.RaceCode:D4} ({group.Members.Count}, deformer {(group.Deformer ? "yes" : "no")})" : "none") +
             $"; deformer {(ready.Deformer ? "equal to the player's current one" : "none, on the bundle or the player")}; " +
             $"by role: skeleton {counts.Skeleton}, physics {counts.Physics}, deformer {counts.Deformer}, other {counts.Other}; " +
-            $"Customize+ {(profile is not null ? $"the owner's profile, {profile.Description}" : "detach only")}.");
-        followed.State = target;
-        followed.Started = true;
-        if (!session.Start(ready, plan) && baseline.LiveCount == 0)
-            EndedByItself(followed);
+            $"Customize+ {(profile is not null ? $"the owner's profile, {profile.Description}" : "detach only")}; " +
+            $"weapon {Weapon(pipeline.Visibility)}.");
+        pipeline.State = target;
+        pipeline.Started = true;
+        // Live data root (design r6, section 5): the hold set is tagged with the session its files come from before it
+        // takes them, so that session drains until they are released; the preparation's use then ends.
+        retention.Tag(pipeline.Holds, pipeline.StorageUse?.Session);
+        var started = pipeline.Session.Start(ready, plan);
+        pipeline.DropStorageUse();
+        if (!started && baseline.LiveCount == 0)
+            EndedByItself(pipeline);
     }
 
-    /// <summary>Game thread: a later revision of the shown human: moved, read back.</summary>
-    private void Follow(Tracked shown, HumanActorState target)
+    /// <summary>Game thread: a later revision of the shown human, a progress step: moved, read back.</summary>
+    private void Follow(Pipeline pipeline, HumanActorState target)
     {
-        var before = shown.State;
-        shown.State = target;
+        var before = pipeline.State;
         if (before.Position == target.Position && before.Yaw == target.Yaw)
+        {
+            pipeline.State = target;
             return;
-        if (baseline.Move(PlacementOf(target)))
-            log(LogPrefix + $"shared human {shown.Short} moved to revision {target.Revision.Value}.");
-        else if (baseline.LiveCount == 0)
-            EndedByItself(shown);
+        }
+        // Waits for the token; the newer revision is followed on a later update.
+        if (!scheduler.Request(pipeline.ObjectId.Value, HumanStepClass.Progress))
+            return;
+        pipeline.State = target;
+        if (pipeline.Baseline.Move(PlacementOf(target)))
+            log.Routine(LogPrefix + $"shared human {pipeline.Short} moved to revision {target.Revision.Value}.");
     }
 
-    /// <summary>Game thread: the followed human is no longer wanted here; removed, and its holds follow the session.</summary>
-    private void Drop(Tracked followed, string why)
+    /// <summary>
+    /// Game thread: the human is no longer wanted here. One not yet spawned
+    /// ends at once (nothing was created). A spawned one waits for a release
+    /// step, then is removed, and its holds follow its session.
+    /// </summary>
+    private void Leave(Pipeline pipeline)
     {
-        followed.Cancel.Cancel();
-        current = null;
-        if (followed.Started)
+        pipeline.Cancel.Cancel();
+        if (!pipeline.Started || pipeline.Baseline.LiveCount == 0)
         {
-            baseline.Remove();
-            session.Settle();
+            pipeline.Session.Settle();
+            Retire(pipeline);
+            Redraw(pipeline);
+            log.Routine(LogPrefix + $"shared human {pipeline.Short} {(pipeline.Started ? "removed" : "no longer prepared")}: {pipeline.Leaving}.");
+            return;
         }
-        log(LogPrefix + $"shared human {followed.Short} {(followed.Started ? "removed" : "no longer prepared")}: {why}.");
+        // Its baseline's per-update checks keep running while it waits; it takes no progress step.
+        if (!scheduler.Request(pipeline.ObjectId.Value, HumanStepClass.Release))
+        {
+            pipeline.Baseline.OnFrameworkUpdate();
+            pipeline.Session.Settle();
+            return;
+        }
+        pipeline.Baseline.Remove();
+        pipeline.Session.Settle();
+        Retire(pipeline);
+        Redraw(pipeline);
+        log.Routine(LogPrefix + $"shared human {pipeline.Short} removed: {pipeline.Leaving}.");
+    }
+
+    /// <summary>Protocol 8, game thread: a pipeline that left for a new weapon setting is admitted again first.</summary>
+    private void Redraw(Pipeline pipeline)
+    {
+        if (pipeline.Leaving == DisplayChanged)
+            redrawing.Add(pipeline.ObjectId);
     }
 
     /// <summary>Game thread: the actor ended without a drop (a stop or a refused spawn): the object is not retried until it is shared again.</summary>
-    private void EndedByItself(Tracked followed)
+    private void EndedByItself(Pipeline pipeline)
     {
-        current = null;
-        session.Settle();
-        Refuse(followed.State.ObjectId, baseline.Stop is { } stop ? "stopped at " + stop : "the spawn was refused");
+        var baseline = pipeline.Baseline;
+        End(pipeline, baseline.Stop is { } stop ? HumanHostStatus.StoppedPrefix + stop
+            : baseline.LastSpawnRefusal is { } refusal ? "the spawn was refused: " + refusal : "the spawn was refused", null);
     }
 
-    /// <summary>Latches a refusal for one object (logged once) while it stays the drawable target.</summary>
-    private void Refuse(RscObjectId objectId, string why)
+    /// <summary>Game thread: a pipeline ends with a refusal latched for its object (logged once).</summary>
+    private void End(Pipeline pipeline, string why, string? ended)
     {
-        if (current?.State.ObjectId == objectId && !current.Started)
-            current = null;
-        if (refused.TryAdd(objectId, why))
-            log(LogPrefix + $"shared human {ShortId(objectId)} is not drawn: {why}. Nothing was created.");
+        pipeline.Cancel.Cancel();
+        pipeline.Session.Settle();
+        Retire(pipeline);
+        if (ended is not null)
+            log(LogPrefix + $"shared human {pipeline.Short} {ended}.");
+        Refuse(pipeline.ObjectId, why, pipeline.Visibility);
     }
 
-    private void Status()
+    /// <summary>
+    /// Game thread: a pipeline leaves the host. Its unresolved objects stay
+    /// counted until unload and its STOP, if any, latches for the host (no new
+    /// human until unload, the existing path). Its hold set stays with the
+    /// coordinator: closed if released, retained otherwise.
+    /// </summary>
+    private void Retire(Pipeline pipeline)
     {
-        string followed;
+        scheduler.Forget(pipeline.ObjectId.Value);
         lock (gate)
-            followed = current is { } tracked ? $"{tracked.Short} ({(tracked.Started ? "spawned" : "preparing")})" : "none";
-        log(baseline.Status() + $" Shared humans desired: {latest.Humans.Count}; followed: {followed}; not drawn: {refused.Count}. " +
-            $"Holds: {holds.Active} active, {holds.Retained} retained.");
+        {
+            if (!pipelines.TryGetValue(pipeline.ObjectId, out var now) || !ReferenceEquals(now, pipeline))
+                return;
+            pipelines.Remove(pipeline.ObjectId);
+            endedUnresolved += pipeline.Unresolved;
+            hostStop ??= pipeline.Baseline.Stop;
+            // Protocol 8: a result stored after Tick last looked (a weapon change can retire a pipeline mid-preparation)
+            // is released here, never left holding its cache files.
+            pipeline.Prepared?.Abandon();
+            pipeline.Prepared = null;
+            pipeline.PreparedGlamourer = null;
+        }
+        pipeline.DropStorageUse();
+        // C20 r1 (F3): its hold set refuses every later take; an empty one is unregistered, one still holding stays.
+        retention.Retire(pipeline.Holds);
     }
 
-    /// <summary>The caller's own shared human in the player's current scene (from the latest desired view), or null.</summary>
-    private HumanActorState? OwnHuman(RscUserId self)
+    /// <summary>
+    /// Latches a refusal for one object (logged once) while it stays desired
+    /// here with the same weapon visibility (protocol 8: another value clears it).
+    /// </summary>
+    private void Refuse(RscObjectId objectId, string why, HumanWeaponVisibility visibility)
+    {
+        redrawing.Remove(objectId);
+        if (refused.TryAdd(objectId, why))
+        {
+            refusedFor[objectId] = visibility;
+            log(LogPrefix + $"shared human {ShortId(objectId)} is not drawn: {why}. Nothing was created.");
+        }
+    }
+
+    /// <summary>
+    /// Protocol 8 (any thread): the saved weapon setting of
+    /// <paramref name="bundleId"/>'s look, once one of its preparations on this
+    /// client has read it; <see cref="HumanSavedWeapon.NotYetKnown"/> before.
+    /// </summary>
+    internal HumanSavedWeapon SavedWeaponOf(string bundleId) =>
+        bundleId is not null && savedWeapons.TryGetValue(bundleId, out var saved) ? saved : HumanSavedWeapon.NotYetKnown;
+
+    /// <summary>Protocol 8, off the framework thread: the bundle's saved weapon setting, kept for the UI (bounded).</summary>
+    private void RememberSavedWeapon(string bundleId, string reference)
+    {
+        if (savedWeapons.ContainsKey(bundleId) || savedWeapons.Count >= SavedWeaponEntries)
+            return;
+        savedWeapons.TryAdd(bundleId, HumanWeaponDisplay.SavedOf(reference));
+    }
+
+    private static string Weapon(HumanWeaponVisibility visibility) => visibility switch
+    {
+        HumanWeaponVisibility.Hidden => "hidden",
+        HumanWeaponVisibility.Shown => "shown",
+        _ => "as saved look",
+    };
+
+    internal string StatusText
+    {
+        get
+        {
+            string followed;
+            string baselines;
+            lock (gate)
+            {
+                followed = pipelines.Count == 0 ? "none" : string.Join(", ", pipelines.Values.OrderBy(pipeline => pipeline.ObjectId.Value)
+                    .Select(pipeline => $"{pipeline.Short} ({(pipeline.Leaving is not null ? "leaving" : pipeline.Started ? "spawned" : "preparing")})"));
+                baselines = string.Join(" ", pipelines.Values.OrderBy(pipeline => pipeline.ObjectId.Value).Select(pipeline => pipeline.Baseline.Status()));
+            }
+            return baselines + $" Shared humans desired: {latest.Humans.Count}; followed: {followed}; not drawn: {refused.Count}; " +
+                $"token: {scheduler.Waiting(HumanStepClass.Release)} release and {scheduler.Waiting(HumanStepClass.Progress)} progress step(s) waiting. " +
+                $"Holds: {retention.Active} active, {retention.Retained} retained.";
+        }
+    }
+
+    private void Status() => log.Routine(StatusText);
+
+    /// <summary>The caller's own shared humans in the player's current scene (from the latest desired view), in object-id order.</summary>
+    private IReadOnlyList<HumanActorState> OwnHumans(RscUserId self)
     {
         if (services.Here() is not { IsValid: true } here || LocationScenes.SceneFor(here) is not { } scene)
-            return null;
+            return [];
         HumanActorDesiredView view;
         lock (gate)
             view = latest;
-        return view.Humans.FirstOrDefault(human => human.OwnerId == self && human.SceneId == scene);
+        return view.Humans.Where(human => human.OwnerId == self && human.SceneId == scene).OrderBy(human => human.ObjectId.Value).ToArray();
     }
 
     /// <summary>Game thread: in front of the player, facing them, and the place now; null with the refusal.</summary>
@@ -592,8 +1379,8 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
             refusal = exit;
             return null;
         }
-        var player = backend.LocalPlayer;
-        if (player == 0 || backend.ReadPlacement(player) is not { } beside)
+        var player = ports.Backend.LocalPlayer;
+        if (player == 0 || ports.Backend.ReadPlacement(player) is not { } beside)
         {
             refusal = "the local player cannot be read";
             return null;
@@ -602,14 +1389,15 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     }
 
     /// <summary>Off the framework thread: the local entry (read only) and its format-3 package, by label.</summary>
-    private HumanSharedPackage? Package(string labelText, bool withProfile, RscUserId self, HumanCatalogueVersions running, out string? refusal)
+    private static HumanSharedPackage? Package(HumanCatalogueStore store, string labelText, bool withProfile, RscUserId self, HumanCatalogueVersions running,
+        out string? refusal)
     {
         if (HumanCatalogueLabel.Normalize(labelText, out var labelRefusal) is not { } label)
         {
             refusal = labelRefusal;
             return null;
         }
-        if (store().FindEntry(label, out var unknown) is not { } entry)
+        if (store.FindEntry(label, out var unknown) is not { } entry)
         {
             refusal = "the label is unknown: " + unknown;
             return null;
@@ -621,16 +1409,26 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     {
         try
         {
-            if (Package(label, withProfile, self, running, out var refusal) is not { } package)
+            using var storage = await EnterStorageAsync(cancellationToken).ConfigureAwait(false);
+            if (storage?.Session is not { } session)
+            {
+                Say($"share refused: {StorageUnavailable}. Nothing was uploaded.");
+                return;
+            }
+            var looks = session.Store();
+            // Candidate S: one use of the local store from the package build until its holds are released, so a saved-look delete waits or is refused.
+            using var use = await looks.UseAsync(cancellationToken).ConfigureAwait(false);
+            if (Package(looks, label, withProfile, self, running, out var refusal) is not { } package)
             {
                 Say($"share refused: {refusal}. Nothing was uploaded.");
                 return;
             }
-            Say((await HumanSharedPublisher.ShareAsync(package, store(), services.Cache, services.Transfer, cancellationToken).ConfigureAwait(false)).Line);
+            var shared = await HumanSharedPublisher.ShareAsync(package, looks, session.Cache, session.Transfer, cancellationToken).ConfigureAwait(false);
+            SayResult(!shared.Shared, shared.Line);
         }
         catch (OperationCanceledException)
         {
-            Say("share cancelled; nothing was published.");
+            SayResult(false, "share cancelled; nothing was published.");
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
@@ -638,20 +1436,180 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         }
     }
 
+    /// <summary>I1: Upload entry: the entry's package as an own bundle; no publication edit (new: private; identical existing: unchanged).</summary>
+    private async Task UploadAsync(string label, bool withProfile, RscUserId self, HumanCatalogueVersions running, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var progress = uploadView.Begin();
+            using var storage = await EnterStorageAsync(cancellationToken).ConfigureAwait(false);
+            if (storage?.Session is not { } session)
+            {
+                Uploaded($"upload refused: {StorageUnavailable}. Nothing was uploaded.");
+                return;
+            }
+            var looks = session.Store();
+            // Candidate S: one use of the local store from the package build until its holds are released, so a saved-look delete waits or is refused.
+            using var use = await looks.UseAsync(cancellationToken).ConfigureAwait(false);
+            if (Package(looks, label, withProfile, self, running, out var refusal) is not { } package)
+            {
+                Uploaded($"upload refused: {refusal}. Nothing was uploaded.");
+                return;
+            }
+            var name = HumanCatalogueLabel.Normalize(label, out _) ?? label.Trim();
+            Uploaded((await HumanLookCatalogue.UploadAsync(package, name, self, looks, session.Cache, session.Transfer, cancellationToken, progress)
+                .ConfigureAwait(false)).Line);
+        }
+        catch (OperationCanceledException)
+        {
+            Uploaded("upload cancelled; no publication edit was sent.");
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            // I1 r1: the failure could follow a sent commit, so it is never reported as "nothing was committed".
+            Uploaded($"upload failed ({exception.GetType().Name}); if a commit request was already sent, the bundle may have been committed " +
+                "(a new bundle starts private; an identical existing one keeps its published state). No publication edit was sent; nothing is retried or deleted. Press Refresh in My appearances to see.");
+        }
+    }
+
+    /// <summary>
+    /// Upload &amp; Publish: the same package and upload as <see cref="UploadAsync"/>,
+    /// then <see cref="HumanLookUploadPublish"/> (publication only after a
+    /// confirmed upload, then the reload and the choice for Actors). Its
+    /// outcome is reported like an upload's, so Appearances refreshes once.
+    /// Nothing is retried, unpublished, deleted or placed.
+    /// </summary>
+    private async Task UploadPublishAsync(string label, bool withProfile, RscUserId self, HumanCatalogueVersions running, HumanLookSelection looks,
+        Func<bool> current, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var progress = uploadView.Begin();
+            using var storage = await EnterStorageAsync(cancellationToken).ConfigureAwait(false);
+            if (storage?.Session is not { } session)
+            {
+                Uploaded($"upload refused: {StorageUnavailable}. Nothing was uploaded or published.");
+                return;
+            }
+            var saved = session.Store();
+            // Candidate S: one use of the local store from the package build until its holds are released, so a saved-look delete waits or is refused.
+            using var use = await saved.UseAsync(cancellationToken).ConfigureAwait(false);
+            if (Package(saved, label, withProfile, self, running, out var refusal) is not { } package)
+            {
+                Uploaded($"upload refused: {refusal}. Nothing was uploaded or published.");
+                return;
+            }
+            var name = HumanCatalogueLabel.Normalize(label, out _) ?? label.Trim();
+            Uploaded((await HumanLookUploadPublish.RunAsync(
+                    token => HumanLookCatalogue.UploadAsync(package, name, self, saved, session.Cache, session.Transfer, token, progress),
+                    self, session.Transfer, looks, current, cancellationToken, progress)
+                .ConfigureAwait(false)).Line);
+        }
+        catch (OperationCanceledException)
+        {
+            Uploaded("upload & publish cancelled; if a request was in flight, its result is unknown. Nothing was chosen for Actors; " +
+                "nothing is retried or undone. Press Refresh in My appearances to see.");
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            Uploaded($"upload & publish failed ({exception.GetType().Name}); a commit or publication may already have happened. " +
+                "Nothing was chosen for Actors; nothing is retried or undone. Press Refresh in My appearances to see.");
+        }
+    }
+
+    /// <summary>I1 r1: logs an Upload entry's outcome and publishes it for Appearances (which then refreshes once).</summary>
+    private void Uploaded(string line)
+    {
+        // C2: the outcome is shown in the upload view (uploadView.End), so its line is routine here.
+        SayResult(false, line);
+        // TP: the stage is cleared and the outcome set in one write; the count follows, as before.
+        uploadView.End(line);
+        Interlocked.Increment(ref uploadsEnded);
+    }
+
+    /// <summary>
+    /// I1, the Actors tab's place: one human create from an own, published,
+    /// format-3 bundle (the server checks the bundle, the capacity and the
+    /// scene's mixing rule). Logged like the console steps.
+    /// </summary>
+    internal async Task<ServerCommandResult> PlaceLookAsync(SceneLocation? here, string bundleId, Vector3 position, float yaw)
+    {
+        if (shutDown)
+            return new ServerCommandResult(ServerCommandStatus.Invalid, Detail: "The plugin is unloading.");
+        // I1 r1: no create is sent while the host could not draw any human here (load refusal, latched STOP, retained holds).
+        var block = PlaceBlock;
+        var result = await HumanPlaceGuard.PlaceAsync(block, () => CountedAsync(() => services.Editor.PlaceHumanAsync(here, bundleId, position, yaw, stopping.Token)))
+            .ConfigureAwait(false);
+        if (block is not null)
+        {
+            Say($"place (Actors) refused before sending: {block}");
+            return result;
+        }
+        var bundle = bundleId is { Length: >= 8 } ? bundleId[..8] : "?";
+        SayResult(!result.Completed, result.Completed ? $"place (Actors): placed a shared human from bundle {bundle}." : $"place (Actors) refused: {Describe(result)}.");
+        return result;
+    }
+
+    /// <summary>I1, the Actors tab's Apply, Move to me and gizmo: one human transform update from the shown revision.</summary>
+    internal async Task<ServerCommandResult> SendTransformAsync(HumanActorState basis, Vector3 position, float yaw)
+    {
+        ArgumentNullException.ThrowIfNull(basis);
+        if (shutDown)
+            return new ServerCommandResult(ServerCommandStatus.Invalid, Detail: "The plugin is unloading.");
+        var result = await CountedAsync(() => services.Editor.SetHumanTransformAsync(basis, position, yaw, stopping.Token)).ConfigureAwait(false);
+        SayResult(!result.Completed, result.Completed ? $"move (Actors): shared human {ShortId(basis.ObjectId)} done." : $"move (Actors) refused: {Describe(result)}.");
+        return result;
+    }
+
+    /// <summary>
+    /// Protocol 8, the selected actor's settings: one human display update
+    /// (the weapon visibility only) from the shown revision. Every client,
+    /// this one included, redraws the human when the new revision arrives.
+    /// </summary>
+    internal async Task<ServerCommandResult> SendDisplayAsync(HumanActorState basis, HumanWeaponVisibility visibility)
+    {
+        ArgumentNullException.ThrowIfNull(basis);
+        if (shutDown)
+            return new ServerCommandResult(ServerCommandStatus.Invalid, Detail: "The plugin is unloading.");
+        var result = await CountedAsync(() => services.Editor.SetHumanDisplayAsync(basis, visibility, stopping.Token)).ConfigureAwait(false);
+        SayResult(!result.Completed, result.Completed
+            ? $"weapon (Actors): shared human {ShortId(basis.ObjectId)} set to {Weapon(visibility)}."
+            : $"weapon (Actors) refused: {Describe(result)}.");
+        return result;
+    }
+
+    /// <summary>I1, the Actors tab's Delete: the human actor only (its look stays in the catalogue).</summary>
+    internal async Task<ServerCommandResult> DeleteHumanAsync(HumanActorState human)
+    {
+        ArgumentNullException.ThrowIfNull(human);
+        if (shutDown)
+            return new ServerCommandResult(ServerCommandStatus.Invalid, Detail: "The plugin is unloading.");
+        var result = await CountedAsync(() => services.Editor.DeleteAsync(human, stopping.Token)).ConfigureAwait(false);
+        SayResult(!result.Completed, result.Completed ? $"remove (Actors): shared human {ShortId(human.ObjectId)} done." : $"remove (Actors) refused: {Describe(result)}.");
+        return result;
+    }
+
     private async Task UnshareAsync(string label, bool withProfile, RscUserId self, HumanCatalogueVersions running, CancellationToken cancellationToken)
     {
         try
         {
-            if (Package(label, withProfile, self, running, out var refusal) is not { } package)
+            using var storage = await EnterStorageAsync(cancellationToken).ConfigureAwait(false);
+            if (storage?.Session is not { } session)
+            {
+                Say($"unshare refused: {StorageUnavailable}.");
+                return;
+            }
+            if (Package(session.Store(), label, withProfile, self, running, out var refusal) is not { } package)
             {
                 Say($"unshare refused: {refusal}.");
                 return;
             }
-            Say((await HumanSharedPublisher.UnshareAsync(package.Manifest.BundleId, services.Transfer, cancellationToken).ConfigureAwait(false)).Line);
+            var unshared = await HumanSharedPublisher.UnshareAsync(package.Manifest.BundleId, session.Transfer, cancellationToken).ConfigureAwait(false);
+            SayResult(!unshared.Unshared, unshared.Line);
         }
         catch (OperationCanceledException)
         {
-            Say("unshare cancelled.");
+            SayResult(false, "unshare cancelled.");
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
@@ -664,20 +1622,26 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     {
         try
         {
-            if (Package(label, withProfile, self, running, out var refusal) is not { } package)
+            using var storage = await EnterStorageAsync(cancellationToken).ConfigureAwait(false);
+            if (storage is null)
+            {
+                Say($"place refused: {StorageUnavailable}.");
+                return;
+            }
+            if (Package(StoreOf(storage), label, withProfile, self, running, out var refusal) is not { } package)
             {
                 Say($"place refused: {refusal}.");
                 return;
             }
             var result = await services.Editor.PlaceHumanAsync(here, package.Manifest.BundleId.Value, placement.Position, placement.Rotation, cancellationToken)
                 .ConfigureAwait(false);
-            Say(result.Completed
+            SayResult(!result.Completed, result.Completed
                 ? $"placed a shared human from bundle {package.Manifest.BundleId.Value[..8]}."
                 : $"place refused: {Describe(result)}.");
         }
         catch (OperationCanceledException)
         {
-            Say("place cancelled.");
+            SayResult(false, "place cancelled.");
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
@@ -690,11 +1654,11 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         try
         {
             var result = await send.ConfigureAwait(false);
-            Say(result.Completed ? $"{what}: shared human {ShortId(objectId)} done." : $"{what} refused: {Describe(result)}.");
+            SayResult(!result.Completed, result.Completed ? $"{what}: shared human {ShortId(objectId)} done." : $"{what} refused: {Describe(result)}.");
         }
         catch (OperationCanceledException)
         {
-            Say($"{what} cancelled.");
+            SayResult(false, $"{what} cancelled.");
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
@@ -704,6 +1668,28 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
 
     private static string Describe(ServerCommandResult result) =>
         result.RejectReason is { } reason ? $"{result.Status}, {reason}" : result.Detail is { Length: > 0 } detail ? $"{result.Status}, {detail.TrimEnd('.')}" : result.Status.ToString();
+
+    /// <summary>
+    /// Coexistence: the creature host's current places (owned plus unresolved),
+    /// read only before new shared humans are admitted; 0 when no creature host
+    /// is composed. A read that throws leaves every new human waiting, with
+    /// <paramref name="unreadable"/> as the reason.
+    /// </summary>
+    private int SafeCreaturePlaces(out string? unreadable)
+    {
+        unreadable = null;
+        if (creaturePlaces is null)
+            return 0;
+        try
+        {
+            return creaturePlaces();
+        }
+        catch (Exception exception)
+        {
+            unreadable = $"the scene could not be read ({exception.GetType().Name})";
+            return -1;
+        }
+    }
 
     private string? SafeSceneExit()
     {
@@ -722,10 +1708,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
     {
         try
         {
-            var player = backend.LocalPlayer;
-            var index = player == 0 ? -1 : backend.ReadFacts(player).GlobalIndex;
-            return new HumanCatalogueSpawnRead(versions(), index < 0 ? null : penumbraIpc.ModDirectory(),
-                index < 0 ? null : penumbraIpc.ResourcePaths(index));
+            return ports.ReadNow();
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
@@ -737,11 +1720,7 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
 
     private static string ShortId(RscObjectId objectId) => objectId.Value.ToString("N")[..8];
 
-    /// <summary>The Penumbra stage's package source: the session's current spawn.</summary>
-    private (HumanActorPenumbraPackage? Package, string? Meta, string? Refusal) CurrentPackage() => session.CurrentPackage();
-
-    private static IReadOnlyList<string> ActorSkeleton(nint address) =>
-        HumanCatalogueSkeletonSummary.Normalize(HumanPuppetNativeBackend.SkeletonSummary(address, "actor"), "actor");
+    private static string ShortBundle(string bundleId) => bundleId is { Length: >= 8 } ? bundleId[..8] : "?";
 
     private void OnActivePluginsChanged(IActivePluginsChangedEventArgs args) => Interlocked.Increment(ref generation);
 
@@ -750,5 +1729,131 @@ internal sealed class HumanSharedActorRun : IHumanActorHostPort
         if (!shutDown)
             log(LogPrefix + line);
     }
+
+    /// <summary>C2: a step's outcome: routine when it completed (or was cancelled by the owner), a problem otherwise.</summary>
+    private void SayResult(bool problem, string line)
+    {
+        if (!shutDown)
+            log.Report(problem, LogPrefix + line);
+    }
+
+    /// <summary>
+    /// C20 r1: the production ports, built only by the constructor: the native
+    /// backend, the three provider adapters and the world data it built, the
+    /// framework, the bundle download and verification through the appearance
+    /// cache, the spawn preparation, and the spawn plan with its native reads.
+    /// Each is the code the host ran itself before C20 r1, moved here unchanged.
+    /// </summary>
+    private sealed class NativePorts(
+        IFramework framework,
+        HumanActorNativeBackend backend,
+        HumanActorPenumbraIpc penumbra,
+        HumanActorGlamourerIpc glamourer,
+        HumanActorCustomizePlusIpc customizePlus,
+        HumanActorWorldData world,
+        Func<HumanCatalogueVersions> versions) : IHumanSharedHostPorts
+    {
+        public IHumanActorBackend Backend => backend;
+        public IHumanActorPenumbra Penumbra => penumbra;
+        public IHumanActorGlamourer Glamourer => glamourer;
+        public IHumanActorCustomizePlus CustomizePlus => customizePlus;
+        public IHumanActorWorldSource World => world;
+        public bool OnFrameworkThread => framework.IsInFrameworkUpdateThread;
+
+        public Task RunOnFramework(Action action) => framework.RunOnFrameworkThread(action);
+
+        public void Background(Func<Task> work) => _ = Task.Run(work);
+
+        public HumanCatalogueSpawnRead? ReadNow()
+        {
+            var player = backend.LocalPlayer;
+            var index = player == 0 ? -1 : backend.ReadFacts(player).GlobalIndex;
+            return new HumanCatalogueSpawnRead(versions(), index < 0 ? null : penumbra.ModDirectory(), index < 0 ? null : penumbra.ResourcePaths(index));
+        }
+
+        public async Task<(HumanCatalogueSpawnReady? Ready, string? Refusal)> PrepareAsync(HumanActorState target, StorageSession? session,
+            HumanCatalogueSpawnRead read, Action<string> say, Action<AppearanceDownloadProgress> progress, CancellationToken cancellationToken)
+        {
+            if (!ContentHash.TryParse(target.AppearanceBundleId, out var bundleId))
+                return (null, "its bundle id is not valid");
+            if (session is null)
+                return (null, StorageUnavailable);
+            var download = await session.Transfer.DownloadBundleAsync(bundleId, cancellationToken, AppearanceManifestReadOptions.AllowHumanPackages, progress)
+                .ConfigureAwait(false);
+            if (download.Manifest is not { } manifest)
+                return (null, $"the bundle could not be fetched ({download.Result.Status})");
+            if (manifest.OwnerId != target.OwnerId)
+                return (null, "the bundle's owner is not the shared human's owner");
+            say($"shared human {ShortId(target.ObjectId)}: bundle verified, {download.DownloadedBlobs} of {manifest.Blobs.Count} blob(s) downloaded " +
+                "(the rest were already verified in the cache).");
+            return await HumanSharedSpawnPreparation.PrepareAsync(manifest, session.Cache, read, cancellationToken).ConfigureAwait(false);
+        }
+
+        public HumanActorSpawnPlan Plan(HumanCatalogueSpawnReady ready, HumanGlamourerPayload glamourer, HumanActorPlacement placement,
+            HumanCustomizePlusPayload? profile, Func<HumanCatalogueSpawnRead?> readNow, CancellationToken cancellationToken)
+        {
+            var entry = ready.Entry;
+            return new HumanActorSpawnPlan(entry.Race, entry.Tribe, entry.Sex, entry.BodyType, ready.PhaseOneRequired,
+                address => HumanCatalogueSkeletonSummary.BaseMismatch(entry.SkeletonSummary, ActorSkeleton(address)),
+                address => HumanCatalogueSkeletonSummary.Mismatch(entry.SkeletonSummary, ActorSkeleton(address)),
+                glamourer,
+                ready.Deformer, TestScale: false, new HumanCatalogueDeformerRecheck(entry, readNow, cancellationToken), HumanSkeletonNative.HumanDrawObject,
+                profile, placement,
+                SkeletonDiagnostic: halted => HumanSkeletonDiagnostic.Collect(halted, entry.SkeletonSummary,
+                    new HumanSkeletonDiagnosticRead(backend, penumbra)),
+                NonBaseSkeletonDifference: address => HumanCatalogueSkeletonSummary.NonBaseOnly(entry.SkeletonSummary, ActorSkeleton(address)));
+        }
+
+        private static IReadOnlyList<string> ActorSkeleton(nint address) =>
+            HumanCatalogueSkeletonSummary.Normalize(HumanSkeletonNative.SkeletonSummary(address, "actor"), "actor");
+    }
 }
-#endif
+
+/// <summary>
+/// C20 r1 (F2): what the shared human host needs besides its own state: the
+/// native backend, the three provider adapters and the world data that every
+/// pipeline's stages use, the framework thread, the background run of a
+/// preparation, the spawn read, the bundle download and spawn preparation,
+/// and the spawn plan. Production: the host's own NativePorts. A host test
+/// gives fakes, so the production coordination (Tick, admission, the
+/// preparation queue, Leave, Retire, PrepareAsync, Shutdown) runs unchanged.
+/// </summary>
+internal interface IHumanSharedHostPorts
+{
+    IHumanActorBackend Backend { get; }
+    IHumanActorPenumbra Penumbra { get; }
+    IHumanActorGlamourer Glamourer { get; }
+    IHumanActorCustomizePlus CustomizePlus { get; }
+    IHumanActorWorldSource World { get; }
+
+    /// <summary>True on the framework (game) thread.</summary>
+    bool OnFrameworkThread { get; }
+
+    /// <summary>Runs <paramref name="action"/> on the framework thread.</summary>
+    Task RunOnFramework(Action action);
+
+    /// <summary>Starts one preparation off the framework thread.</summary>
+    void Background(Func<Task> work);
+
+    /// <summary>Game thread: the versions, the mod root and the player's resolved resources now; null when they could not be read.</summary>
+    HumanCatalogueSpawnRead? ReadNow();
+
+    /// <summary>
+    /// Off the framework thread: the bundle's download and verification, then
+    /// the spawn preparation, in <paramref name="session"/>'s download cache
+    /// (live data root: the session the preparation captured; null only under
+    /// the host test seam, or refused).
+    /// </summary>
+    /// <remarks>TP: <paramref name="progress"/> is told the download's progress (display only; it never changes the preparation).</remarks>
+    Task<(HumanCatalogueSpawnReady? Ready, string? Refusal)> PrepareAsync(HumanActorState target, StorageSession? session, HumanCatalogueSpawnRead read,
+        Action<string> say, Action<AppearanceDownloadProgress> progress, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Game thread: the spawn plan of a prepared entry at
+    /// <paramref name="placement"/>, applying <paramref name="glamourer"/>
+    /// (protocol 8: the stored state, or M1a's copy for the human's weapon
+    /// visibility, made in the preparation).
+    /// </summary>
+    HumanActorSpawnPlan Plan(HumanCatalogueSpawnReady ready, HumanGlamourerPayload glamourer, HumanActorPlacement placement,
+        HumanCustomizePlusPayload? profile, Func<HumanCatalogueSpawnRead?> readNow, CancellationToken cancellationToken);
+}

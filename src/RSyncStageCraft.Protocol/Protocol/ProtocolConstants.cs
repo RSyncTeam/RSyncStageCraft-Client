@@ -23,7 +23,10 @@ public static class ProtocolConstants
     // naming one immutable, owner-published appearance bundle by its
     // content hash, with position and yaw only and owner-only editing;
     // the humanTransform patch. Saved scenes move to scene format 2.
-    public const int CurrentVersion = 7;
+    // Version 8: the human's required weapon visibility (asSavedLook, hidden,
+    // shown) on human state and create payloads, and the humanDisplay patch.
+    // Saved scenes move to scene format 3.
+    public const int CurrentVersion = 8;
 
     /// <summary>
     /// Exactly two players. Used only by the

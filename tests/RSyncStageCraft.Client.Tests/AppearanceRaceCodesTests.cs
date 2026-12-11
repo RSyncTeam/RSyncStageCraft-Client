@@ -107,4 +107,38 @@ public sealed class AppearanceRaceCodesTests
         Assert.Equal(AppearanceRaceCheck.Unknown, AppearanceRaceCodes.Confirm(null, [BaseViera], out _));
         Assert.Equal(AppearanceRaceCheck.Unknown, AppearanceRaceCodes.Confirm(new AppearanceCharacterRace(8, 11, 1), [BaseViera], out _));
     }
+
+    // RD-1: what the check compared is kept for the refusal text; the result is the same as before.
+    [Theory]
+    [InlineData("confirmed", AppearanceRaceCheck.Confirmed, 1801, new ushort[] { 1801 })]
+    [InlineData("mismatch", AppearanceRaceCheck.Mismatch, 1801, new ushort[] { 101 })]
+    [InlineData("no-base", AppearanceRaceCheck.Unconfirmed, 1801, new ushort[0])]
+    [InlineData("two-bases", AppearanceRaceCheck.Unconfirmed, 1801, new ushort[] { 101, 1801 })]
+    [InlineData("not-read", AppearanceRaceCheck.Unknown, null, new ushort[] { 1801 })]
+    [InlineData("not-playable", AppearanceRaceCheck.Unknown, null, new ushort[] { 1801 })]
+    public void TheComparedCodesAreKeptWithoutChangingTheResult(string problem, AppearanceRaceCheck expected, int? characterCode, ushort[] bases)
+    {
+        AppearanceCharacterRace? race = problem switch
+        {
+            "not-read" => null,
+            "not-playable" => new AppearanceCharacterRace(8, 11, 1),
+            _ => VieraRava,
+        };
+        string[] paths = problem switch
+        {
+            "mismatch" => [BaseMidlander],
+            "no-base" => [HairViera],
+            "two-bases" => [BaseViera, BaseMidlander],
+            _ => [BaseViera, HairViera],
+        };
+
+        var check = AppearanceRaceCodes.Confirm(race, paths, out var code, out var evidence);
+
+        Assert.Equal(expected, check);
+        Assert.Equal(AppearanceRaceCodes.Confirm(race, paths, out var plainCode), check);
+        Assert.Equal(plainCode, code);
+        Assert.Equal(race, evidence.Character);
+        Assert.Equal(characterCode, (int?)evidence.CharacterCode);
+        Assert.Equal(bases, evidence.PenumbraBaseCodes);
+    }
 }

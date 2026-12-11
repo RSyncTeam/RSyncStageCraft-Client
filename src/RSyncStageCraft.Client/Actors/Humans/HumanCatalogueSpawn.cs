@@ -1,12 +1,13 @@
-#if RSC_DEVELOPMENT
 using System.Buffers;
 using System.Security.Cryptography;
 using System.Text.Json;
 using RSyncStageCraft.Core.Appearance;
+using RSyncStageCraft.Core.Storage;
+using RSyncStageCraft.Core.Diagnostics;
 
 namespace RSyncStageCraft.Core.Actors.Humans;
 
-// HV-5 M2 (Debug only): a spawn from one local catalogue entry. The entry is
+// HV-5 M2: a spawn from one local catalogue entry. The entry is
 // read and never modified; its stored files are held open for the actor's
 // whole life and released last, only once the actor's deletion and the
 // temporary collection's removal are both confirmed (amendment 1 §3).
@@ -39,6 +40,42 @@ public sealed class HumanCatalogueHold : IDisposable
         if (lease.HeldStream is not { } stream)
             throw new ArgumentException("the lease is no longer held", nameof(lease));
         return new HumanCatalogueHold(lease.Blob.Hash.Value, lease.Blob.Size, lease.Path, stream, lease);
+    }
+
+    /// <summary>
+    /// Candidate S: a hold on a stored file of the local store that also
+    /// keeps one use of the store (<see cref="HumanCatalogueStore.UseAsync"/>):
+    /// disposing it closes the handle, then releases the use. A detach of
+    /// <see cref="Stream"/> leaves the use in place, as it leaves the handle.
+    /// </summary>
+    internal static HumanCatalogueHold Stored(string hash, long size, string filePath, FileStream stream, IDisposable use)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        ArgumentNullException.ThrowIfNull(use);
+        // r6 (design section 4.5): named while held; a detached handle is never disposed, so it stays named until the game exits.
+        StorageHeldFiles.Add(hash);
+        return new HumanCatalogueHold(hash, size, filePath, stream, new StoredOwner(hash, stream, use));
+    }
+
+    /// <summary>Candidate S: closes the handle, then releases the store use, once.</summary>
+    private sealed class StoredOwner(string hash, FileStream stream, IDisposable use) : IDisposable
+    {
+        private int disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref disposed, 1) != 0)
+                return;
+            try
+            {
+                stream.Dispose();
+            }
+            finally
+            {
+                use.Dispose();
+                StorageHeldFiles.Remove(hash);
+            }
+        }
     }
 
     private HumanCatalogueHold(string hash, long size, string filePath, FileStream stream, IDisposable owner)
@@ -80,7 +117,7 @@ public enum HumanCatalogueJournalState
     /// <summary>No journal.</summary>
     None,
 
-    /// <summary>A journal of another game process: cleared.</summary>
+    /// <summary>A journal of another game process whose process id is positively absent: cleared (S2: only then).</summary>
     Cleared,
 
     /// <summary>A journal of this game process: HV-5 spawn and capture are refused until the game restarts.</summary>
@@ -88,6 +125,64 @@ public enum HumanCatalogueJournalState
 
     /// <summary>A journal that could not be read or cleared: refused as for <see cref="SameProcess"/> (fail closed).</summary>
     Unreadable,
+
+    /// <summary>
+    /// S2: a journal of another game process whose process id is present, or
+    /// whose status cannot be established: kept byte-identical and refused as
+    /// for <see cref="SameProcess"/>. A reused process id refuses too (the
+    /// disclosed limitation), until no process has that id.
+    /// </summary>
+    Foreign,
+}
+
+/// <summary>S2: whether a process id names a process now.</summary>
+public enum ProcessPresence
+{
+    /// <summary>Positively absent: no process has this id.</summary>
+    Absent,
+
+    /// <summary>A process (or a process object) has this id, or access to it was denied.</summary>
+    Present,
+
+    /// <summary>Not established (an invalid id, an unexpected error or an exception).</summary>
+    Unknown,
+}
+
+/// <summary>S2: the process-presence query (production: the plugin's native class).</summary>
+public interface IProcessPresence
+{
+    ProcessPresence Query(int processId);
+}
+
+/// <summary>
+/// S2: deletes a file only if its bytes are still <paramref name="expected"/>,
+/// through one handle that no other opener can write or replace while it is
+/// open (production: the plugin's native class).
+/// </summary>
+public interface IGuardedFileDelete
+{
+    bool DeleteIfUnchanged(string file, byte[] expected);
+}
+
+/// <summary>
+/// S2: how a load may clear a retention journal of another game process.
+/// Only a positively absent, valid process id permits it, through the guarded
+/// delete. File timestamps and process start times are never evidence.
+/// </summary>
+public sealed record HumanCatalogueJournalCleanup(IProcessPresence Presence, IGuardedFileDelete Delete)
+{
+    /// <summary>Never clears: every foreign journal is kept and refuses (fail closed).</summary>
+    public static HumanCatalogueJournalCleanup Never { get; } = new(new UnknownPresence(), new NoDelete());
+
+    private sealed class UnknownPresence : IProcessPresence
+    {
+        public ProcessPresence Query(int processId) => ProcessPresence.Unknown;
+    }
+
+    private sealed class NoDelete : IGuardedFileDelete
+    {
+        public bool DeleteIfUnchanged(string file, byte[] expected) => false;
+    }
 }
 
 /// <summary>
@@ -142,14 +237,18 @@ public static class HumanCatalogueJournal
     }
 
     /// <summary>
-    /// At load: no journal; a journal of another game process, which is then
-    /// deleted; a journal of this one; or one that cannot be read or deleted.
-    /// <paramref name="listed"/> is the number of hashes a readable journal lists.
+    /// S2: at load, read only: no journal; a journal of this game process; a
+    /// journal of another (<see cref="HumanCatalogueJournalState.Foreign"/>,
+    /// with its recorded process id in <paramref name="ownerId"/> and its bytes
+    /// in <paramref name="bytes"/>); or one that cannot be read. Nothing is
+    /// deleted or rewritten. <paramref name="listed"/> is the number of hashes a readable journal lists.
     /// </summary>
-    public static HumanCatalogueJournalState AtLoad(string root, HumanCatalogueProcess process, out int listed)
+    public static HumanCatalogueJournalState Probe(string root, HumanCatalogueProcess process, out int listed, out int ownerId, out byte[]? bytes)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(root);
         listed = 0;
+        ownerId = 0;
+        bytes = null;
         var file = Path.Combine(root, FileName);
         try
         {
@@ -158,21 +257,116 @@ public static class HumanCatalogueJournal
                 return HumanCatalogueJournalState.None;
             if (info.LinkTarget is not null || (info.Attributes & FileAttributes.ReparsePoint) != 0 || info.Length is 0 or > MaximumBytes)
                 return HumanCatalogueJournalState.Unreadable;
-            var journal = JsonSerializer.Deserialize<JournalFile>(File.ReadAllBytes(file), Options);
-            if (journal is null || journal.Format != Format || journal.Blobs is null ||
-                journal.Blobs.Any(hash => !ContentHash.TryParse(hash, out _)))
-                return HumanCatalogueJournalState.Unreadable;
-            listed = journal.Blobs.Count;
-            if (journal.ProcessId == process.Id && journal.ProcessStartTicksUtc == process.StartTicksUtc)
-                return HumanCatalogueJournalState.SameProcess;
-            File.Delete(file);
-            return HumanCatalogueJournalState.Cleared;
+            var read = File.ReadAllBytes(file);
+            return Inspect(read, process, out listed, out ownerId, out bytes);
         }
         catch (Exception exception) when (exception is JsonException or IOException or UnauthorizedAccessException or NotSupportedException)
         {
             return HumanCatalogueJournalState.Unreadable;
         }
     }
+
+    /// <summary>
+    /// Live data root (design r6, section 2): what <see cref="Probe"/> decides,
+    /// from bytes a caller already read (the scanner reads with full sharing).
+    /// </summary>
+    public static HumanCatalogueJournalState Inspect(byte[] read, HumanCatalogueProcess process, out int listed, out int ownerId, out byte[]? bytes)
+    {
+        ArgumentNullException.ThrowIfNull(read);
+        listed = 0;
+        ownerId = 0;
+        bytes = null;
+        try
+        {
+            if (read.Length is 0 or > MaximumBytes)
+                return HumanCatalogueJournalState.Unreadable;
+            var journal = JsonSerializer.Deserialize<JournalFile>(read, Options);
+            if (journal is null || journal.Format != Format || journal.Blobs is null ||
+                journal.Blobs.Any(hash => !ContentHash.TryParse(hash, out _)))
+                return HumanCatalogueJournalState.Unreadable;
+            listed = journal.Blobs.Count;
+            if (journal.ProcessId == process.Id && journal.ProcessStartTicksUtc == process.StartTicksUtc)
+                return HumanCatalogueJournalState.SameProcess;
+            ownerId = journal.ProcessId;
+            bytes = read;
+            return HumanCatalogueJournalState.Foreign;
+        }
+        catch (Exception exception) when (exception is JsonException or NotSupportedException)
+        {
+            return HumanCatalogueJournalState.Unreadable;
+        }
+    }
+
+    /// <summary>The largest journal read.</summary>
+    public const int MaximumJournalBytes = MaximumBytes;
+
+    /// <summary>
+    /// At load: as <see cref="Probe"/>, and S2's rule for a journal of another
+    /// game process. It is cleared only when its recorded process id is valid
+    /// (above 0) and positively absent, by the guarded delete of exactly the
+    /// bytes probed (<see cref="HumanCatalogueJournalState.Cleared"/>).
+    /// Otherwise it is kept byte-identical (<see cref="HumanCatalogueJournalState.Foreign"/>).
+    /// The same-process check (id and start ticks) only decides which journal
+    /// is this process's own; it never permits a clear.
+    /// </summary>
+    public static HumanCatalogueJournalState AtLoad(string root, HumanCatalogueProcess process, HumanCatalogueJournalCleanup cleanup, out int listed) =>
+        AtLoad(root, process, cleanup, mayClear: true, out listed);
+
+    /// <summary>
+    /// Live data root (design r6, section 7): as above, but a stale journal is
+    /// cleared only when <paramref name="mayClear"/> is true (a managed root).
+    /// At a hands-off root, and for a switch's prospective session, it is only
+    /// probed: a foreign journal is kept and refuses, as one whose process is
+    /// still present does, until the owner's explicit "Clear the stale
+    /// retention record" (<see cref="ClearStale"/>).
+    /// </summary>
+    public static HumanCatalogueJournalState AtLoad(string root, HumanCatalogueProcess process, HumanCatalogueJournalCleanup cleanup, bool mayClear, out int listed)
+    {
+        ArgumentNullException.ThrowIfNull(cleanup);
+        var state = Probe(root, process, out listed, out var ownerId, out var bytes);
+        if (!mayClear || state != HumanCatalogueJournalState.Foreign || ownerId <= 0 || bytes is null)
+            return state;
+        try
+        {
+            if (cleanup.Presence.Query(ownerId) != ProcessPresence.Absent)
+                return HumanCatalogueJournalState.Foreign;
+            return cleanup.Delete.DeleteIfUnchanged(Path.Combine(root, FileName), bytes)
+                ? HumanCatalogueJournalState.Cleared
+                : HumanCatalogueJournalState.Foreign;
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            return HumanCatalogueJournalState.Foreign;
+        }
+    }
+
+    /// <summary>
+    /// Live data root: true when a foreign journal is there whose recorded
+    /// process is positively absent, so "Clear the stale retention record" may
+    /// be offered. Reads only.
+    /// </summary>
+    public static bool IsStale(string root, HumanCatalogueProcess process, HumanCatalogueJournalCleanup cleanup)
+    {
+        ArgumentNullException.ThrowIfNull(cleanup);
+        if (Probe(root, process, out _, out var ownerId, out var bytes) != HumanCatalogueJournalState.Foreign || ownerId <= 0 || bytes is null)
+            return false;
+        try
+        {
+            return cleanup.Presence.Query(ownerId) == ProcessPresence.Absent;
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Live data root: the owner's explicit "Clear the stale retention record".
+    /// The same guarded clear a managed load makes: only a foreign journal
+    /// whose process is positively absent, and only the exact bytes probed.
+    /// </summary>
+    public static HumanCatalogueJournalState ClearStale(string root, HumanCatalogueProcess process, HumanCatalogueJournalCleanup cleanup) =>
+        AtLoad(root, process, cleanup, mayClear: true, out _);
 
     private static void TryDelete(string file)
     {
@@ -201,25 +395,57 @@ public static class HumanCatalogueJournal
 /// unprotected" with the 8-character hash.</item>
 /// </list>
 /// There is never a journal-only fallback chosen here (D13: that is the owner's).
+/// <para>C20: a set opened by a <see cref="HumanRetentionCoordinator"/> is one
+/// human pipeline's own holds. It shares the coordinator's lock, closes only
+/// its own handles, and never writes the journal or the marker itself: its
+/// <see cref="Retain"/> and <see cref="DetachAll"/> go through the
+/// coordinator, which writes the union of every pipeline's retained holds.
+/// Its <see cref="Take"/> is also refused while any pipeline's hold is
+/// retained (the owner's conservative rule: no new human until unload).</para>
 /// </summary>
 public sealed class HumanCatalogueHoldSet
 {
-    private readonly object gate = new();
+    private readonly object gate;
     private readonly List<HumanCatalogueHold> active = [];
     private readonly List<HumanCatalogueHold> retained = [];
     private readonly string root;
     private readonly HumanCatalogueProcess process;
     private readonly Action<string> log;
     private readonly string prefix;
+    private readonly HumanRetentionCoordinator? coordinator;
 
     public HumanCatalogueHoldSet(string root, HumanCatalogueProcess process, Action<string> log, string prefix)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(root);
+        gate = new object();
         this.root = root;
         this.process = process;
         this.log = log ?? throw new ArgumentNullException(nameof(log));
         this.prefix = prefix ?? throw new ArgumentNullException(nameof(prefix));
     }
+
+    /// <summary>C20: one pipeline's set, opened by <paramref name="coordinator"/> (see <see cref="HumanRetentionCoordinator.Open"/>).</summary>
+    internal HumanCatalogueHoldSet(HumanRetentionCoordinator coordinator, string prefix)
+    {
+        this.coordinator = coordinator ?? throw new ArgumentNullException(nameof(coordinator));
+        gate = coordinator.Gate;
+        root = coordinator.Root;
+        process = coordinator.Process;
+        log = coordinator.Log;
+        this.prefix = prefix ?? throw new ArgumentNullException(nameof(prefix));
+    }
+
+    /// <summary>C20, under the coordinator's lock: this pipeline's active holds.</summary>
+    internal List<HumanCatalogueHold> ActiveUnsafe => active;
+
+    /// <summary>C20, under the coordinator's lock: this pipeline's retained holds.</summary>
+    internal List<HumanCatalogueHold> RetainedUnsafe => retained;
+
+    /// <summary>C20 r1, under the coordinator's lock: the pipeline left the host (<see cref="HumanRetentionCoordinator.Retire"/>); no later take.</summary>
+    internal bool RetiredUnsafe { get; set; }
+
+    /// <summary>Live data root, under the coordinator's lock: the storage session whose files this set takes (<see cref="HumanRetentionCoordinator.Tag"/>).</summary>
+    internal object? TagUnsafe { get; set; }
 
     /// <summary>Test seam: detaches one handle so that disposal no longer closes it (production: <see cref="DetachHandle"/>).</summary>
     internal Func<FileStream, bool> Detacher { get; set; } = DetachHandle;
@@ -250,13 +476,20 @@ public sealed class HumanCatalogueHoldSet
         }
     }
 
-    /// <summary>Takes the holds of a new spawn. Refused (false) while any hold is active or retained.</summary>
+    /// <summary>
+    /// Takes the holds of a new spawn. Refused (false) while any hold is active
+    /// or retained; C20, for a coordinated set, also while any pipeline's hold
+    /// is retained, after the coordinator detached everything at unload, or
+    /// (C20 r1) once this set was retired.
+    /// </summary>
     public bool Take(IReadOnlyList<HumanCatalogueHold> holds)
     {
         ArgumentNullException.ThrowIfNull(holds);
         lock (gate)
         {
             if (active.Count > 0 || retained.Count > 0)
+                return false;
+            if (coordinator is not null && (RetiredUnsafe || coordinator.RetainedUnsafe() > 0 || coordinator.DetachedUnsafe))
                 return false;
             active.AddRange(holds);
             return true;
@@ -274,7 +507,8 @@ public sealed class HumanCatalogueHoldSet
             foreach (var hold in active)
                 Close(hold);
             active.Clear();
-            log(prefix + $"holds released last: {count} file(s), after the actor's deletion and the collection's removal were confirmed.");
+            coordinator?.Released(this);
+            log.Routine(prefix + $"holds released last: {count} file(s), after the actor's deletion and the collection's removal were confirmed.");
         }
     }
 
@@ -282,6 +516,11 @@ public sealed class HumanCatalogueHoldSet
     public void Retain(string why)
     {
         ArgumentNullException.ThrowIfNull(why);
+        if (coordinator is not null)
+        {
+            coordinator.Retain(this, why);
+            return;
+        }
         lock (gate)
         {
             if (active.Count == 0)
@@ -296,9 +535,19 @@ public sealed class HumanCatalogueHoldSet
         }
     }
 
-    /// <summary>Unload with holds still held: the journal again, then every handle detached and left open until the game exits.</summary>
+    /// <summary>
+    /// Unload with holds still held: the journal again, then every handle
+    /// detached and left open until the game exits. C20: for a coordinated set,
+    /// the coordinator's one <see cref="HumanRetentionCoordinator.DetachAll"/>,
+    /// which covers every pipeline.
+    /// </summary>
     public void DetachAll()
     {
+        if (coordinator is not null)
+        {
+            coordinator.DetachAll();
+            return;
+        }
         lock (gate)
         {
             var all = retained.Concat(active).ToList();
@@ -329,6 +578,9 @@ public sealed class HumanCatalogueHoldSet
             }
             retained.Clear();
             active.Clear();
+            // S2: the load's shared storage in-use lock stays with the retained files (only when one was kept).
+            if (kept > 0)
+                StorageInUseRetention.DetachWithRetained(Detacher, log, prefix);
             log(prefix + $"unload: {kept} held file(s) detached and left open until the game exits; retention journal " +
                 $"{(written ? "written" : "NOT WRITTEN")}; same-process marker {(marked ? "set" : "NOT SET")}; " +
                 (written || marked ? "the next load in this game process refuses HV-5 spawn and capture."
@@ -377,7 +629,7 @@ public sealed class HumanCatalogueHoldSet
         }
     }
 
-    private static void Close(HumanCatalogueHold hold)
+    internal static void Close(HumanCatalogueHold hold)
     {
         try
         {
@@ -537,6 +789,8 @@ public static class HumanCatalogueSpawnPreparation
             return (null, "the test scale needs Customize+ loaded");
         if (!HumanCatalogueSkeletonSummary.Comparable(entry.SkeletonSummary))
             return (null, "the entry's skeleton summary cannot be compared");
+        if (IdentityRefusal(entry) is { } identity)
+            return (null, identity);
         if (await DeformerMismatchAsync(entry, current, cancellationToken).ConfigureAwait(false) is { } deformer)
             return (null, deformer);
 
@@ -608,7 +862,8 @@ public static class HumanCatalogueSpawnPreparation
 
     /// <summary>
     /// U-1: phase 1's required redirects, the stored skeleton-group members
-    /// the copy loads before Glamourer whatever it wears: the base partial
+    /// the actor loads before Glamourer whatever it wears, once its identity is
+    /// the entry's (G8, checked by <see cref="IdentityRefusal"/>): the base partial
     /// skeleton's files and the deformer. Face, hair and gear skeletons are
     /// the saved look's, confirmed in phase 2.
     /// </summary>
@@ -623,6 +878,24 @@ public static class HumanCatalogueSpawnPreparation
                 required.Add(member);
         }
         return required;
+    }
+
+    /// <summary>
+    /// HV-6 G8, before any hold: the entry's race, clan and gender must map to
+    /// a playable race code with the adult body type 1, and a stored skeleton
+    /// group must be for exactly that code. The actor is initialized from this
+    /// identity, so phase 1 waits for this group's base skeleton whatever the
+    /// receiving player's own race is. Null when it holds; values are small integers only.
+    /// </summary>
+    public static string? IdentityRefusal(HumanCatalogueEntry entry)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+        var identity = FormattableString.Invariant($"race {entry.Race} clan {entry.Tribe} gender {entry.Sex} body {entry.BodyType}");
+        if (!AppearanceRaceCodes.TryFromCustomize(entry.Race, entry.Tribe, entry.Sex, out var code) || entry.BodyType != 1)
+            return $"the entry's identity ({identity}) is not a playable race, clan, gender and adult body type";
+        if (entry.Skeleton is { } group && group.RaceCode != code)
+            return FormattableString.Invariant($"the entry's skeleton group is for c{group.RaceCode:D4}, not its identity's c{code:D4} ({identity})");
+        return null;
     }
 
     /// <summary>D7: null when every recorded version equals the running one (none recorded equals none running); otherwise the refusal.</summary>
@@ -811,7 +1084,8 @@ public static class HumanCatalogueSkeletonSummary
     /// U-1, phase 1: null when the actor's base partial skeleton (partial 0,
     /// the game's base skeleton) equals the entry's; otherwise why not. The
     /// partial count and the other partials (face, hair, gear) are the saved
-    /// look's and are compared whole after Glamourer by <see cref="Mismatch"/>.
+    /// look's and are compared whole after Glamourer by <see cref="Mismatch"/>
+    /// (SK-2: a difference there with this partial equal is a warning, see <see cref="NonBaseOnly"/>).
     /// </summary>
     public static string? BaseMismatch(IReadOnlyList<string> stored, IReadOnlyList<string> actor)
     {
@@ -828,6 +1102,20 @@ public static class HumanCatalogueSkeletonSummary
             return null;
         return "the actor's base skeleton differs from the entry's (" +
             HumanPuppetT3Observations.CompareSkeletons(Facts(["skeleton partials: 1", theirs], "puppet"), Facts(["skeleton partials: 1", mine], "player")).TrimEnd('.') + ")";
+    }
+
+    /// <summary>
+    /// SK-2: true only when both summaries are complete (<see cref="Comparable"/>),
+    /// their base partial lines are equal and the summaries still differ: the
+    /// partial count or a later partial. Anything unread, incomplete or in the
+    /// base partial is false, so the difference halts as before.
+    /// </summary>
+    public static bool NonBaseOnly(IReadOnlyList<string> stored, IReadOnlyList<string> actor)
+    {
+        ArgumentNullException.ThrowIfNull(stored);
+        ArgumentNullException.ThrowIfNull(actor);
+        return Comparable(stored) && Comparable(actor) && BaseMismatch(stored, actor) is null &&
+            !stored.SequenceEqual(actor, StringComparer.Ordinal);
     }
 
     private static List<KeyValuePair<string, string>> Facts(IReadOnlyList<string> lines, string who) =>
@@ -928,38 +1216,6 @@ public sealed class HumanCatalogueDeformerRecheck : IHumanActorShowCheck
     }
 }
 /// <summary>
-/// HV-5 M2 (U-6): the spawn steps. The test scale is its own step,
-/// <c>spawn-test-scale &lt;label&gt;</c>, never a suffix, so every valid label
-/// (including one that ends in " test-scale") stays addressable by
-/// <c>spawn &lt;label&gt;</c>; the label rule is unchanged.
-/// </summary>
-public static class HumanCatalogueSpawnCommand
-{
-    public const string Spawn = "spawn";
-    public const string SpawnTestScale = "spawn-test-scale";
-
-    /// <summary>True for either spawn step with a non-empty rest; <paramref name="label"/> is the rest as typed (the label rule trims it).</summary>
-    public static bool TryParse(string? step, out string label, out bool testScale)
-    {
-        label = string.Empty;
-        testScale = false;
-        if (step is null)
-            return false;
-        foreach (var (verb, scaled) in new[] { (SpawnTestScale, true), (Spawn, false) })
-        {
-            var lead = verb + " ";
-            if (step.StartsWith(lead, StringComparison.Ordinal) && step.Length > lead.Length)
-            {
-                label = step[lead.Length..];
-                testScale = scaled;
-                return true;
-            }
-        }
-        return false;
-    }
-}
-
-/// <summary>
 /// HV-5 M2 (item 7): the same-process record of retained holds, independent of
 /// the disk. An environment variable of the game process (never written to
 /// the system or user environment) holds the process's id and start time and
@@ -1006,4 +1262,3 @@ public static class HumanCatalogueRetentionMarker
         return id == process.Id && start == process.StartTicksUtc;
     }
 }
-#endif

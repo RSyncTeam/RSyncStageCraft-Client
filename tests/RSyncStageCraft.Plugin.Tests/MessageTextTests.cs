@@ -197,31 +197,14 @@ public sealed class MessageTextTests
     public void TheCatchAllAndCaptureTextsGiveANextStepAndPromiseNothing()
     {
         Assert.Equal("Something went wrong (details in the log). Refresh the list to see the current state, then try again.",
-            AppearanceOperationText.Failed(copy: false));
-        Assert.Equal("Something went wrong (details in the log). Check Glamourer for the copy before trying again.",
-            AppearanceOperationText.Failed(copy: true));
-        foreach (var text in new[] { AppearanceOperationText.FailedText, AppearanceOperationText.CopyFailedText })
-            Assert.DoesNotContain("nothing", text, StringComparison.OrdinalIgnoreCase);
+            AppearanceOperationText.FailedText);
+        Assert.DoesNotContain("nothing", AppearanceOperationText.FailedText, StringComparison.OrdinalIgnoreCase);
 
         Assert.EndsWith("Press Reconnect, then capture again.",
             AppearanceCaptureText.Refusal(AppearanceCaptureRefusal.InvalidManifest, null), StringComparison.Ordinal);
         var invalid = AppearanceCaptureText.Read(AppearanceReadStatus.InvalidData);
         Assert.EndsWith("Check the design in Glamourer, then capture again.", invalid, StringComparison.Ordinal);
         Assert.DoesNotContain("Update Glamourer", invalid, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void ClosingClearsOnlyTheDiscardedCapturesOwnMessage()
-    {
-        var review = new string("Review what would be uploaded, then confirm or discard.".AsSpan());
-        Assert.Null(AppearanceOperationText.AfterCloseDiscard(review, review));
-        // A later message (for example a rename result) is not the capture's: kept.
-        Assert.Equal("Renamed.", AppearanceOperationText.AfterCloseDiscard("Renamed.", review));
-        // An equal text set by something else is not the capture's own message.
-        var other = new string("Review what would be uploaded, then confirm or discard.".AsSpan());
-        Assert.Same(other, AppearanceOperationText.AfterCloseDiscard(other, review));
-        Assert.Null(AppearanceOperationText.AfterCloseDiscard(null, review));
-        Assert.Equal("Cancelled.", AppearanceOperationText.AfterCloseDiscard("Cancelled.", null));
     }
 
     // ---- Plugins and the dependency matrix --------------------------------
@@ -236,78 +219,15 @@ public sealed class MessageTextTests
         new(name, false, false, "Dependency health probe failed: " + SentinelException + " at " + SentinelPath);
 
     [Fact]
-    public void WithBothPluginsEverythingIsAllowedAndNoLineIsShown()
-    {
-        var gate = AppearanceGate.From([Ready("Penumbra"), Ready("Glamourer")]);
-
-        Assert.True(gate.CanCaptureCurrent);
-        Assert.True(gate.CanUseSavedDesigns);
-        Assert.True(gate.CanCopy);
-        Assert.Empty(gate.MissingLines);
-    }
-
-    [Fact]
-    public void WithoutPenumbraOnlyCurrentCharacterCaptureIsDisabledAndSavedDesignsStillWork()
-    {
-        foreach (var penumbra in new[] { Missing("Penumbra"), Incompatible("Penumbra"), Unreadable("Penumbra") })
-        {
-            var gate = AppearanceGate.From([penumbra, Ready("Glamourer")]);
-
-            Assert.False(gate.CanCaptureCurrent);
-            // Saved-design capture and Make a copy need only Glamourer.
-            Assert.True(gate.CanUseSavedDesigns);
-            Assert.True(gate.CanCopy);
-            var line = Assert.Single(gate.MissingLines);
-            Assert.StartsWith("Penumbra", line, StringComparison.Ordinal);
-            Assert.Contains("Capturing your current character is disabled; saved Glamourer designs can still be captured.",
-                line, StringComparison.Ordinal);
-            AssertNoLeak(line);
-        }
-    }
-
-    [Fact]
-    public void WithoutGlamourerEveryCaptureAndCopyIsDisabled()
-    {
-        foreach (var glamourer in new[] { Missing("Glamourer"), Incompatible("Glamourer"), Unreadable("Glamourer") })
-        {
-            var gate = AppearanceGate.From([Ready("Penumbra"), glamourer]);
-
-            Assert.False(gate.CanCaptureCurrent);
-            Assert.False(gate.CanUseSavedDesigns);
-            Assert.False(gate.CanCopy);
-            var line = Assert.Single(gate.MissingLines);
-            Assert.StartsWith("Glamourer", line, StringComparison.Ordinal);
-            Assert.Contains("Capturing appearances and Make a copy are disabled.", line, StringComparison.Ordinal);
-            AssertNoLeak(line);
-        }
-    }
-
-    [Fact]
-    public void WithNeitherPluginOrNoObservationEverythingIsDisabledWithOneLineEach()
-    {
-        foreach (var dependencies in new DependencyHealth[][] { [Missing("Penumbra"), Missing("Glamourer")], [] })
-        {
-            var gate = AppearanceGate.From(dependencies);
-
-            Assert.False(gate.CanCaptureCurrent);
-            Assert.False(gate.CanUseSavedDesigns);
-            Assert.False(gate.CanCopy);
-            Assert.Equal(2, gate.MissingLines.Count);
-            Assert.StartsWith("Penumbra", gate.MissingLines[0], StringComparison.Ordinal);
-            Assert.StartsWith("Glamourer", gate.MissingLines[1], StringComparison.Ordinal);
-        }
-    }
-
-    [Fact]
     public void PluginLinesFollowTheFlagsAndNeverShowTheFailureText()
     {
         Assert.Equal("Penumbra: ready", PluginLines.Line(Ready("Penumbra")));
         Assert.Equal(
-            "Penumbra is not available. Capturing your current character is disabled; saved Glamourer designs can still be " +
-            "captured. Install or enable Penumbra, then press Refresh plugin status.",
+            "Penumbra is not available. Capturing your current character is disabled. Install or enable Penumbra, " +
+            "then press Refresh plugin status.",
             PluginLines.Line(Missing("Penumbra")));
         Assert.Equal(
-            "Glamourer is not available. Capturing appearances and Make a copy are disabled. Install or enable Glamourer, " +
+            "Glamourer is not available. Capturing appearances is disabled. Install or enable Glamourer, " +
             "then press Refresh plugin status.",
             PluginLines.Line(Missing("Glamourer")));
         Assert.StartsWith("Glamourer is a version RSC cannot use. Update Glamourer, then press Refresh plugin status.",

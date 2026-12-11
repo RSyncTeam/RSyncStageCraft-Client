@@ -256,7 +256,7 @@ public sealed class AppearanceCaptureSkeletonGroupTests : IDisposable
                 entries.Add(Local(Write("hair.sklb", []), HairSklb));
                 break;
             case "too-large":
-                // Over the 4 MiB skeleton limit, far under the 64 MiB file limit.
+                // Over the 4 MiB skeleton limit, far under the 256 MiB file limit.
                 entries.Add(Local(Write("hair.sklb", new byte[(int)SkeletonResourceValidation.MaximumSkeletonBytes + 1]), HairSklb));
                 break;
             case "extension":
@@ -350,6 +350,55 @@ public sealed class AppearanceCaptureSkeletonGroupTests : IDisposable
         AssertRefusedGroup(plan, reason, null, [HairSklb]);
     }
 
+    // RD-1: a race refusal names the codes it compared; its decision and listing are unchanged.
+    public static TheoryData<string, AppearanceSkeletonGroupReason, string> RaceCodeTexts() => new()
+    {
+        { "not-read", AppearanceSkeletonGroupReason.RaceUnknown, "character not read; Penumbra base skeleton c1801." },
+        { "not-playable", AppearanceSkeletonGroupReason.RaceUnknown,
+            "character race 8, clan 11, gender 1 (no playable race code); Penumbra base skeleton c1801." },
+        { "no-base", AppearanceSkeletonGroupReason.RaceUnconfirmed,
+            "character c1801 (from the game object's customize data); Penumbra base skeleton none reported." },
+        { "two-bases", AppearanceSkeletonGroupReason.RaceUnconfirmed,
+            "character c1801 (from the game object's customize data); Penumbra base skeleton c0101, c1801." },
+        { "other-base", AppearanceSkeletonGroupReason.RaceMismatch,
+            "character c1801 (from the game object's customize data); Penumbra base skeleton c0101." },
+    };
+
+    [Theory]
+    [MemberData(nameof(RaceCodeTexts))]
+    public async Task ARaceRefusalNamesTheComparedCodesWithoutChangingItsDecision(string problem, AppearanceSkeletonGroupReason reason, string codes)
+    {
+        var hair = Local(Write("hair.sklb", Sklb()), HairSklb);
+        var read = problem switch
+        {
+            "not-read" => Read(Vanilla(BaseSklb), hair) with { CharacterRace = null },
+            "not-playable" => Read(Vanilla(BaseSklb), hair) with { CharacterRace = new AppearanceCharacterRace(8, 11, 1) },
+            "no-base" => Read(hair),
+            "two-bases" => Read(Vanilla(BaseSklb), Vanilla("chara/human/c0101/skeleton/base/b0001/skl_c0101b0001.sklb"), hair),
+            _ => Read(Vanilla("chara/human/c0101/skeleton/base/b0001/skl_c0101b0001.sklb"), hair),
+        };
+
+        using var plan = await Plan(read);
+
+        AssertRefusedGroup(plan, reason, null, [HairSklb]);
+        Assert.NotNull(plan.SkeletonGroup.Race);
+        var text = AppearanceCaptureText.SkeletonGroupReason(plan.SkeletonGroup);
+        Assert.Contains("[codes compared: " + codes + " The codes show which sources disagree, not why.]", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void OnlyARaceRefusalNamesCodes()
+    {
+        var evidence = new AppearanceRaceEvidence(VieraRava, Viera, [101]);
+        var other = new AppearanceSkeletonGroupOutcome(AppearanceSkeletonGroupState.Refused, AppearanceSkeletonGroupReason.DeformerNotAllowed, Race: evidence);
+        Assert.DoesNotContain("codes compared", AppearanceCaptureText.SkeletonGroupReason(other), StringComparison.Ordinal);
+        // A race refusal without kept codes reads exactly as before.
+        var bare = new AppearanceSkeletonGroupOutcome(AppearanceSkeletonGroupState.Refused, AppearanceSkeletonGroupReason.RaceMismatch);
+        Assert.Equal("the look's identity and Penumbra's base skeleton disagree; capture again after checking the look",
+            AppearanceCaptureText.SkeletonGroupReason(bare));
+        Assert.EndsWith("not why.]", AppearanceCaptureText.SkeletonGroupReason(bare with { Race = evidence }), StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task TooManyMembersAreRefusedBeforeAnyFileIsRead()
     {
@@ -365,50 +414,6 @@ public sealed class AppearanceCaptureSkeletonGroupTests : IDisposable
         Assert.Equal(AppearanceSkeletonGroupState.Refused, plan.SkeletonGroup.State);
         Assert.Equal(AppearanceSkeletonGroupReason.TooManyMembers, plan.SkeletonGroup.Reason);
         Assert.Equal(12, plan.Excluded.Count(entry => entry.Reason == AppearanceCaptureExclusion.SkeletonGroupRefused));
-    }
-
-    // ---------- preview only: refused locally, before any request ----------
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task AFormatTwoUploadIsRefusedLocallyAfterTheSnapshotIsCheckedAgain(bool changeAfterCapture)
-    {
-        var sklb = Write("base.sklb", Sklb());
-        var reader = new Reader { Read = Read(Local(sklb, BaseSklb)) };
-        var service = new FakeAppearanceService();
-        var cache = new AppearanceBlobCache(Path.Combine(root, "cache"));
-        using var client = new AppearanceTransferClient(() => service.Settings("alice"), cache, null, service);
-        var authoring = new AppearanceAuthoring(reader, client, () => Owner, cache.TemporaryDirectory, On);
-
-        var captured = await authoring.CaptureCurrentCharacterAsync(CancellationToken.None);
-        using var plan = captured.Plan!;
-        Assert.True(plan.PreviewOnly);
-        if (changeAfterCapture)
-            File.WriteAllBytes(sklb, Sklb(payload: 64));
-
-        var uploaded = await authoring.UploadAsync(plan, AppearanceUploadTarget.NewEntry("Look"), CancellationToken.None);
-
-        Assert.Equal(
-            changeAfterCapture ? AppearanceTransferStatus.CaptureChanged : AppearanceTransferStatus.SkeletonGroupUploadNotEnabled,
-            uploaded.Result.Status);
-        Assert.Empty(service.Requests);
-    }
-
-    [Fact]
-    public async Task AFormatOneCaptureWithGroupsOnStillUploads()
-    {
-        var reader = new Reader { Read = Read(Vanilla(BaseSklb), Local(Write("top.mdl", RandomNumberGenerator.GetBytes(300)), Model)) };
-        var service = new FakeAppearanceService();
-        var cache = new AppearanceBlobCache(Path.Combine(root, "cache"));
-        using var client = new AppearanceTransferClient(() => service.Settings("alice"), cache, null, service);
-        var authoring = new AppearanceAuthoring(reader, client, () => Owner, cache.TemporaryDirectory, On);
-
-        using var plan = (await authoring.CaptureCurrentCharacterAsync(CancellationToken.None)).Plan!;
-        Assert.False(plan.PreviewOnly);
-        var uploaded = await authoring.UploadAsync(plan, AppearanceUploadTarget.NewEntry("Look"), CancellationToken.None);
-
-        Assert.True(uploaded.Result.Succeeded);
     }
 
     // ---------- unchanged when skeleton groups are off ----------
@@ -451,17 +456,6 @@ public sealed class AppearanceCaptureSkeletonGroupTests : IDisposable
             Assert.Equal(today!.BundleId, manifest.BundleId);
             Assert.DoesNotContain(AppearanceCaptureText.Warnings(plan), line => line.Contains("keleton", StringComparison.Ordinal));
         }
-    }
-
-    [Fact]
-    public async Task ASavedDesignNeverHasAGroup()
-    {
-        var read = new AppearanceCaptureRead(AppearanceCaptureSource.SavedDesign, "design-state", [], "Look", CharacterRace: VieraRava);
-
-        using var plan = await Plan(read);
-
-        Assert.Equal(AppearanceSkeletonGroupOutcome.NotPresent, plan.SkeletonGroup);
-        Assert.Equal(1, plan.Manifest!.FormatVersion);
     }
 
     [Fact]
@@ -557,19 +551,5 @@ public sealed class AppearanceCaptureSkeletonGroupTests : IDisposable
             BinaryPrimitives.WriteInt32LittleEndian(data.AsSpan(4 + i * 12 + 4), i == n - 1 ? tablesEnd : 0);
         }
         return data;
-    }
-
-    private sealed class Reader : IAppearanceCaptureReader
-    {
-        public AppearanceCaptureRead? Read { get; set; }
-
-        public Task<AppearanceReadResult<AppearanceCaptureRead>> ReadCurrentCharacterAsync(CancellationToken cancellationToken) =>
-            Task.FromResult(new AppearanceReadResult<AppearanceCaptureRead>(AppearanceReadStatus.Ok, Read));
-
-        public Task<AppearanceReadResult<IReadOnlyList<AppearanceDesignEntry>>> ListDesignsAsync(CancellationToken cancellationToken) =>
-            Task.FromResult(new AppearanceReadResult<IReadOnlyList<AppearanceDesignEntry>>(AppearanceReadStatus.Unavailable));
-
-        public Task<AppearanceReadResult<AppearanceCaptureRead>> ReadDesignAsync(AppearanceDesignEntry design, CancellationToken cancellationToken) =>
-            Task.FromResult(new AppearanceReadResult<AppearanceCaptureRead>(AppearanceReadStatus.Unavailable));
     }
 }

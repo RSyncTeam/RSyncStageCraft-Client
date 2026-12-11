@@ -1,7 +1,7 @@
-#if RSC_DEVELOPMENT
 using System.Buffers;
 using System.Security.Cryptography;
 using RSyncStageCraft.Core.Appearance;
+using RSyncStageCraft.Core.Storage;
 
 namespace RSyncStageCraft.Core.Actors.Humans;
 
@@ -29,44 +29,92 @@ public sealed record HumanCatalogueListing(
     string Label, string ShortId, DateTimeOffset CapturedUtc, int GamePaths, int Files, long Bytes, int Outside, bool Complete,
     HumanCatalogueSkeleton? Skeleton, HumanCatalogueVersions Versions, int? ProfileBones = null);
 
+/// <summary>Candidate S: how one saved-look delete ended (counts only; no path, hash or label).</summary>
+public sealed record HumanCatalogueDeleteResult(bool Deleted, string? Refusal, int Removed, int Kept, int NotRemoved);
+
 /// <summary>The catalogue as listed: its entries, entry files that could not be read, and stored files no entry names.</summary>
 public sealed record HumanCatalogueList(IReadOnlyList<HumanCatalogueListing> Entries, int UnreadableEntries, int OrphanFiles, long UsedBytes, long LimitBytes);
 
 /// <summary>
-/// HV-5 M1 (Debug only): the local catalogue store. It is not the disposable
+/// HV-5 M1: the local catalogue store. It is not the disposable
 /// appearance cache and shares nothing with it.
 /// <list type="bullet">
 /// <item><c>blobs/&lt;sha-256&gt;.blob</c>: raw copies of the owner's mod
 /// files, named by content. A file is copied to a temporary name while it is
 /// hashed, then renamed; a copy whose hash or size is not the planned one is
 /// removed and the capture is refused.</item>
-/// <item><c>entries/&lt;entry id&gt;.json</c>: one immutable entry each,
-/// written to a temporary name and renamed without overwriting.</item>
+/// <item><c>entries/&lt;entry id&gt;.json</c>: one entry each, written to a
+/// temporary name and renamed without overwriting. Candidate S: only
+/// <see cref="RenameAsync"/> replaces an entry file, with exactly its label
+/// changed.</item>
 /// <item>Nothing is ever evicted, replaced or deleted, apart from this
-/// store's own temporary files (removed at startup and on failure). A
-/// capture that does not fit within the limit (owner decision D6: 2 GiB) is
-/// refused. Files no entry names are only counted.</item>
+/// store's own temporary files (removed at startup and on failure) and
+/// Candidate S's two owner-requested operations: <see cref="RenameAsync"/>
+/// (one entry's label) and <see cref="DeleteAsync"/> (one entry and the
+/// stored files that no other entry names). A capture that does not fit
+/// within the limit (20 GiB by default, owner decision of 2026-12-06,
+/// replacing D6's 2 GiB) is refused. Files no entry
+/// names are only counted.</item>
 /// <item>The folder and its two subfolders are never used through a link.</item>
 /// </list>
 /// One capture at a time: every write is serialized by the store.
+/// Candidate S: a capture, an upload or publication of a saved look, and
+/// every hold on a stored file each keep one use of the store
+/// (<see cref="UseAsync"/>); a delete is admitted only when there is none,
+/// and a use started during a delete waits for it.
 /// </summary>
 public sealed class HumanCatalogueStore
 {
-    /// <summary>Owner decision D6: 2 GiB, no eviction.</summary>
-    public const long DefaultLimitBytes = 2L * 1024 * 1024 * 1024;
+    /// <summary>Grouped revision C3: called after a blob or entry file is published under its final name (the owning session's change signal).</summary>
+    public Action? Committed { get; init; }
 
-    private const string BlobExtension = ".blob";
-    private const string EntryExtension = ".json";
-    private const string TemporaryExtension = ".tmp";
+    /// <summary>
+    /// The owner's 20 GiB (21,474,836,480 bytes) of 2026-12-06, which replaced D6's 2 GiB. Still no eviction: a capture
+    /// that does not fit is refused. It counts the distinct stored files' logical bytes, and is separate from the download
+    /// cache's limit and from the server's account quota.
+    /// </summary>
+    public const long DefaultLimitBytes = 20L * 1024 * 1024 * 1024;
+
+    internal const string BlobExtension = ".blob";
+    internal const string EntryExtension = ".json";
+    internal const string TemporaryExtension = ".tmp";
     private const int BufferBytes = 81920;
 
     private readonly string blobs;
     private readonly string entries;
     private readonly SemaphoreSlim writer = new(1, 1);
+    // Candidate S: uses are taken only under the writer, so a delete holding it sees every use that started before it.
+    private int uses;
 
-    /// <summary>Creates the folders if needed and removes this store's leftover temporary files.</summary>
+    /// <summary>Creates the folders if needed and removes this store's leftover temporary files (RSC's own names only).</summary>
     /// <exception cref="IOException">The folder or a subfolder is a link, or cannot be prepared.</exception>
     public HumanCatalogueStore(string root, long limitBytes = DefaultLimitBytes)
+        : this(root, limitBytes, readOnly: false, removeLeftovers: true)
+    {
+    }
+
+    /// <summary>
+    /// Live data root (design r6, sections 4 and 7): as above, but leftover
+    /// temporary files (RSC's own names only) are removed only when
+    /// <paramref name="removeLeftovers"/> is true (a managed root at load). A
+    /// hands-off or prospective store keeps them;
+    /// <see cref="RemoveLeftoverTemporaryFiles"/> removes them on request.
+    /// </summary>
+    public HumanCatalogueStore(string root, long limitBytes, bool removeLeftovers)
+        : this(root, limitBytes, readOnly: false, removeLeftovers: removeLeftovers)
+    {
+    }
+
+    /// <summary>
+    /// S1: lists a catalogue without preparing it, for a storage move's
+    /// verification: nothing is created, cleaned or written, and a missing
+    /// subfolder lists as empty.
+    /// </summary>
+    /// <exception cref="IOException">The folder does not exist, or it or a subfolder is a link.</exception>
+    public static HumanCatalogueList ListReadOnly(string root, long limitBytes = DefaultLimitBytes) =>
+        new HumanCatalogueStore(root, limitBytes, readOnly: true, removeLeftovers: false).List();
+
+    private HumanCatalogueStore(string root, long limitBytes, bool readOnly, bool removeLeftovers)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(root);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limitBytes);
@@ -74,16 +122,103 @@ public sealed class HumanCatalogueStore
         LimitBytes = limitBytes;
         blobs = Path.Combine(Root, "blobs");
         entries = Path.Combine(Root, "entries");
+        if (readOnly)
+        {
+            if (!Directory.Exists(Root))
+                throw new IOException("The catalogue folder does not exist.");
+            foreach (var folder in new[] { Root, blobs, entries }.Where(Directory.Exists))
+                RefuseLink(folder);
+            return;
+        }
         foreach (var folder in new[] { Root, blobs, entries })
         {
             Directory.CreateDirectory(folder);
             RefuseLink(folder);
         }
-        foreach (var folder in new[] { blobs, entries })
+        if (removeLeftovers)
+            RemoveLeftoverTemporaryFiles();
+    }
+
+    // Live data root: every temporary name this store handed out, so removing
+    // leftovers never takes a live one (thread-safe; a name per temporary file).
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> issuedTemporary =
+        new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
+    private string NewTemporary(string folder, string stem)
+    {
+        var path = Path.Combine(folder, $"{stem}.{Guid.NewGuid():N}{TemporaryExtension}");
+        issuedTemporary.TryAdd(path, 0);
+        return path;
+    }
+
+    /// <summary>
+    /// This store's leftover temporary files (in its blobs and entries folders,
+    /// with the temporary extension, not handed out by this instance). With
+    /// <paramref name="ownNamesOnly"/>, only the names this store makes
+    /// (<see cref="IsOwnTemporaryName"/>).
+    /// </summary>
+    public IReadOnlyList<string> LeftoverTemporaryFiles(bool ownNamesOnly = false)
+    {
+        var found = new List<string>();
+        foreach (var (folder, stemLength) in new[] { (blobs, ContentHash.HexLength), (entries, 32) })
         {
+            if (!Directory.Exists(folder))
+                continue;
+            RefuseLink(folder);
             foreach (var leftover in Directory.EnumerateFiles(folder, "*" + TemporaryExtension))
-                TryDelete(leftover);
+            {
+                if (ownNamesOnly && !IsOwnTemporaryName(Path.GetFileName(leftover), stemLength))
+                    continue;
+                if (!issuedTemporary.ContainsKey(leftover))
+                    found.Add(leftover);
+            }
         }
+        return found;
+    }
+
+    /// <summary>
+    /// Codex's review of 57aab98: a name <see cref="NewTemporary"/> makes,
+    /// exactly: the stem (a blob's hash, 64 lowercase hex, in the blobs folder;
+    /// an entry id, 32 lowercase hex, in the entries folder), a GUID (32
+    /// lowercase hex) and <see cref="TemporaryExtension"/>.
+    /// </summary>
+    internal static bool IsOwnTemporaryName(string fileName, int stemLength)
+    {
+        if (!fileName.EndsWith(TemporaryExtension, StringComparison.Ordinal))
+            return false;
+        var parts = fileName[..^TemporaryExtension.Length].Split('.');
+        return parts.Length == 2 && IsLowerHex(parts[0], stemLength) && IsLowerHex(parts[1], 32);
+    }
+
+    private static bool IsLowerHex(string text, int length) =>
+        text.Length == length && text.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'));
+
+    /// <summary>
+    /// Removes this store's leftover temporary files: at construction on a
+    /// managed root at load, after a switch makes a managed root current, or by
+    /// "Remove leftover temporary files". Only RSC's own temporary names in its
+    /// own folders (<see cref="IsOwnTemporaryName"/>; Codex's review of
+    /// 30583d4: everywhere, startup included), never a foreign or uncertain
+    /// name, never one handed out by this instance, never through a link.
+    /// Returns how many were removed.
+    /// </summary>
+    public int RemoveLeftoverTemporaryFiles()
+    {
+        var removed = 0;
+        foreach (var leftover in LeftoverTemporaryFiles(ownNamesOnly: true))
+        {
+            // A link with this name is removed itself, never its target.
+            try
+            {
+                File.Delete(leftover);
+                removed++;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                // Kept: removed by a later request or load.
+            }
+        }
+        return removed;
     }
 
     public string Root { get; }
@@ -92,8 +227,12 @@ public sealed class HumanCatalogueStore
 
     /// <summary>Every stored file and entry file, in bytes (temporary files excluded).</summary>
     public long UsedBytes() =>
-        Directory.EnumerateFiles(blobs, "*" + BlobExtension).Concat(Directory.EnumerateFiles(entries, "*" + EntryExtension))
+        Files(blobs, "*" + BlobExtension).Concat(Files(entries, "*" + EntryExtension))
             .Sum(file => new FileInfo(file).Length);
+
+    // S1: a read-only listing may find a subfolder missing; it lists as empty (a prepared store always has both).
+    private static IEnumerable<string> Files(string folder, string pattern) =>
+        Directory.Exists(folder) ? Directory.EnumerateFiles(folder, pattern) : Enumerable.Empty<string>();
 
     /// <summary>
     /// The bytes still to be copied for <paramref name="files"/> (those not
@@ -125,6 +264,8 @@ public sealed class HumanCatalogueStore
     /// </summary>
     public async Task<HumanCatalogueImportStatus> ImportAsync(string sourceFile, AppearanceBlobRef expected, CancellationToken cancellationToken)
     {
+        // r6 (design section 4.5): foreground storage work enters the gate; it waits only for the one file the background worker holds.
+        using var storageActivity = await StorageActivityGate.Shared.EnterAsync(cancellationToken).ConfigureAwait(false);
         ArgumentException.ThrowIfNullOrWhiteSpace(sourceFile);
         ArgumentNullException.ThrowIfNull(expected);
         if (!expected.IsValid)
@@ -148,7 +289,7 @@ public sealed class HumanCatalogueStore
             }
             if (used > LimitBytes - expected.Size)
                 return HumanCatalogueImportStatus.Full;
-            var temporary = Path.Combine(blobs, $"{expected.Hash.Value}.{Guid.NewGuid():N}{TemporaryExtension}");
+            var temporary = NewTemporary(blobs, expected.Hash.Value);
             HumanCatalogueImportStatus status;
             try
             {
@@ -168,6 +309,7 @@ public sealed class HumanCatalogueStore
             try
             {
                 File.Move(temporary, final, overwrite: false);
+                Committed?.Invoke();
                 return HumanCatalogueImportStatus.Stored;
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -210,7 +352,7 @@ public sealed class HumanCatalogueStore
             if (UsedBytes() > LimitBytes - bytes.Length)
                 return (false, "the catalogue is full");
             var final = Path.Combine(entries, entry.EntryId.ToString("N") + EntryExtension);
-            var temporary = Path.Combine(entries, $"{entry.EntryId:N}.{Guid.NewGuid():N}{TemporaryExtension}");
+            var temporary = NewTemporary(entries, entry.EntryId.ToString("N"));
             try
             {
                 await using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, BufferBytes, FileOptions.Asynchronous))
@@ -220,6 +362,7 @@ public sealed class HumanCatalogueStore
                     stream.Flush(flushToDisk: true);
                 }
                 File.Move(temporary, final, overwrite: false);
+                Committed?.Invoke();
                 return (true, null);
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -260,6 +403,40 @@ public sealed class HumanCatalogueStore
     }
 
     /// <summary>
+    /// Candidate S: one use of the store, for a capture, an upload or
+    /// publication of a saved look, or a hold. It is taken under the store's
+    /// write lock, so one started while a delete runs waits for that delete;
+    /// disposing it releases it, once. A delete is refused while any is kept.
+    /// </summary>
+    public async Task<IDisposable> UseAsync(CancellationToken cancellationToken)
+    {
+        await writer.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            Interlocked.Increment(ref uses);
+            return new Use(this);
+        }
+        finally
+        {
+            writer.Release();
+        }
+    }
+
+    /// <summary>Candidate S: the uses kept now (a capture, an upload or publication, a hold).</summary>
+    public int Uses => Volatile.Read(ref uses);
+
+    private sealed class Use(HumanCatalogueStore store) : IDisposable
+    {
+        private int released;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref released, 1) == 0)
+                Interlocked.Decrement(ref store.uses);
+        }
+    }
+
+    /// <summary>
     /// HV-5 M2: one held lease on a stored file. The file is opened once,
     /// for reading, sharing only reading (so nothing can write, replace or
     /// delete it while held), re-hashed in full through that handle, and kept
@@ -268,22 +445,38 @@ public sealed class HumanCatalogueStore
     /// </summary>
     public async Task<(HumanCatalogueHold? Hold, string? Problem)> HoldAsync(HumanCatalogueBlob blob, CancellationToken cancellationToken)
     {
+        // r6 (design section 4.5): foreground storage work enters the gate; it waits only for the one file the background worker holds.
+        using var storageActivity = await StorageActivityGate.Shared.EnterAsync(cancellationToken).ConfigureAwait(false);
         ArgumentNullException.ThrowIfNull(blob);
         if (!ContentHash.TryParse(blob.Hash, out var hash))
             return (null, "has no valid hash");
+        // Candidate S: the hold keeps one use of the store until it is disposed; released here if no hold results.
+        var use = await UseAsync(cancellationToken).ConfigureAwait(false);
         var file = BlobFile(hash);
         FileStream stream;
         try
         {
             if (!File.Exists(file))
+            {
+                use.Dispose();
                 return (null, "is missing");
+            }
             if (IsLink(file))
+            {
+                use.Dispose();
                 return (null, "is a link");
+            }
             stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, BufferBytes, FileOptions.SequentialScan);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
+            use.Dispose();
             return (null, "could not be opened");
+        }
+        catch
+        {
+            use.Dispose();
+            throw;
         }
         var kept = false;
         var buffer = ArrayPool<byte>.Shared.Rent(BufferBytes);
@@ -299,7 +492,7 @@ public sealed class HumanCatalogueStore
                 return (null, "does not verify");
             stream.Position = 0;
             kept = true;
-            return (new HumanCatalogueHold(hash.Value, blob.Size, file, stream), null);
+            return (HumanCatalogueHold.Stored(hash.Value, blob.Size, file, stream, use), null);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -309,8 +502,183 @@ public sealed class HumanCatalogueStore
         {
             ArrayPool<byte>.Shared.Return(buffer);
             if (!kept)
+            {
                 await stream.DisposeAsync().ConfigureAwait(false);
+                use.Dispose();
+            }
         }
+    }
+
+    /// <summary>
+    /// Candidate S: renames one saved look. Under the write lock: the label
+    /// is checked (the capture's rules, unique ignoring case among the other
+    /// entries), the entry with <paramref name="label"/> is read and checked
+    /// as <see cref="List"/> reads it, and its file is written again with
+    /// only the label changed: to a temporary file, decoded again and
+    /// compared, then moved over the old file. On any failure the old file
+    /// stays as it was. The entry id, files, Glamourer state, skeleton
+    /// summary and profile are unchanged; nothing outside the entry file is
+    /// written, and nothing reaches the server.
+    /// </summary>
+    public async Task<(bool Renamed, string? Refusal)> RenameAsync(string label, string newLabelText, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(label);
+        if (HumanCatalogueLabel.Normalize(newLabelText, out var labelRefusal) is not { } newLabel)
+            return (false, labelRefusal);
+        await writer.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var (found, unreadable) = ReadEntries();
+            var matches = found.Where(entry => HumanCatalogueLabel.Same(entry.Label, label)).ToList();
+            if (matches.Count != 1)
+                return (false, matches.Count == 0
+                    ? unreadable > 0 ? $"no readable saved look has that name ({unreadable} entry file(s) could not be read)" : "no saved look has that name"
+                    : "more than one saved look has that name");
+            var entry = matches[0];
+            if (string.Equals(entry.Label, newLabel, StringComparison.Ordinal))
+                return (false, "the new name is the current name");
+            if (found.Any(other => other.EntryId != entry.EntryId && HumanCatalogueLabel.Same(other.Label, newLabel)))
+                return (false, "that name is already used");
+            var renamed = entry with { Label = newLabel };
+            var bytes = HumanCatalogueEntryCodec.Serialize(renamed);
+            if (bytes.Length > HumanCatalogueEntryCodec.MaximumEntryBytes)
+                return (false, "the entry is too large");
+            var final = Path.Combine(entries, entry.EntryId.ToString("N") + EntryExtension);
+            var temporary = NewTemporary(entries, entry.EntryId.ToString("N"));
+            try
+            {
+                await using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, BufferBytes, FileOptions.Asynchronous))
+                {
+                    await stream.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
+                    await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                    stream.Flush(flushToDisk: true);
+                }
+                // The written file decodes to exactly the renamed entry before it replaces the old one.
+                var decoded = HumanCatalogueEntryCodec.TryParse(await File.ReadAllBytesAsync(temporary, cancellationToken).ConfigureAwait(false), out _);
+                if (decoded is null || !HumanCatalogueEntryCodec.Serialize(decoded).AsSpan().SequenceEqual(bytes) ||
+                    !HumanCatalogueEntryCodec.Serialize(decoded with { Label = entry.Label }).AsSpan()
+                        .SequenceEqual(HumanCatalogueEntryCodec.Serialize(entry)))
+                {
+                    TryDelete(temporary);
+                    return (false, "the renamed entry did not read back; nothing was changed");
+                }
+                File.Move(temporary, final, overwrite: true);
+                Committed?.Invoke();
+                return (true, null);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                TryDelete(temporary);
+                return (false, "the entry could not be written; nothing was changed");
+            }
+            catch
+            {
+                TryDelete(temporary);
+                throw;
+            }
+        }
+        finally
+        {
+            writer.Release();
+        }
+    }
+
+    /// <summary>
+    /// Candidate S: deletes one saved look, confirmed in the UI. Under the
+    /// write lock, in one step:
+    /// <list type="number">
+    /// <item>Admission: refused while any use is kept (a capture, an upload
+    /// or publication, a hold); a use started now waits for the lock.</item>
+    /// <item>Every entry file is read first. One that cannot be read or
+    /// decoded refuses the delete (it might name a shared file), as does an
+    /// entry matching <paramref name="shortId"/> and
+    /// <paramref name="label"/> other than exactly one.</item>
+    /// <item>The entry file is deleted; if that fails, nothing is removed.</item>
+    /// <item>Each stored file this entry named that no other entry names is
+    /// deleted; one that cannot be is counted, never retried.</item>
+    /// </list>
+    /// Never touched: files no entry named before, other entries, the
+    /// appearance cache, server entries, publications and placed actors.
+    /// </summary>
+    public async Task<HumanCatalogueDeleteResult> DeleteAsync(string shortId, string label, CancellationToken cancellationToken)
+    {
+        // r6 (design section 4.5): foreground storage work enters the gate; it waits only for the one file the background worker holds.
+        using var storageActivity = await StorageActivityGate.Shared.EnterAsync(cancellationToken).ConfigureAwait(false);
+        ArgumentNullException.ThrowIfNull(shortId);
+        ArgumentNullException.ThrowIfNull(label);
+        static HumanCatalogueDeleteResult Refused(string why) => new(false, why, 0, 0, 0);
+        await writer.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (Uses > 0)
+                return Refused("a save, an upload or a held file is using the saved looks; nothing was removed");
+            var (found, unreadable) = ReadEntries();
+            if (unreadable > 0)
+                return Refused($"{unreadable} saved-look file(s) could not be read, and one might use the same files; nothing was removed");
+            var matches = found.Where(entry => entry.ShortId == shortId && HumanCatalogueLabel.Same(entry.Label, label)).ToList();
+            if (matches.Count != 1)
+                return Refused(matches.Count == 0
+                    ? "no saved look has that name and id (it may have been renamed or deleted); nothing was removed"
+                    : "more than one saved look has that name and id; nothing was removed");
+            var entry = matches[0];
+            var others = found.Where(other => other.EntryId != entry.EntryId)
+                .SelectMany(other => other.Blobs.Select(blob => blob.Hash)).ToHashSet(StringComparer.Ordinal);
+            try
+            {
+                File.Delete(Path.Combine(entries, entry.EntryId.ToString("N") + EntryExtension));
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                return Refused("the saved look's file could not be deleted; nothing was removed");
+            }
+            int removed = 0, kept = 0, notRemoved = 0;
+            foreach (var hash in entry.Blobs.Select(blob => blob.Hash).Distinct(StringComparer.Ordinal))
+            {
+                if (others.Contains(hash))
+                {
+                    kept++;
+                    continue;
+                }
+                if (!ContentHash.TryParse(hash, out var parsed))
+                {
+                    notRemoved++;
+                    continue;
+                }
+                var file = BlobFile(parsed);
+                try
+                {
+                    if (!File.Exists(file))
+                        continue;
+                    File.Delete(file);
+                    removed++;
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    notRemoved++;
+                }
+            }
+            return new HumanCatalogueDeleteResult(true, null, removed, kept, notRemoved);
+        }
+        finally
+        {
+            writer.Release();
+        }
+    }
+
+    /// <summary>
+    /// r6 (design section 4.7, D-E): the saved looks that name the stored file
+    /// <paramref name="hash"/>, by label and short id, read only; and how many
+    /// entry files could not be read (one of them might name it too).
+    /// </summary>
+    public static (IReadOnlyList<(string Label, string ShortId)> Looks, int Unreadable) UsingReadOnly(string root, string hash)
+    {
+        ArgumentNullException.ThrowIfNull(hash);
+        var store = new HumanCatalogueStore(root, DefaultLimitBytes, readOnly: true, removeLeftovers: false);
+        var (found, unreadable) = store.ReadEntries();
+        var looks = found.Where(entry => entry.Blobs.Any(blob => string.Equals(blob.Hash, hash, StringComparison.Ordinal)))
+            .OrderBy(entry => entry.CapturedUtc).ThenBy(entry => entry.EntryId)
+            .Select(entry => (entry.Label, entry.ShortId)).ToList();
+        return (looks, unreadable);
     }
 
     /// <summary>True if an entry already uses <paramref name="label"/> (ignoring case).</summary>
@@ -324,7 +692,7 @@ public sealed class HumanCatalogueStore
     {
         var (found, unreadable) = ReadEntries();
         var stored = new Dictionary<string, long>(StringComparer.Ordinal);
-        foreach (var file in Directory.EnumerateFiles(blobs, "*" + BlobExtension))
+        foreach (var file in Files(blobs, "*" + BlobExtension))
             stored[Path.GetFileNameWithoutExtension(file)] = new FileInfo(file).Length;
         var named = new HashSet<string>(StringComparer.Ordinal);
         var listings = new List<HumanCatalogueListing>(found.Count);
@@ -346,7 +714,7 @@ public sealed class HumanCatalogueStore
     {
         var found = new List<HumanCatalogueEntry>();
         var unreadable = 0;
-        foreach (var file in Directory.EnumerateFiles(entries, "*" + EntryExtension))
+        foreach (var file in Files(entries, "*" + EntryExtension))
         {
             HumanCatalogueEntry? entry = null;
             try
@@ -504,4 +872,3 @@ public sealed class HumanCatalogueStore
         }
     }
 }
-#endif

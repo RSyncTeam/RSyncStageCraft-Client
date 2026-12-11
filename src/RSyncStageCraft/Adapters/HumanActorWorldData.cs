@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using Dalamud.Game;
 using Dalamud.Plugin.Services;
 using RSyncStageCraft.Core.Actors.Humans;
@@ -7,7 +6,7 @@ using LuminaWorld = Lumina.Excel.Sheets.World;
 namespace RSyncStageCraft.Adapters;
 
 /// <summary>
-/// HV-4 only (Debug build, dev plugin): W-3's World row and the player's
+/// HV-4: W-3's World row and the player's
 /// current world, read without writing. The client-language read is the same
 /// sheet read the providers build their world list from, and it reports the
 /// name's first raw byte, the byte that list tests. Any failure reads as
@@ -51,4 +50,3 @@ internal sealed class HumanActorWorldData(IDataManager data, IPlayerState player
         }
     }
 }
-#endif

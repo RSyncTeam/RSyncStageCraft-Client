@@ -14,7 +14,7 @@ public sealed class HumanActorDesiredSetTests
 
     private static HumanActorState Human(Guid? id = null, long revision = 1, string? bundle = null, RscUserId? owner = null, float x = 1) =>
         new(new RscObjectId(id ?? Guid.NewGuid()), new ObjectRevision(revision), owner ?? PlayerA, null, bundle ?? Bundle,
-            new Vector3State(x, 0, 0), 0);
+            new Vector3State(x, 0, 0), 0, HumanWeaponVisibility.Hidden);
 
     [Fact]
     public void AdvanceAcceptsNewerRevisionsAndRefusesStaleOnesAndAnyBundleOrOwnerChange()

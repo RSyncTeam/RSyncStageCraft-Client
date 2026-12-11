@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Encodings.Web;
@@ -8,7 +7,7 @@ using RSyncStageCraft.Core.Appearance;
 
 namespace RSyncStageCraft.Core.Actors.Humans;
 
-// HV-5 M1 (Debug only): the local human catalogue's entry, its friendly
+// HV-5 M1: the local human catalogue's entry, its friendly
 // label and its file format. An entry is a local snapshot of the owner's own
 // appearance; it is never uploaded, exported or synchronized, and it never
 // holds a local path, the mod root, a name, a world, an object index, a
@@ -353,4 +352,3 @@ public static class HumanCatalogueEntryCodec
         }
     }
 }
-#endif

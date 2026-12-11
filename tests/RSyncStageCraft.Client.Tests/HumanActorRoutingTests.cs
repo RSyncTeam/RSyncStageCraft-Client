@@ -15,7 +15,7 @@ public sealed class HumanActorRoutingTests
     private static readonly string Bundle = new('a', 64);
 
     internal static HumanActorState Human(RscObjectId id, long revision, float x = 1) =>
-        new(id, new ObjectRevision(revision), PlayerA, null, Bundle, new Vector3State(x, 2, 3), 0.5f);
+        new(id, new ObjectRevision(revision), PlayerA, null, Bundle, new Vector3State(x, 2, 3), 0.5f, HumanWeaponVisibility.Hidden);
 
     [Fact]
     public void HumanEventsAdvanceTheSharedCursorAndReachOnlyTheHumanSet()

@@ -279,9 +279,8 @@ public sealed class FurnitureEditor
             : Task.FromResult(new ServerCommandResult(ServerCommandStatus.Invalid));
     }
 
-#if RSC_DEVELOPMENT
     /// <summary>
-    /// HV-6, Debug only (a Release build never sends a human create): places
+    /// HV-6: places
     /// a shared human actor (protocol 7) from one of the caller's own,
     /// group-published, format-3 bundles, in the scene of the player's
     /// current place. The bundle id is the only appearance identity sent; the
@@ -301,7 +300,8 @@ public sealed class FurnitureEditor
         var state = ToState(position);
         if (!ActorLimits.IsValidPosition(state))
             return Task.FromResult(new ServerCommandResult(ServerCommandStatus.Invalid, Detail: "Invalid position."));
-        var payload = new HumanActorCreatePayload(scene, bundleId, state, ActorLimits.NormalizeYaw(yawRadians), location);
+        // Protocol 8: every new human starts with its sheathed weapon hidden.
+        var payload = new HumanActorCreatePayload(scene, bundleId, state, ActorLimits.NormalizeYaw(yawRadians), HumanWeaponVisibility.Hidden, location);
         var request = new CreateObjectRequest(Guid.NewGuid(), payload);
         return request.IsValid
             ? submit(request, cancellationToken)
@@ -309,7 +309,7 @@ public sealed class FurnitureEditor
     }
 
     /// <summary>
-    /// HV-6, Debug only: one shared human transform update (position and yaw
+    /// HV-6: one shared human transform update (position and yaw
     /// only), based on exactly the shown revision. Nothing changed sends nothing.
     /// </summary>
     public Task<ServerCommandResult> SetHumanTransformAsync(
@@ -333,7 +333,28 @@ public sealed class FurnitureEditor
             ? submit(request, cancellationToken)
             : Task.FromResult(new ServerCommandResult(ServerCommandStatus.Invalid));
     }
-#endif
+
+    /// <summary>
+    /// Protocol 8: one shared human display update (the weapon visibility
+    /// only), based on exactly the shown revision. The value it already has
+    /// sends nothing. Not part of Undo and Redo.
+    /// </summary>
+    public Task<ServerCommandResult> SetHumanDisplayAsync(
+        HumanActorState basis,
+        HumanWeaponVisibility visibility,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(basis);
+        if (basis.WeaponVisibility == visibility)
+            return Task.FromResult(new ServerCommandResult(ServerCommandStatus.Invalid, Detail: "Nothing to change."));
+        var patch = new HumanDisplayPatch(visibility);
+        if (!patch.IsValid)
+            return Task.FromResult(new ServerCommandResult(ServerCommandStatus.Invalid, Detail: "Not a weapon setting."));
+        var request = new UpdateObjectRequest(Guid.NewGuid(), basis.ObjectId, basis.Revision, patch);
+        return request.IsValid
+            ? submit(request, cancellationToken)
+            : Task.FromResult(new ServerCommandResult(ServerCommandStatus.Invalid));
+    }
 
     /// <summary>
     /// Sets the stain (0 = Default), based on exactly the shown revision.

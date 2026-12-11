@@ -61,12 +61,6 @@ public interface IAppearanceIpc
 
     /// <summary><c>Glamourer.GetStateBase64</c> with key 0: the result code (GlamourerApiEc) and the state.</summary>
     (int Code, string? State) GetStateBase64(int objectIndex);
-
-    /// <summary><c>Glamourer.GetDesignList.V2</c>: saved design ids and display names.</summary>
-    Dictionary<Guid, string>? GetDesignList();
-
-    /// <summary><c>Glamourer.GetDesignBase64</c>: one saved design's data, or null.</summary>
-    string? GetDesignBase64(Guid designId);
 }
 
 /// <summary>
@@ -91,7 +85,7 @@ public interface IAppearanceIpc
 /// </summary>
 public sealed class GameAppearanceCaptureReader : IAppearanceCaptureReader
 {
-    /// <summary>The largest Glamourer state or design text accepted (the manifest size limit).</summary>
+    /// <summary>The largest Glamourer state text accepted (the manifest size limit).</summary>
     public const int MaximumGlamourerTextLength = AppearanceLimits.MaximumManifestBytes;
 
     /// <summary>GlamourerApiEc.Success; every other code is a failure.</summary>
@@ -173,37 +167,8 @@ public sealed class GameAppearanceCaptureReader : IAppearanceCaptureReader
                 resources.Add(new AppearanceResourceEntry(actual, gamePaths.ToArray()));
             }
             return new(AppearanceReadStatus.Ok, new AppearanceCaptureRead(
-                AppearanceCaptureSource.CurrentCharacter, state, resources, null, modDirectory, player, CharacterRace: race));
+                AppearanceCaptureSource.CurrentCharacter, state, resources, modDirectory, player, CharacterRace: race));
         }, ValidateGlamourerData, cancellationToken);
-
-    public Task<AppearanceReadResult<IReadOnlyList<AppearanceDesignEntry>>> ListDesignsAsync(CancellationToken cancellationToken) =>
-        OnFrameworkAsync<IReadOnlyList<AppearanceDesignEntry>>(() =>
-        {
-            if (ipc.GlamourerState() != AppearanceApiState.Ready)
-                return new AppearanceReadResult<IReadOnlyList<AppearanceDesignEntry>>(AppearanceReadStatus.Unavailable);
-            if (ipc.GetDesignList() is not { } list)
-                return new(AppearanceReadStatus.Failed);
-            IReadOnlyList<AppearanceDesignEntry> designs = list.Select(pair => new AppearanceDesignEntry(pair.Key, pair.Value ?? string.Empty)).ToList();
-            return new(AppearanceReadStatus.Ok, designs);
-        }, result => result, cancellationToken);
-
-    public Task<AppearanceReadResult<AppearanceCaptureRead>> ReadDesignAsync(AppearanceDesignEntry design, CancellationToken cancellationToken)
-    {
-        ArgumentNullException.ThrowIfNull(design);
-        return OnFrameworkAsync<AppearanceCaptureRead>(() =>
-        {
-            if (ipc.GlamourerState() != AppearanceApiState.Ready)
-                return new AppearanceReadResult<AppearanceCaptureRead>(AppearanceReadStatus.Unavailable);
-            var data = ipc.GetDesignBase64(design.Id);
-            if (data is null)
-                return new(AppearanceReadStatus.DesignNotFound);
-            if (data.Length > MaximumGlamourerTextLength)
-                return new(AppearanceReadStatus.InvalidData);
-            // The design id and name are selection data only; they never enter the bundle.
-            return new(AppearanceReadStatus.Ok, new AppearanceCaptureRead(
-                AppearanceCaptureSource.SavedDesign, data, [], design.Name, null, null, design.Id));
-        }, ValidateGlamourerData, cancellationToken);
-    }
 
     /// <summary>Non-empty, within the limit, and exactly the canonical Base64 encoding of its bytes.</summary>
     public static bool IsCanonicalBase64(string? text)

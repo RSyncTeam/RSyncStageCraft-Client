@@ -1,4 +1,4 @@
-#if RSC_DEVELOPMENT
+using System.Numerics;
 using System.Text;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
@@ -12,7 +12,7 @@ using SceneObject = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.Object;
 namespace RSyncStageCraft.Adapters;
 
 /// <summary>
-/// HV-1 only (Debug build, dev plugin): the visible human actor's native
+/// HV-1: the visible human actor's native
 /// primitives through ClientStructs members resolved by Dalamud's resolver.
 /// No hooks, no RSC-owned signatures, no IPC and no object-kind write. Reads
 /// catch managed failures and return a value that fails closed. No member can
@@ -180,6 +180,20 @@ internal sealed unsafe class HumanActorNativeBackend : IHumanActorBackend
         ((GameCharacter*)gameObject)->HomeWorld = homeWorld;
     }
 
+    public void WriteAppearance(nint actor, byte[] customize)
+    {
+        // HV-6 G8 r1 only, on RSC's own proven actor before its first draw: the whole 26-byte array. A non-character,
+        // one that already has a draw object (the game would not rebuild it from them), or anything but 26 bytes is
+        // not written, so the read-back stops.
+        var gameObject = (GameObjectStruct*)actor;
+        if (gameObject == null || !gameObject->IsCharacter() || gameObject->DrawObject != null ||
+            customize is not { Length: HumanPuppetFacts.CustomizeLength })
+            return;
+        var target = (byte*)&((GameCharacter*)gameObject)->DrawData.CustomizeData;
+        for (var index = 0; index < HumanPuppetFacts.CustomizeLength; index++)
+            target[index] = customize[index];
+    }
+
     public void CopyCharacter(nint actor, nint source)
     {
         var target = (GameCharacter*)actor;
@@ -212,6 +226,34 @@ internal sealed unsafe class HumanActorNativeBackend : IHumanActorBackend
         gameObject->DefaultPosition = placement.Position;
         gameObject->Rotation = placement.Rotation;
         gameObject->DefaultRotation = placement.Rotation;
+    }
+
+    public HumanActorPlacement? ReadDrawnPlacement(nint address)
+    {
+        try
+        {
+            var gameObject = (GameObjectStruct*)address;
+            if (gameObject == null || !IsHumanDrawObject(gameObject))
+                return null;
+            var drawn = (SceneObject*)gameObject->DrawObject;
+            return new HumanActorPlacement(drawn->Position, HumanActorBaseline.DrawnYaw(drawn->Rotation));
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public void PlaceDrawn(nint actor, HumanActorPlacement placement)
+    {
+        // I1 r3, only from the baseline's checked move: the current human draw object's position and rotation, as
+        // BattleCharaActorBackend.SetTransform sets a creature's. Its scale is not written; no redraw.
+        var gameObject = (GameObjectStruct*)actor;
+        if (gameObject == null || !IsHumanDrawObject(gameObject))
+            return;
+        var drawn = (SceneObject*)gameObject->DrawObject;
+        drawn->Position = placement.Position;
+        drawn->Rotation = HumanActorBaseline.DrawnRotation(placement.Rotation);
     }
 
     public void MakeUntargetable(nint actor)
@@ -265,4 +307,3 @@ internal sealed unsafe class HumanActorNativeBackend : IHumanActorBackend
         return ((CharacterBase*)draw)->GetModelType() == CharacterBase.ModelType.Human;
     }
 }
-#endif

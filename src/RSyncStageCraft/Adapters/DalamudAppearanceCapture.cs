@@ -3,8 +3,6 @@ using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using RSyncStageCraft.Core.Appearance;
 using GlamourerApiVersion = Glamourer.Api.IpcSubscribers.ApiVersion;
-using GlamourerGetDesignBase64 = Glamourer.Api.IpcSubscribers.GetDesignBase64;
-using GlamourerGetDesignList = Glamourer.Api.IpcSubscribers.GetDesignList;
 using GlamourerGetStateBase64 = Glamourer.Api.IpcSubscribers.GetStateBase64;
 using PenumbraApiVersion = Penumbra.Api.IpcSubscribers.ApiVersion;
 using PenumbraGetGameObjectResourcePaths = Penumbra.Api.IpcSubscribers.GetGameObjectResourcePaths;
@@ -54,8 +52,7 @@ internal sealed class DalamudAppearancePlayerLocator(IObjectTable objects) : IAp
 /// are bound:
 /// <c>Penumbra.ApiVersion.V5</c>, <c>Penumbra.GetModDirectory</c>,
 /// <c>Penumbra.GetGameObjectResourcePaths.V5</c>, <c>Glamourer.ApiVersion.V2</c>,
-/// <c>Glamourer.GetStateBase64</c>, <c>Glamourer.GetDesignList.V2</c> and
-/// <c>Glamourer.GetDesignBase64</c>. Nothing applies, sets, reverts, redraws,
+/// and <c>Glamourer.GetStateBase64</c>. Nothing applies, sets, reverts, redraws,
 /// or touches temporary mods or collections; Penumbra meta is never read.
 /// Every member is called on the framework thread (by the capture reader).
 /// </summary>
@@ -66,8 +63,6 @@ internal sealed class DalamudAppearanceIpc : IAppearanceIpc
     private readonly PenumbraGetGameObjectResourcePaths resourcePaths;
     private readonly GlamourerApiVersion glamourerVersion;
     private readonly GlamourerGetStateBase64 state;
-    private readonly GlamourerGetDesignList designList;
-    private readonly GlamourerGetDesignBase64 designBase64;
 
     internal DalamudAppearanceIpc(IDalamudPluginInterface pluginInterface)
     {
@@ -77,8 +72,6 @@ internal sealed class DalamudAppearanceIpc : IAppearanceIpc
         resourcePaths = new PenumbraGetGameObjectResourcePaths(pluginInterface);
         glamourerVersion = new GlamourerApiVersion(pluginInterface);
         state = new GlamourerGetStateBase64(pluginInterface);
-        designList = new GlamourerGetDesignList(pluginInterface);
-        designBase64 = new GlamourerGetDesignBase64(pluginInterface);
     }
 
     /// <summary>The same gate as <see cref="PenumbraDependencyAdapter"/>; every approved subscriber must be valid.</summary>
@@ -95,7 +88,7 @@ internal sealed class DalamudAppearanceIpc : IAppearanceIpc
     /// <summary>The same gate as <see cref="GlamourerDependencyAdapter"/>; every approved subscriber must be valid.</summary>
     public AppearanceApiState GlamourerState()
     {
-        if (!glamourerVersion.Valid || !state.Valid || !designList.Valid || !designBase64.Valid)
+        if (!glamourerVersion.Valid || !state.Valid)
             return AppearanceApiState.Unavailable;
         var (major, minor) = glamourerVersion.Invoke();
         return major == GlamourerDependencyAdapter.RequiredMajorVersion && minor >= GlamourerDependencyAdapter.MinimumMinorVersion
@@ -114,8 +107,4 @@ internal sealed class DalamudAppearanceIpc : IAppearanceIpc
         var (code, text) = state.Invoke(objectIndex, 0);
         return ((int)code, text);
     }
-
-    public Dictionary<Guid, string>? GetDesignList() => designList.Invoke();
-
-    public string? GetDesignBase64(Guid designId) => designBase64.Invoke(designId);
 }

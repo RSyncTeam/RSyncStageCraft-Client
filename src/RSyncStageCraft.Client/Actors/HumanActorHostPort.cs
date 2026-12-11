@@ -7,9 +7,9 @@ namespace RSyncStageCraft.Core.Actors;
 /// Protocol 7: the human apply domain's host. It is given the desired shared
 /// human actors on every framework update (game thread) and converges on
 /// them by itself: admission, download, holds, spawn, placement, moves and
-/// cleanup are its own. A Release build binds
-/// <see cref="UnavailableHumanActorHost"/>, which draws nothing; only a Debug
-/// build's plugin has a drawing implementation.
+/// cleanup are its own. The plugin binds its drawing implementation in both
+/// builds, or <see cref="UnavailableHumanActorHost"/>, which draws nothing,
+/// when that could not be composed.
 /// </summary>
 public interface IHumanActorHostPort
 {

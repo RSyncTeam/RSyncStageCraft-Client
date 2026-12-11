@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
@@ -360,6 +359,36 @@ public sealed class HumanCatalogueHoldTests : IDisposable
     }
 
     [Fact]
+    public void OnlyACompleteSummaryWithAnEqualBaseAndADifferentLaterPartialIsANonBaseDifference()
+    {
+        // SK-2: true only when both summaries are complete, the base lines are equal and the summaries differ.
+        const string filled = "skeleton 4: bones 9, names 00000000000000a4, parents 00000000000000b4, reference pose 00000000000000c4";
+        const string otherHead = "skeleton 3: bones 7, names 00000000000000d3, parents 00000000000000e3, reference pose 00000000000000f3";
+        const string otherBase = "skeleton 0: bones 170, names 00000000000000d0, parents 00000000000000e0, reference pose 00000000000000f0";
+        string[] withFour = [.. FiveSlots[..5], filled];
+        string[] headDiffers = [.. FiveSlots[..4], otherHead, FiveSlots[5]];
+        string[] baseDiffers = [FiveSlots[0], otherBase, .. FiveSlots[2..]];
+        string[] fewer = ["skeleton partials: 4", .. FiveSlots[1..5]];
+        string[] unread = [.. FiveSlots[..4], "skeleton 3: unreadable", FiveSlots[5]];
+        string[] missing = [.. FiveSlots[..5]];
+        string[] noDraw = ["skeleton: no human draw object"];
+
+        Assert.False(HumanCatalogueSkeletonSummary.NonBaseOnly(FiveSlots, FiveSlots));
+        Assert.True(HumanCatalogueSkeletonSummary.NonBaseOnly(FiveSlots, withFour));
+        Assert.True(HumanCatalogueSkeletonSummary.NonBaseOnly(withFour, FiveSlots));
+        Assert.True(HumanCatalogueSkeletonSummary.NonBaseOnly(FiveSlots, headDiffers));
+        Assert.True(HumanCatalogueSkeletonSummary.NonBaseOnly(FiveSlots, fewer));
+        Assert.False(HumanCatalogueSkeletonSummary.NonBaseOnly(FiveSlots, baseDiffers));
+        foreach (var incomplete in new[] { unread, missing, noDraw, Array.Empty<string>() })
+        {
+            Assert.False(HumanCatalogueSkeletonSummary.NonBaseOnly(FiveSlots, incomplete));
+            Assert.False(HumanCatalogueSkeletonSummary.NonBaseOnly(incomplete, FiveSlots));
+        }
+        Assert.Throws<ArgumentNullException>(() => HumanCatalogueSkeletonSummary.NonBaseOnly(null!, FiveSlots));
+        Assert.Throws<ArgumentNullException>(() => HumanCatalogueSkeletonSummary.NonBaseOnly(FiveSlots, null!));
+    }
+
+    [Fact]
     public void ADeformerWhoseContentDiffersIsRefusedBeforeAnyHold()
     {
         var fixture = Fixture();
@@ -547,7 +576,7 @@ public sealed class HumanCatalogueHoldTests : IDisposable
         Assert.Contains("\"processId\":4242", text, StringComparison.Ordinal);
         Assert.DoesNotContain(root, text, StringComparison.OrdinalIgnoreCase);
         Assert.Equal([HumanCatalogueJournal.FileName], Directory.EnumerateFiles(root).Select(file => Path.GetFileName(file)).ToList());
-        Assert.Equal(HumanCatalogueJournalState.SameProcess, HumanCatalogueJournal.AtLoad(root, Game, out var listed));
+        Assert.Equal(HumanCatalogueJournalState.SameProcess, HumanCatalogueJournal.AtLoad(root, Game, HumanCatalogueJournalCleanup.Never, out var listed));
         Assert.Equal(2, listed);
         Assert.True(File.Exists(Path.Combine(root, HumanCatalogueJournal.FileName)));
         Assert.False(HumanCatalogueJournal.TryWrite(root, Game, ["not-a-hash"]));
@@ -556,13 +585,108 @@ public sealed class HumanCatalogueHoldTests : IDisposable
     [Theory]
     [InlineData(4243, 638_000_000_000_000_000L)]
     [InlineData(4242, 638_000_000_000_000_001L)]
-    public void AJournalOfAnotherGameProcessIsCleared(int id, long start)
+    public void AJournalOfAnotherGameProcessIsClearedOnlyWhenItsProcessIdIsAbsent(int id, long start)
+    {
+        // S2: the changed C20 rule. Before S2, any other process identity cleared the journal.
+        var root = Folder();
+        var file = Path.Combine(root, HumanCatalogueJournal.FileName);
+        Assert.True(HumanCatalogueJournal.TryWrite(root, Game, [Hash(1)]));
+        var fakes = new JournalCleanupFakes(_ => ProcessPresence.Absent);
+        Assert.Equal(HumanCatalogueJournalState.Cleared, HumanCatalogueJournal.AtLoad(root, new HumanCatalogueProcess(id, start), fakes.Cleanup, out _));
+        Assert.Equal([Game.Id], fakes.Queried);
+        Assert.Equal(1, fakes.Deletes);
+        Assert.False(File.Exists(file));
+        Assert.Equal(HumanCatalogueJournalState.None, HumanCatalogueJournal.AtLoad(root, Game, HumanCatalogueJournalCleanup.Never, out _));
+    }
+
+    [Theory]
+    // Backward clock movement: the owner is present; a later wall-clock start than the journal's timestamp is no evidence.
+    [InlineData("backward clock", ProcessPresence.Present)]
+    // An altered journal timestamp, far in the past and in the future: timestamps are never evidence.
+    [InlineData("old timestamp", ProcessPresence.Present)]
+    [InlineData("future timestamp", ProcessPresence.Present)]
+    // An existing reused process id: another process holds it now; the journal is kept (the disclosed limitation).
+    [InlineData("reused id", ProcessPresence.Present)]
+    // An unavailable process query.
+    [InlineData("unknown", ProcessPresence.Unknown)]
+    public void AForeignJournalIsKeptByteIdenticalUnlessItsProcessIdIsAbsent(string scenario, ProcessPresence answer)
     {
         var root = Folder();
+        var file = Path.Combine(root, HumanCatalogueJournal.FileName);
         Assert.True(HumanCatalogueJournal.TryWrite(root, Game, [Hash(1)]));
-        Assert.Equal(HumanCatalogueJournalState.Cleared, HumanCatalogueJournal.AtLoad(root, new HumanCatalogueProcess(id, start), out _));
-        Assert.False(File.Exists(Path.Combine(root, HumanCatalogueJournal.FileName)));
-        Assert.Equal(HumanCatalogueJournalState.None, HumanCatalogueJournal.AtLoad(root, Game, out _));
+        switch (scenario)
+        {
+            case "backward clock":
+                File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddDays(-2));
+                break;
+            case "old timestamp":
+                File.SetLastWriteTimeUtc(file, new DateTime(2001, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+                break;
+            case "future timestamp":
+                File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddYears(5));
+                break;
+        }
+        var before = File.ReadAllBytes(file);
+        var written = File.GetLastWriteTimeUtc(file);
+        var fakes = new JournalCleanupFakes(_ => answer);
+        Assert.Equal(HumanCatalogueJournalState.Foreign, HumanCatalogueJournal.AtLoad(root, Game with { Id = 4343 }, fakes.Cleanup, out var listed));
+        Assert.Equal(1, listed);
+        Assert.True(fakes.Deletes == 0, scenario);
+        Assert.Equal(before, File.ReadAllBytes(file));
+        Assert.Equal(written, File.GetLastWriteTimeUtc(file));
+    }
+
+    [Fact]
+    public void AQueryThatThrowsOrAnInvalidRecordedIdKeepsTheJournal()
+    {
+        var root = Folder();
+        var file = Path.Combine(root, HumanCatalogueJournal.FileName);
+        Assert.True(HumanCatalogueJournal.TryWrite(root, Game, [Hash(1)]));
+        var throwing = new JournalCleanupFakes(_ => throw new InvalidOperationException("query failed"));
+        Assert.Equal(HumanCatalogueJournalState.Foreign, HumanCatalogueJournal.AtLoad(root, Game with { Id = 4343 }, throwing.Cleanup, out _));
+        Assert.True(File.Exists(file));
+
+        // A recorded id of 0 or below is never queried and never cleared.
+        foreach (var id in new[] { 0, -4 })
+        {
+            Assert.True(HumanCatalogueJournal.TryWrite(root, new HumanCatalogueProcess(id, 1), [Hash(1)]));
+            var fakes = new JournalCleanupFakes(_ => ProcessPresence.Absent);
+            Assert.Equal(HumanCatalogueJournalState.Foreign, HumanCatalogueJournal.AtLoad(root, Game, fakes.Cleanup, out _));
+            Assert.Empty(fakes.Queried);
+            Assert.True(File.Exists(file));
+        }
+    }
+
+    [Fact]
+    public void AJournalRewrittenBetweenTheProbeAndTheDeleteIsKept()
+    {
+        var root = Folder();
+        var file = Path.Combine(root, HumanCatalogueJournal.FileName);
+        Assert.True(HumanCatalogueJournal.TryWrite(root, Game, [Hash(1)]));
+        var fakes = new JournalCleanupFakes(_ => ProcessPresence.Absent)
+        {
+            BeforeDelete = _ => Assert.True(HumanCatalogueJournal.TryWrite(root, Game, [Hash(1), Hash(2)])),
+        };
+        Assert.Equal(HumanCatalogueJournalState.Foreign, HumanCatalogueJournal.AtLoad(root, Game with { Id = 4343 }, fakes.Cleanup, out _));
+        var after = File.ReadAllBytes(file);
+        Assert.Equal(0, fakes.Deletes);
+        Assert.Contains(Hash(2), System.Text.Encoding.UTF8.GetString(after), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void TheProbeNeverDeletes()
+    {
+        var root = Folder();
+        var file = Path.Combine(root, HumanCatalogueJournal.FileName);
+        Assert.True(HumanCatalogueJournal.TryWrite(root, Game, [Hash(1)]));
+        var before = File.ReadAllBytes(file);
+        Assert.Equal(HumanCatalogueJournalState.Foreign, HumanCatalogueJournal.Probe(root, Game with { Id = 4343 }, out _, out var owner, out var bytes));
+        Assert.Equal(Game.Id, owner);
+        Assert.Equal(before, bytes);
+        Assert.Equal(HumanCatalogueJournalState.SameProcess, HumanCatalogueJournal.Probe(root, Game, out _, out _, out _));
+        File.WriteAllText(file, "not json");
+        Assert.Equal(HumanCatalogueJournalState.Unreadable, HumanCatalogueJournal.Probe(root, Game, out _, out _, out _));
+        Assert.Equal("not json", File.ReadAllText(file));
     }
 
     [Theory]
@@ -576,7 +700,7 @@ public sealed class HumanCatalogueHoldTests : IDisposable
         var root = Folder();
         var file = Path.Combine(root, HumanCatalogueJournal.FileName);
         File.WriteAllText(file, text);
-        Assert.Equal(HumanCatalogueJournalState.Unreadable, HumanCatalogueJournal.AtLoad(root, Game, out _));
+        Assert.Equal(HumanCatalogueJournalState.Unreadable, HumanCatalogueJournal.AtLoad(root, Game, JournalCleanupFakes.Answering(ProcessPresence.Absent), out _));
         Assert.True(File.Exists(file));
     }
 
@@ -767,9 +891,12 @@ internal sealed class HumanCatalogueFixture
     /// <summary>
     /// HV-5 M3: with <paramref name="profile"/>, the entry is captured with the flag and holds that profile.
     /// HV-6: without <paramref name="swap"/>, the capture has no path swap (a shared package carries none).
+    /// Protocol 8: <paramref name="glamourerState"/> and <paramref name="glamourerReference"/> replace the synthetic
+    /// stored state (not a Glamourer export) and the reference, for a look M1a can edit.
     /// </summary>
     public static HumanCatalogueFixture Create(string? customizePlus = CustomizePlusVersion, bool deformer = true, bool hair = false,
-        IReadOnlyList<string>? summary = null, HumanCatalogueProfileRead? profile = null, bool swap = true)
+        IReadOnlyList<string>? summary = null, HumanCatalogueProfileRead? profile = null, bool swap = true, string? glamourerState = null,
+        string? glamourerReference = null)
     {
         var fixture = new HumanCatalogueFixture(Path.Combine(Path.GetTempPath(), "rsc-hv5-spawn", Guid.NewGuid().ToString("N")),
             Versions with { CustomizePlus = customizePlus });
@@ -787,8 +914,9 @@ internal sealed class HumanCatalogueFixture
         else
             resources.Add(new(fixture.WriteMod("Body/fx.avfx", RandomNumberGenerator.GetBytes(300)), ["vfx/common/eff/sample_a1.avfx"]));
         fixture.Resources = resources;
-        var read = new HumanCatalogueRead(fixture.Mods, resources, Convert.ToBase64String(Encoding.UTF8.GetBytes("synthetic glamourer state")),
-            "{\"FileVersion\":1,\"Equipment\":{}}", "synthetic-manipulations", new AppearanceCharacterRace(1, 1, 0), 1, summary ?? Summary,
+        // The capture's identity is Glamourer's structured state: Hyur, Midlander, male, body 1, as the game object reads.
+        var read = new HumanCatalogueRead(fixture.Mods, resources, glamourerState ?? Convert.ToBase64String(Encoding.UTF8.GetBytes("synthetic glamourer state")),
+            glamourerReference ?? CustomizeReferences.For(CustomizeReferences.TestPlayer()), "synthetic-manipulations", new AppearanceCharacterRace(1, 1, 0), 1, summary ?? Summary,
             fixture.RecordedVersions, "0:1:2", profile);
         var result = HumanCatalogueCapture.CaptureAsync(Label, new HumanCatalogueStore(fixture.Root),
             _ => Task.FromResult(new HumanCatalogueReadResult(read, null)), () => new DateTimeOffset(2026, 11, 3, 0, 0, 0, TimeSpan.Zero),
@@ -846,4 +974,3 @@ file sealed class WindowsFactAttribute : FactAttribute
             Skip = "Windows file sharing modes only; not run on this operating system.";
     }
 }
-#endif

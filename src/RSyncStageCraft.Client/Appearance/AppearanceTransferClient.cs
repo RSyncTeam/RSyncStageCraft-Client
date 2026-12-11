@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
 using RSyncStageCraft.Core.Connection;
+using RSyncStageCraft.Core.Storage;
 
 namespace RSyncStageCraft.Core.Appearance;
 
@@ -15,7 +16,7 @@ public sealed class AppearanceTransferOptions
     /// <summary>
     /// The longest time without progress: waiting for response headers after
     /// the request was sent, or between body bytes in either direction. There
-    /// is no absolute limit, so a slow but progressing 64 MiB transfer completes.
+    /// is no absolute limit, so a slow but progressing 256 MiB transfer completes.
     /// </summary>
     public TimeSpan InactivityTimeout { get; init; } = TimeSpan.FromSeconds(60);
 }
@@ -156,8 +157,11 @@ public sealed class AppearanceTransferClient : IDisposable
         ContentHash? replaces = null,
         CancellationToken cancellationToken = default,
         Action<AppearanceUploadPhase>? phase = null,
-        Action<int>? missing = null)
+        Action<int>? missing = null,
+        Action<AppearanceUploadProgress>? progress = null)
     {
+        // r6 (design section 4.5): foreground storage work enters the gate; it waits only for the one file the background worker holds.
+        using var storageActivity = await StorageActivityGate.Shared.EnterAsync(cancellationToken).ConfigureAwait(false);
         ArgumentNullException.ThrowIfNull(manifest);
         ArgumentNullException.ThrowIfNull(sources);
         if (Prepare() is not { } target)
@@ -180,11 +184,19 @@ public sealed class AppearanceTransferClient : IDisposable
         missing?.Invoke(first.Missing.Count);
         phase?.Invoke(AppearanceUploadPhase.UploadingFiles);
         var blobs = manifest.Blobs.ToDictionary(blob => blob.Hash);
+        var index = 0;
         foreach (var hash in first.Missing)
         {
+            index++;
             if (!sources.TryGetValue(hash, out var path))
                 return new(AppearanceTransferStatus.LocalContentInvalid, Blob: hash);
-            var uploaded = await UploadBlobAsync(target, blobs[hash], path, query, cancellationToken).ConfigureAwait(false);
+            // TP: this file's own progress only (display); it never changes the upload or the phases.
+            var file = index;
+            var count = first.Missing.Count;
+            Action<AppearanceUploadFileStage, long, long?>? report = progress is null
+                ? null
+                : (stage, sent, total) => AppearanceProgress.Report(progress, new AppearanceUploadProgress(file, count, stage, sent, total));
+            var uploaded = await UploadBlobAsync(target, blobs[hash], path, query, cancellationToken, report).ConfigureAwait(false);
             if (!uploaded.Succeeded)
                 return uploaded;
         }
@@ -206,11 +218,16 @@ public sealed class AppearanceTransferClient : IDisposable
     /// </summary>
     /// <para>HV-6: <paramref name="readOptions"/> reads a format-3 human package
     /// only when the caller opts in; the default reads format 1 only, as before.</para>
+    /// <para>TP: <paramref name="progress"/> (optional, display only) is told the stage, the file and the current file's wire bytes.</para>
     public async Task<AppearanceBundleDownload> DownloadBundleAsync(ContentHash bundleId, CancellationToken cancellationToken = default,
-        AppearanceManifestReadOptions readOptions = AppearanceManifestReadOptions.FormatOneOnly)
+        AppearanceManifestReadOptions readOptions = AppearanceManifestReadOptions.FormatOneOnly,
+        Action<AppearanceDownloadProgress>? progress = null)
     {
+        // r6 (design section 4.5): foreground storage work enters the gate; it waits only for the one file the background worker holds.
+        using var storageActivity = await StorageActivityGate.Shared.EnterAsync(cancellationToken).ConfigureAwait(false);
         if (Prepare() is not { } target)
             return new(new(AppearanceTransferStatus.Disabled));
+        AppearanceProgress.Report(progress, new AppearanceDownloadProgress(AppearanceDownloadStage.ReadingManifest, 0, 0, 0, 0));
         var read = await ManifestAsync(target, bundleId, cancellationToken, readOptions).ConfigureAwait(false);
         if (read.Manifest is not { } manifest)
             return new(read.Result);
@@ -218,10 +235,17 @@ public sealed class AppearanceTransferClient : IDisposable
 
         var leases = new List<AppearanceCacheLease>();
         var fetched = 0;
+        // TP: display only. Reported outside the cache's lock, before and after each step, never inside it.
+        var count = manifest.Blobs.Count;
+        var finished = 0;
+        var cached = 0;
+        var index = 0;
         try
         {
             foreach (var blob in manifest.Blobs)
             {
+                index++;
+                AppearanceProgress.Report(progress, new AppearanceDownloadProgress(AppearanceDownloadStage.Checking, index, count, finished, cached));
                 AppearanceCacheState state;
                 AppearanceCacheLease? lease;
                 try
@@ -235,15 +259,28 @@ public sealed class AppearanceTransferClient : IDisposable
                 if (lease is not null)
                 {
                     leases.Add(lease);
+                    finished++;
+                    cached++;
                     continue;
                 }
                 if (state == AppearanceCacheState.Unavailable)
                     return new(new(AppearanceTransferStatus.CacheUnavailable, Blob: blob.Hash));
-                var downloaded = await DownloadBlobAsync(target, bundleId, blob, leases, cancellationToken).ConfigureAwait(false);
+                if (state == AppearanceCacheState.Damaged)
+                    return new(new(AppearanceTransferStatus.CacheDamaged, Blob: blob.Hash));
+                var file = index;
+                var done = finished;
+                var reused = cached;
+                Action<AppearanceDownloadStage, long, long?>? report = progress is null
+                    ? null
+                    : (stage, received, total) => AppearanceProgress.Report(progress,
+                        new AppearanceDownloadProgress(stage, file, count, done, reused, received, total));
+                var downloaded = await DownloadBlobAsync(target, bundleId, blob, leases, cancellationToken, report).ConfigureAwait(false);
                 if (!downloaded.Succeeded)
                     return new(downloaded);
                 fetched++;
+                finished++;
             }
+            AppearanceProgress.Report(progress, new AppearanceDownloadProgress(AppearanceDownloadStage.Done, count, count, finished, cached));
             return new(AppearanceTransferResult.Success, manifest, bytes) { DownloadedBlobs = fetched };
         }
         finally
@@ -258,9 +295,12 @@ public sealed class AppearanceTransferClient : IDisposable
     /// bytes whose SHA-256 is <paramref name="bundleId"/> (for example to show
     /// whether an entry carries mod files). Downloads no blobs.
     /// </summary>
-    public async Task<AppearanceManifestRead> GetManifestAsync(ContentHash bundleId, CancellationToken cancellationToken = default) =>
+    /// <para>I1: <paramref name="readOptions"/> reads a format-3 human package
+    /// only when the caller opts in; the default reads format 1 only, as before.</para>
+    public async Task<AppearanceManifestRead> GetManifestAsync(ContentHash bundleId, CancellationToken cancellationToken = default,
+        AppearanceManifestReadOptions readOptions = AppearanceManifestReadOptions.FormatOneOnly) =>
         Prepare() is { } target
-            ? await ManifestAsync(target, bundleId, cancellationToken).ConfigureAwait(false)
+            ? await ManifestAsync(target, bundleId, cancellationToken, readOptions).ConfigureAwait(false)
             : new(new(AppearanceTransferStatus.Disabled));
 
     /// <summary>
@@ -273,6 +313,8 @@ public sealed class AppearanceTransferClient : IDisposable
     /// </summary>
     public async Task<AppearanceGlamourerRead> ReadGlamourerStateAsync(ContentHash bundleId, long maximumBytes, CancellationToken cancellationToken = default)
     {
+        // r6 (design section 4.5): foreground storage work enters the gate; it waits only for the one file the background worker holds.
+        using var storageActivity = await StorageActivityGate.Shared.EnterAsync(cancellationToken).ConfigureAwait(false);
         if (Prepare() is not { } target)
             return new(new(AppearanceTransferStatus.Disabled));
         var read = await ManifestAsync(target, bundleId, cancellationToken).ConfigureAwait(false);
@@ -303,6 +345,8 @@ public sealed class AppearanceTransferClient : IDisposable
             {
                 if (state == AppearanceCacheState.Unavailable)
                     return new(new(AppearanceTransferStatus.CacheUnavailable, Blob: blob.Hash), blob.Hash);
+                if (state == AppearanceCacheState.Damaged)
+                    return new(new(AppearanceTransferStatus.CacheDamaged, Blob: blob.Hash), blob.Hash);
                 var downloaded = await DownloadBlobAsync(target, bundleId, blob, leases, cancellationToken).ConfigureAwait(false);
                 if (!downloaded.Succeeded)
                     return new(downloaded, blob.Hash);
@@ -471,6 +515,8 @@ public sealed class AppearanceTransferClient : IDisposable
     public async Task<AppearanceBundleHoldResult> HoldBundleAsync(
         ContentHash bundleId, ushort? puppetRaceCode, AppearanceReceiveOptions receive, CancellationToken cancellationToken = default)
     {
+        // r6 (design section 4.5): foreground storage work enters the gate; it waits only for the one file the background worker holds.
+        using var storageActivity = await StorageActivityGate.Shared.EnterAsync(cancellationToken).ConfigureAwait(false);
         ArgumentNullException.ThrowIfNull(receive);
         if (Prepare() is not { } target)
             return new(new(AppearanceTransferStatus.Disabled));
@@ -635,6 +681,8 @@ public sealed class AppearanceTransferClient : IDisposable
         {
             if (state == AppearanceCacheState.Unavailable)
                 return new(AppearanceTransferStatus.CacheUnavailable, Blob: blob.Hash);
+            if (state == AppearanceCacheState.Damaged)
+                return new(AppearanceTransferStatus.CacheDamaged, Blob: blob.Hash);
             var downloaded = await DownloadBlobAsync(target, bundleId, blob, shortLeases, cancellationToken).ConfigureAwait(false);
             if (!downloaded.Succeeded)
                 return downloaded;
@@ -661,6 +709,8 @@ public sealed class AppearanceTransferClient : IDisposable
         }
         if (state == AppearanceCacheState.Unavailable)
             return new(AppearanceTransferStatus.CacheUnavailable, Blob: blob.Hash);
+        if (state == AppearanceCacheState.Damaged)
+            return new(AppearanceTransferStatus.CacheDamaged, Blob: blob.Hash);
         return await DownloadBlobAsync(target, bundleId, blob, shortLeases, cancellationToken).ConfigureAwait(false);
     }
 
@@ -837,7 +887,8 @@ public sealed class AppearanceTransferClient : IDisposable
         item.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 
     private async Task<AppearanceTransferResult> DownloadBlobAsync(
-        Target target, ContentHash bundleId, AppearanceBlobRef blob, List<AppearanceCacheLease> leases, CancellationToken cancellationToken) =>
+        Target target, ContentHash bundleId, AppearanceBlobRef blob, List<AppearanceCacheLease> leases, CancellationToken cancellationToken,
+        Action<AppearanceDownloadStage, long, long?>? report = null) =>
         await GuardAsync(cancellationToken, async watchdog =>
         {
             using var request = Request(target, HttpMethod.Get, $"bundles/{bundleId.Value}/blobs/{blob.Hash.Value}");
@@ -849,6 +900,7 @@ public sealed class AppearanceTransferClient : IDisposable
             if (declared is { } length && (length > cap || length < AppearanceBlobEnvelopeHeader.Length))
                 return new AppearanceTransferResult(AppearanceTransferStatus.InvalidResponse, Blob: blob.Hash);
             await Hook("download").ConfigureAwait(false);
+            report?.Invoke(AppearanceDownloadStage.Downloading, 0, declared);
             var decodeHooked = false;
             await using var body = new ResponseBodyStream(
                 await response.Content.ReadAsStreamAsync(watchdog.Token).ConfigureAwait(false), declared, cap, watchdog,
@@ -859,7 +911,10 @@ public sealed class AppearanceTransferClient : IDisposable
                         decodeHooked = true;
                         await Hook("decode").ConfigureAwait(false);
                     }
-                });
+                },
+                report is null
+                    ? null
+                    : (total, ended) => report(ended ? AppearanceDownloadStage.Verifying : AppearanceDownloadStage.Downloading, total, declared));
             // Local work (decoding to disk, the lock, re-hashing an existing
             // entry) is not network inactivity: the cache gets the caller's
             // token, while each network read stays under the watchdog.
@@ -872,12 +927,16 @@ public sealed class AppearanceTransferClient : IDisposable
                 AppearanceCacheStoreStatus.Invalid => new AppearanceTransferResult(AppearanceTransferStatus.InvalidResponse, Blob: blob.Hash),
                 AppearanceCacheStoreStatus.Full => new AppearanceTransferResult(AppearanceTransferStatus.CacheFull, Blob: blob.Hash),
                 AppearanceCacheStoreStatus.OverLimit => new AppearanceTransferResult(AppearanceTransferStatus.CacheOverLimit, Blob: blob.Hash),
+                AppearanceCacheStoreStatus.Damaged => new AppearanceTransferResult(AppearanceTransferStatus.CacheDamaged, Blob: blob.Hash),
+                AppearanceCacheStoreStatus.Incomplete => new AppearanceTransferResult(AppearanceTransferStatus.CacheCountIncomplete, Blob: blob.Hash),
+                AppearanceCacheStoreStatus.HandsOffFull => new AppearanceTransferResult(AppearanceTransferStatus.CacheHandsOffFull, Blob: blob.Hash),
                 _ => new AppearanceTransferResult(AppearanceTransferStatus.CacheUnavailable, Blob: blob.Hash),
             };
         }, failure => failure with { Blob = blob.Hash }).ConfigureAwait(false);
 
     private async Task<AppearanceTransferResult> UploadBlobAsync(
-        Target target, AppearanceBlobRef blob, string source, string query, CancellationToken cancellationToken)
+        Target target, AppearanceBlobRef blob, string source, string query, CancellationToken cancellationToken,
+        Action<AppearanceUploadFileStage, long, long?>? report = null)
     {
         // The envelope and the Brotli scratch file are temporary files in the
         // cache: they are written only within a reservation of their bound.
@@ -892,7 +951,13 @@ public sealed class AppearanceTransferClient : IDisposable
             return new(AppearanceTransferStatus.Cancelled, Blob: blob.Hash);
         }
         if (reservation is null)
-            return new(reserveStatus == AppearanceCacheReserveStatus.OverLimit ? AppearanceTransferStatus.CacheOverLimit : AppearanceTransferStatus.CacheFull, Blob: blob.Hash);
+            return new(reserveStatus switch
+            {
+                AppearanceCacheReserveStatus.OverLimit => AppearanceTransferStatus.CacheOverLimit,
+                AppearanceCacheReserveStatus.Incomplete => AppearanceTransferStatus.CacheCountIncomplete,
+                AppearanceCacheReserveStatus.HandsOffFull => AppearanceTransferStatus.CacheHandsOffFull,
+                _ => AppearanceTransferStatus.CacheFull,
+            }, Blob: blob.Hash);
         using var reserved = reservation;
         string envelopePath, scratch;
         try
@@ -906,14 +971,19 @@ public sealed class AppearanceTransferClient : IDisposable
         }
         try
         {
-            var encoded = await EncodeAsync(blob, source, envelopePath, scratch, cancellationToken).ConfigureAwait(false);
+            var encoded = await EncodeAsync(blob, source, envelopePath, scratch, cancellationToken,
+                report is null ? null : stage => report(stage, 0, null)).ConfigureAwait(false);
             if (!encoded.Succeeded)
                 return encoded;
             return await GuardAsync(cancellationToken, async watchdog =>
             {
                 var length = new FileInfo(envelopePath).Length;
+                report?.Invoke(AppearanceUploadFileStage.Sending, 0, length);
                 using var request = Request(target, HttpMethod.Put, $"blobs/{blob.Hash.Value}{query}");
-                request.Content = new OneShotFileContent(envelopePath, length, watchdog, () => Hook("upload"));
+                request.Content = new OneShotFileContent(envelopePath, length, watchdog, () => Hook("upload"),
+                    report is null
+                        ? null
+                        : (sent, ended) => report(ended ? AppearanceUploadFileStage.WaitingForServer : AppearanceUploadFileStage.Sending, sent, length));
                 using var response = await SendAsync(request, watchdog).ConfigureAwait(false);
                 return response.StatusCode is HttpStatusCode.OK or HttpStatusCode.Created
                     ? AppearanceTransferResult.Success
@@ -938,13 +1008,16 @@ public sealed class AppearanceTransferClient : IDisposable
     /// the temporary files stay within their reservation.
     /// </summary>
     private async Task<AppearanceTransferResult> EncodeAsync(
-        AppearanceBlobRef blob, string source, string envelopePath, string scratch, CancellationToken cancellationToken)
+        AppearanceBlobRef blob, string source, string envelopePath, string scratch, CancellationToken cancellationToken,
+        Action<AppearanceUploadFileStage>? report = null)
     {
         try
         {
+            report?.Invoke(AppearanceUploadFileStage.WaitingToPrepare);
             await encodeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
+                report?.Invoke(AppearanceUploadFileStage.Preparing);
                 Stream raw;
                 try
                 {
@@ -1232,14 +1305,17 @@ public sealed class AppearanceTransferClient : IDisposable
         private readonly long length;
         private readonly Watchdog watchdog;
         private readonly Func<Task> afterFirstChunk;
+        private readonly Action<long, bool>? sentBytes;
         private int sent;
 
-        public OneShotFileContent(string path, long length, Watchdog watchdog, Func<Task> afterFirstChunk)
+        /// <param name="sentBytes">TP (display only): the bytes written so far after each chunk, and true after the last one.</param>
+        public OneShotFileContent(string path, long length, Watchdog watchdog, Func<Task> afterFirstChunk, Action<long, bool>? sentBytes = null)
         {
             this.path = path;
             this.length = length;
             this.watchdog = watchdog;
             this.afterFirstChunk = afterFirstChunk;
+            this.sentBytes = sentBytes;
             Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
             Headers.ContentLength = length;
         }
@@ -1275,6 +1351,7 @@ public sealed class AppearanceTransferClient : IDisposable
                             throw new AppearanceTransferException(AppearanceTransferStatus.CacheUnavailable);
                         await stream.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
                         watchdog.Touch();
+                        sentBytes?.Invoke(total, false);
                         if (first)
                         {
                             first = false;
@@ -1284,6 +1361,7 @@ public sealed class AppearanceTransferClient : IDisposable
                     }
                     if (total != length)
                         throw new AppearanceTransferException(AppearanceTransferStatus.CacheUnavailable);
+                    sentBytes?.Invoke(total, true);
                 }
             }
             finally
@@ -1346,15 +1424,18 @@ public sealed class AppearanceTransferClient : IDisposable
         private readonly long cap;
         private readonly Watchdog watchdog;
         private readonly Func<long, Task>? beforeRead;
+        private readonly Action<long, bool>? afterRead;
         private long total;
 
-        public ResponseBodyStream(Stream inner, long? declared, long cap, Watchdog watchdog, Func<long, Task>? beforeRead)
+        /// <param name="afterRead">TP (display only): the bytes received so far after each accepted read, and true at the end of the body.</param>
+        public ResponseBodyStream(Stream inner, long? declared, long cap, Watchdog watchdog, Func<long, Task>? beforeRead, Action<long, bool>? afterRead = null)
         {
             this.inner = inner;
             this.declared = declared;
             this.cap = cap;
             this.watchdog = watchdog;
             this.beforeRead = beforeRead;
+            this.afterRead = afterRead;
         }
 
         public override bool CanRead => true;
@@ -1389,6 +1470,8 @@ public sealed class AppearanceTransferClient : IDisposable
                 throw new AppearanceTransferException(AppearanceTransferStatus.InvalidResponse);
             if (read == 0 && declared is { } exact && total != exact)
                 throw new AppearanceTransferException(AppearanceTransferStatus.InvalidResponse);
+            // After the checks, so a figure never exceeds the cap or the declared length.
+            afterRead?.Invoke(total, read == 0 || (declared is { } whole && total == whole));
             return read;
         }
 

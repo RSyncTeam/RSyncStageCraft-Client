@@ -1,6 +1,6 @@
-#if RSC_DEVELOPMENT
 using System.Text;
 using RSyncStageCraft.Core.Actors.Humans;
+using RSyncStageCraft.Core.Appearance;
 
 namespace RSyncStageCraft.Tests;
 
@@ -335,6 +335,271 @@ public sealed class HumanCatalogueProfileTests
         Assert.DoesNotContain("secret", refusal, StringComparison.Ordinal);
     }
 
+    // ---------- Candidate S: the Save button's current read ----------
+
+    private static (HumanCatalogueProfileRead? Read, string? Refusal, string? Absent, int BoneReads) Current(FakeProfileReads reads,
+        Func<IReadOnlyList<IReadOnlyList<string>?>?>? skeleton = null)
+    {
+        var boneReads = 0;
+        var (read, refusal) = HumanCatalogueProfileReader.Read(reads, 0, static () => null, () =>
+        {
+            boneReads++;
+            return skeleton is null ? ProfileSample.Skeleton : skeleton();
+        }, ProfileSample.Summary, current: true, out var absent);
+        return (read, refusal, absent, boneReads);
+    }
+
+    [Fact]
+    public void ACurrentReadOfAnActiveProfileIsTheRequiredReadAndReadsTheBoneNamesOnceAfterTheContent()
+    {
+        var reads = new FakeProfileReads();
+
+        var (read, refusal, absent, boneReads) = Current(reads);
+        var (required, _) = HumanCatalogueProfileReader.Read(new FakeProfileReads(), 0, ProfileSample.Skeleton, ProfileSample.Summary);
+
+        Assert.Null(refusal);
+        Assert.Null(absent);
+        Assert.Equal(required, read);
+        Assert.Equal(1, boneReads);
+        Assert.Equal(new[] { "version", "api", "valid", "owner", "active 0", "owner" }, reads.Calls);
+    }
+
+    [Fact]
+    public void CustomizePlusConfirmedNotLoadedIsAnAbsenceWithNoOtherRead()
+    {
+        var reads = new FakeProfileReads { Version = null };
+
+        var (read, refusal, absent, boneReads) = Current(reads);
+
+        Assert.Null(read);
+        Assert.Null(refusal);
+        Assert.Equal(HumanCatalogueProfileReader.NotLoaded, absent);
+        Assert.Equal(0, boneReads);
+        Assert.Equal(new[] { "version" }, reads.Calls);
+    }
+
+    [Fact]
+    public void ProfileNotFoundFromTheCheckedCustomizePlusIsAnAbsenceAndNoContentOrBoneNameIsRead()
+    {
+        var reads = new FakeProfileReads { Answer = new HumanCatalogueProfileAnswer(HumanActorCustomizePlusStage.ProfileNotFound, null, null, null) };
+
+        var (read, refusal, absent, boneReads) = Current(reads);
+
+        Assert.Null(read);
+        Assert.Null(refusal);
+        Assert.Equal(HumanCatalogueProfileReader.NoActiveProfile, absent);
+        Assert.Equal(0, boneReads);
+        Assert.Equal(new[] { "version", "api", "valid", "owner", "active 0", "owner" }, reads.Calls);
+    }
+
+    [Theory]
+    [InlineData("version", "Customize+ profile: Customize+ 2.2.1.4 is not the checked 2.2.1.3")]
+    [InlineData("api", "Customize+ profile: the IPC API is not 6.4")]
+    [InlineData("no api", "Customize+ profile: the IPC API is not 6.4")]
+    [InlineData("invalid", "Customize+ profile: Customize+ reports it is not valid")]
+    [InlineData("list throws", "Customize+ profile: a read failed (InvalidOperationException)")]
+    [InlineData("active throws", "Customize+ profile: a read failed (InvalidOperationException)")]
+    [InlineData("owner changed", "Customize+ profile: the owner's profiles changed during the read")]
+    [InlineData("owner changed to none", "Customize+ profile: the owner's profiles changed during the read")]
+    [InlineData("invalid character", "Customize+ profile: Customize+ does not accept the character (InvalidCharacter)")]
+    [InlineData("unknown code", "Customize+ profile: the active-profile read answered 255")]
+    [InlineData("success without id", "Customize+ profile: the active-profile read answered Success without a profile id")]
+    [InlineData("content not found", "Customize+ profile: the active profile could not be read (ProfileNotFound)")]
+    [InlineData("content code", "Customize+ profile: the content read answered 255")]
+    [InlineData("content missing", "Customize+ profile: the active profile's content is missing")]
+    [InlineData("malformed", "Customize+ profile: the profile is not valid JSON")]
+    [InlineData("no bone", "Customize+ profile: the profile has no bone (every template may be disabled)")]
+    [InlineData("none on skeleton", "Customize+ profile: none of its 2 bone(s) is on the captured skeleton")]
+    [InlineData("bone names unread", "Customize+ profile: the captured skeleton's bone names could not be read")]
+    [InlineData("bone names throw", "Customize+ profile: the captured skeleton's bone names could not be read (InvalidOperationException)")]
+    public void EveryOtherCurrentAnswerStaysARefusalAndNeverBecomesNoProfile(string change, string why)
+    {
+        var reads = new FakeProfileReads();
+        Func<IReadOnlyList<IReadOnlyList<string>?>?>? skeleton = null;
+        switch (change)
+        {
+            case "version": reads.Version = "2.2.1.4"; break;
+            case "api": reads.Api = (6, 3); break;
+            case "no api": reads.Api = null; break;
+            case "invalid": reads.Valid = false; break;
+            case "list throws": reads.ListThrows = true; break;
+            case "active throws": reads.ActiveThrows = true; break;
+            case "owner changed": reads.DuringActive = () => reads.Fingerprint = "active 0:other; list 2:def"; break;
+            case "owner changed to none":
+                reads.Answer = new HumanCatalogueProfileAnswer(HumanActorCustomizePlusStage.ProfileNotFound, null, null, null);
+                reads.DuringActive = () => reads.Fingerprint = "active 3:none; list 1:abc";
+                break;
+            case "invalid character": reads.Answer = new HumanCatalogueProfileAnswer(HumanActorCustomizePlusStage.InvalidCharacter, null, null, null); break;
+            case "unknown code": reads.Answer = new HumanCatalogueProfileAnswer(255, null, null, null); break;
+            case "success without id": reads.Answer = new HumanCatalogueProfileAnswer(HumanActorCustomizePlusStage.Success, null, null, null); break;
+            case "content not found": reads.Answer = new HumanCatalogueProfileAnswer(0, FakeProfileReads.Tag, 3, null); break;
+            case "content code": reads.Answer = new HumanCatalogueProfileAnswer(0, FakeProfileReads.Tag, 255, null); break;
+            case "content missing": reads.Answer = new HumanCatalogueProfileAnswer(0, FakeProfileReads.Tag, 0, null); break;
+            case "malformed": reads.Answer = FakeProfileReads.Readable("{\"Bones\":"); break;
+            case "no bone": reads.Answer = FakeProfileReads.Readable("{\"Bones\":{}}"); break;
+            case "none on skeleton": reads.Answer = FakeProfileReads.Readable("{\"Bones\":{\"secret_absent_a\":{},\"secret_absent_b\":{}}}"); break;
+            case "bone names unread": skeleton = () => null; break;
+            case "bone names throw": skeleton = () => throw new InvalidOperationException("a path C:/x"); break;
+        }
+
+        var (read, refusal, absent, _) = Current(reads, skeleton);
+
+        Assert.Null(read);
+        Assert.Null(absent);
+        Assert.Equal(why, refusal);
+        Assert.DoesNotContain("secret", refusal, StringComparison.Ordinal);
+        Assert.DoesNotContain("C:/x", refusal, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void TheRequiredReadStillRefusesBothAbsencesWithItsEarlierText()
+    {
+        Assert.Equal("Customize+ profile: Customize+ is not loaded",
+            HumanCatalogueProfileReader.Read(new FakeProfileReads { Version = null }, 0, ProfileSample.Skeleton, ProfileSample.Summary).Refusal);
+        var notFound = new FakeProfileReads { Answer = new HumanCatalogueProfileAnswer(HumanActorCustomizePlusStage.ProfileNotFound, null, null, null) };
+        Assert.Equal("Customize+ profile: no normal profile is active on the character (temporary profiles, the editor and the global default profile cannot be read)",
+            HumanCatalogueProfileReader.Read(notFound, 0, ProfileSample.Skeleton, ProfileSample.Summary).Refusal);
+        HumanCatalogueProfileReader.Read(new FakeProfileReads { Version = null }, 0, static () => null, () => ProfileSample.Skeleton, ProfileSample.Summary,
+            current: false, out var absent);
+        Assert.Null(absent);
+    }
+
+    // ---------- Candidate S r1: the check immediately before the bone names ----------
+
+    private static readonly AppearancePlayer Captured = new(0, 0x1000, 0x10000001);
+
+    /// <summary>
+    /// One profile read as the capture's run makes it: required (<c>with-customize+</c>) or the Save button's automatic read,
+    /// with the gate the run builds from its unloading flag and a fake player table; the bone names count their reads.
+    /// </summary>
+    private static (HumanCatalogueProfileRead? Read, string? Refusal, string? Absent, int BoneReads) Gated(bool current, FakeTable table,
+        FakeProfileReads reads, Func<bool>? unloading = null)
+    {
+        var boneReads = 0;
+        var (read, refusal) = HumanCatalogueProfileReader.Read(reads, Captured.ObjectIndex,
+            HumanCatalogueProfileReader.SkeletonGate(unloading ?? (static () => false), table, Captured), () =>
+            {
+                boneReads++;
+                return ProfileSample.Skeleton;
+            }, ProfileSample.Summary, current, out var absent);
+        return (read, refusal, absent, boneReads);
+    }
+
+    [Theory]
+    [InlineData(false, "removed")]
+    [InlineData(false, "replaced at its entry")]
+    [InlineData(false, "another local player")]
+    [InlineData(false, "unloading")]
+    [InlineData(true, "removed")]
+    [InlineData(true, "replaced at its entry")]
+    [InlineData(true, "another local player")]
+    [InlineData(true, "unloading")]
+    public void AStalePlayerOrAnUnloadingRunRefusesBeforeTheBoneNamesAreRead(bool current, string change)
+    {
+        // The player starts valid and the run is not unloading; the change happens during the active-profile read,
+        // after every earlier check and before the bone names would be read.
+        var table = new FakeTable(Captured);
+        var unloading = false;
+        var transitioned = false;
+        var reads = new FakeProfileReads
+        {
+            DuringActive = () =>
+            {
+                Assert.True(table.IsStill(Captured));
+                switch (change)
+                {
+                    case "removed": table.Local = null; table.AtIndex = null; break;
+                    case "replaced at its entry": table.AtIndex = Captured with { Address = 0x2000, GameObjectId = 0x10000002 }; break;
+                    case "another local player": table.Local = Captured with { Address = 0x2000, GameObjectId = 0x10000002 }; break;
+                    case "unloading": unloading = true; break;
+                }
+                transitioned = true;
+            },
+        };
+
+        var (read, refusal, absent, boneReads) = Gated(current, table, reads, () => unloading);
+
+        Assert.True(transitioned);
+        Assert.Null(read);
+        Assert.Null(absent);
+        Assert.Equal(0, boneReads);
+        Assert.Equal(change == "unloading"
+            ? "Customize+ profile: the plugin is unloading; the bone names were not read"
+            : "Customize+ profile: the player changed during the read; the bone names were not read", refusal);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TheSamePlayerAtItsEntryPassesTheGateAndTheBoneNamesAreReadOnce(bool current)
+    {
+        var table = new FakeTable(Captured);
+
+        var (read, refusal, absent, boneReads) = Gated(current, table, new FakeProfileReads());
+
+        Assert.Null(refusal);
+        Assert.Null(absent);
+        Assert.NotNull(read);
+        Assert.Equal(1, boneReads);
+        Assert.Equal(1, table.Checks);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AConfirmedAbsenceOrAnEarlierRefusalNeverReachesTheGate(bool current)
+    {
+        var table = new FakeTable(Captured);
+        var boneReads = 0;
+
+        HumanCatalogueProfileReader.Read(new FakeProfileReads { Version = null }, 0,
+            HumanCatalogueProfileReader.SkeletonGate(static () => false, table, Captured), () =>
+            {
+                boneReads++;
+                return ProfileSample.Skeleton;
+            }, ProfileSample.Summary, current, out _);
+
+        Assert.Equal(0, table.Checks);
+        Assert.Equal(0, boneReads);
+    }
+
+    [Fact]
+    public void AGateThatThrowsRefusesWithItsTypeOnlyAndTheBoneNamesAreNotRead()
+    {
+        var boneReads = 0;
+        var (read, refusal) = HumanCatalogueProfileReader.Read(new FakeProfileReads(), 0, () => throw new InvalidOperationException("a path C:/x"), () =>
+        {
+            boneReads++;
+            return ProfileSample.Skeleton;
+        }, ProfileSample.Summary, current: true, out var absent);
+
+        Assert.Null(read);
+        Assert.Null(absent);
+        Assert.Equal(0, boneReads);
+        Assert.Equal("Customize+ profile: the player could not be checked before the bone names were read (InvalidOperationException)", refusal);
+    }
+
+    /// <summary>
+    /// A synthetic object table: the local player and the object at the captured index, compared as the plugin's locator does
+    /// (the same address, index and game object id as the local player, and the same object at its entry).
+    /// </summary>
+    private sealed class FakeTable(AppearancePlayer player) : IAppearancePlayerLocator
+    {
+        public AppearancePlayer? Local { get; set; } = player;
+
+        public AppearancePlayer? AtIndex { get; set; } = player;
+
+        public int Checks { get; private set; }
+
+        public AppearancePlayer? LocalPlayer() => Local;
+
+        public bool IsStill(AppearancePlayer candidate)
+        {
+            Checks++;
+            return Local == candidate && AtIndex is { } entry && entry.Address == candidate.Address && entry.GameObjectId == candidate.GameObjectId;
+        }
+    }
+
     [Fact]
     public void BoneNamesThatCannotBeReadOrDoNotMatchTheSummaryAreRefused()
     {
@@ -450,4 +715,3 @@ internal sealed class FakeProfileReads : IHumanCatalogueProfileReads
         return Fingerprint;
     }
 }
-#endif

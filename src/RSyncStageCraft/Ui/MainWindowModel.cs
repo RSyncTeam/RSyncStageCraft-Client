@@ -3,6 +3,7 @@ using RSyncStageCraft.Core.Dependencies;
 using RSyncStageCraft.Core.Furniture;
 using RSyncStageCraft.Core.Protocol;
 using RSyncStageCraft.Core.Receiver;
+using RSyncStageCraft.Core.Actors.Humans;
 
 namespace RSyncStageCraft.Ui;
 
@@ -22,11 +23,14 @@ internal enum MainTab
 /// <list type="bullet">
 /// <item>Dalamud "Open" shows the last tab and "Settings" shows Settings.
 /// The last tab is held for the session only and never saved.</item>
-/// <item>Every tab change clears the gizmo selection, which ends any drag.
-/// A Scene here row first switches to the
-/// object's tab, then selects the object.</item>
-/// <item>The gizmo overlay is drawn only on Furniture &amp; lights and Actors,
-/// while the main window is open.</item>
+/// <item>Every tab change clears the selection, which ends any drag and
+/// closes Object controls, except a change made for a pending "Open in its
+/// tab" request with an object: that selects the requested object directly,
+/// so the gizmo controllers never see a clear (OC, design r2, 3.3a).</item>
+/// <item>Closing the main window keeps the selection: Object controls stays
+/// open on its target (OC-1). A pending request is dropped.</item>
+/// <item>The gizmo overlays follow Object controls, not the main window
+/// (<see cref="GizmoVisibility"/>).</item>
 /// </list>
 /// </summary>
 internal sealed class MainWindowNavigation
@@ -35,7 +39,7 @@ internal sealed class MainWindowNavigation
     private MainTab? requestedTab;
     private RscObjectId? requestedObject;
 
-    /// <param name="select">The gizmo selection (<c>FurnitureGizmoController.Select</c>).</param>
+    /// <param name="select">The selection coordinator's <c>Select</c> (<see cref="SelectionCoordinator"/>).</param>
     internal MainWindowNavigation(Action<RscObjectId?> select)
     {
         ArgumentNullException.ThrowIfNull(select);
@@ -58,7 +62,7 @@ internal sealed class MainWindowNavigation
         requestedObject = null;
     }
 
-    /// <summary>A Scene here row: switch to the object's tab, then select it.</summary>
+    /// <summary>"Open in its tab" (Scene here or Object controls): switch to the object's tab, then select it.</summary>
     internal void RequestSelect(MainTab tab, RscObjectId objectId)
     {
         requestedTab = tab;
@@ -67,40 +71,52 @@ internal sealed class MainWindowNavigation
 
     /// <summary>
     /// Reports the tab the tab bar drew as active this frame. A change clears
-    /// the selection; then a pending Scene here selection for that tab is
+    /// the selection, unless a select request with an object is pending for
+    /// the tab entered: then the requested object is selected directly,
+    /// without the clear before it. A pending request for that tab is
     /// applied. Returns true when the shown tab changed.
     /// </summary>
     internal bool ObserveActive(MainTab active)
     {
         var changed = active != Current;
+        var requested = requestedTab == active ? requestedObject : null;
         if (changed)
         {
             Current = active;
-            select(null);
+            if (requested is null)
+                select(null);
         }
         if (requestedTab == active)
         {
             requestedTab = null;
-            if (requestedObject is { } chosen)
-            {
-                requestedObject = null;
+            requestedObject = null;
+            if (requested is { } chosen)
                 select(chosen);
-            }
         }
         return changed;
     }
 
-    /// <summary>Closing the main window does what closing the Furniture or Actors window did: it clears the selection.</summary>
+    /// <summary>
+    /// Closing the main window drops a pending "Open in its tab" request and
+    /// keeps the selection (OC-1): Object controls, its editor and the gizmo
+    /// stay on the selected object.
+    /// </summary>
     internal void Closed()
     {
         requestedTab = null;
         requestedObject = null;
-        select(null);
     }
+}
 
-    /// <summary>The gizmo is drawn only on Furniture &amp; lights and Actors, while the window is open.</summary>
-    internal bool GizmoVisible(bool windowOpen) =>
-        windowOpen && Current is MainTab.FurnitureAndLights or MainTab.Actors;
+/// <summary>
+/// OC-1 (design r2, 3.3a): the selected object's gizmo is shown while Object
+/// controls is open on it, whatever the main window's state and tab. The
+/// overlays keep their own checks (Show gizmo, editable, a human visible, the
+/// camera, saving).
+/// </summary>
+internal static class GizmoVisibility
+{
+    internal static bool Shown(bool objectControlsOpen) => objectControlsOpen;
 }
 
 /// <summary>The one action a banner offers.</summary>
@@ -236,6 +252,16 @@ internal static class SceneOwnership
         return $"{label} (only {label} can change it)";
     }
 
+    /// <summary>I1: a shared human, by its owner's id (S2: no name annotation for humans).</summary>
+    internal static string ForHuman(HumanActorState human, RscUserId? self)
+    {
+        ArgumentNullException.ThrowIfNull(human);
+        if (HumanActorsHere.IsEditableBy(human, self))
+            return "Yours";
+        var label = HumanActorsHere.OwnerLabel(human);
+        return $"{label} (only {label} can change it)";
+    }
+
     internal static string ForShared(RscUserId creator, RscUserId? self) =>
         self is not { } me || !me.IsValid
             ? "Shared"
@@ -258,6 +284,18 @@ internal static class SceneHere
     internal const string FurnitureKind = "Furniture";
     internal const string LightKind = "Light";
     internal const string ActorKind = "Actor";
+    internal const string HumanKind = "Human actor";
+
+    /// <summary>I1: the scene's shared humans (already the current scene's, in object order), after the other rows.</summary>
+    internal static IReadOnlyList<SceneHereRow> HumanRows(
+        IReadOnlyList<HumanActorState> humans,
+        RscUserId? self,
+        Func<string, string> lookName) =>
+        humans
+            .OrderBy(human => human.ObjectId.Value)
+            .Select(human => new SceneHereRow(human.ObjectId, lookName(human.AppearanceBundleId), HumanKind,
+                SceneOwnership.ForHuman(human, self), MainTab.Actors))
+            .ToArray();
 
     /// <summary>Furniture, then lights, then actors, each in object order.</summary>
     internal static IReadOnlyList<SceneHereRow> Rows(
@@ -287,7 +325,34 @@ internal static class SceneHere
     internal static string Counts(IReadOnlyList<SceneHereRow> rows, int maximumActors) =>
         $"Furniture {rows.Count(row => row.Kind == FurnitureKind)} · " +
         $"Lights {rows.Count(row => row.Kind == LightKind)} · " +
-        $"Actors {rows.Count(row => row.Kind == ActorKind)} of {maximumActors}";
+        $"Actors {rows.Count(row => IsActor(row.Kind))} of {maximumActors}";
+
+    // Humans count towards the actor maximum.
+    private static bool IsActor(string kind) => kind is ActorKind or HumanKind;
+
+    /// <summary>
+    /// OC (design r2, section 4): Scene here's two lists from its rows, by
+    /// <see cref="SceneHereRow.Tab"/>: Actors (humans first, then
+    /// non-humans, each in the rows' order) and Furnishings &amp; lights.
+    /// </summary>
+    internal static (IReadOnlyList<SceneHereRow> Actors, IReadOnlyList<SceneHereRow> Furnishings) Split(IReadOnlyList<SceneHereRow> rows) =>
+        (rows.Where(row => row.Tab == MainTab.Actors).OrderBy(row => row.Kind == HumanKind ? 0 : 1).ToArray(),
+            rows.Where(row => row.Tab != MainTab.Actors).ToArray());
+
+    /// <summary>OC: the count above Scene here's Actors list, "Actors n of max" (humans included).</summary>
+    internal static string ActorCounts(IReadOnlyList<SceneHereRow> rows, int maximumActors) =>
+        $"Actors {rows.Count(row => IsActor(row.Kind))} of {maximumActors}";
+
+    /// <summary>OC: the count above Scene here's Furnishings &amp; lights list, "Furniture n · Lights n".</summary>
+    internal static string FurnishingCounts(IReadOnlyList<SceneHereRow> rows) =>
+        $"Furniture {rows.Count(row => row.Kind == FurnitureKind)} · Lights {rows.Count(row => row.Kind == LightKind)}";
+
+    /// <summary>
+    /// TP (design r2, section 4): a row's Kind column, with a human's compact
+    /// stage text appended while it is not visible ("Human actor · queued (place) 1/2").
+    /// </summary>
+    internal static string KindText(SceneHereRow row, string? stage) =>
+        row.Kind == HumanKind && stage is not null ? $"{row.Kind} · {stage}" : row.Kind;
 
     /// <summary>Retry is offered when any furniture, light or actor report has failed.</summary>
     internal static bool OffersRetry(IReadOnlyList<FurnitureUnsupportedReport> reports) =>
@@ -384,9 +449,9 @@ internal static class PluginLines
             return $"{name} is a version RSC cannot use. Update {name}, then press Refresh plugin status.{Effects(name)}";
         return name switch
         {
-            Penumbra => "Penumbra is not available. Capturing your current character is disabled; " +
-                        "saved Glamourer designs can still be captured. Install or enable Penumbra, then press Refresh plugin status.",
-            Glamourer => "Glamourer is not available. Capturing appearances and Make a copy are disabled. " +
+            Penumbra => "Penumbra is not available. Capturing your current character is disabled. " +
+                        "Install or enable Penumbra, then press Refresh plugin status.",
+            Glamourer => "Glamourer is not available. Capturing appearances is disabled. " +
                          "Install or enable Glamourer, then press Refresh plugin status.",
             _ => $"{name} is not available. Install or enable {name}, then press Refresh plugin status.",
         };
@@ -398,73 +463,21 @@ internal static class PluginLines
     /// <summary>What a missing plugin disables (no plugin is needed to connect, place or draw).</summary>
     private static string Effects(string name) => name switch
     {
-        Penumbra => " Capturing your current character is disabled; saved Glamourer designs can still be captured.",
-        Glamourer => " Capturing appearances and Make a copy are disabled.",
+        Penumbra => " Capturing your current character is disabled.",
+        Glamourer => " Capturing appearances is disabled.",
         _ => string.Empty,
     };
 }
 
 /// <summary>
-/// Which Appearances actions the plugins allow.
-/// Penumbra is needed only to capture the current character; Glamourer for
-/// every capture (current character and saved designs) and for Make a copy.
-/// A button is disabled while its plugin is unavailable; the capture reader
-/// and the copier still refuse on their own if a plugin goes away between
-/// the frame that showed the button and the click (the existing backstops).
-/// </summary>
-internal sealed record AppearanceGate(bool PenumbraReady, bool GlamourerReady, IReadOnlyList<string> MissingLines)
-{
-    /// <summary>"Capture my current character".</summary>
-    internal bool CanCaptureCurrent => PenumbraReady && GlamourerReady;
-
-    /// <summary>"Load saved Glamourer designs" and "Capture design (state only)".</summary>
-    internal bool CanUseSavedDesigns => GlamourerReady;
-
-    /// <summary>"Make a copy" and "Create the copy".</summary>
-    internal bool CanCopy => GlamourerReady;
-
-    /// <summary>From the last plugin status observation. A plugin with no health entry counts as unavailable.</summary>
-    internal static AppearanceGate From(IReadOnlyList<DependencyHealth> dependencies)
-    {
-        ArgumentNullException.ThrowIfNull(dependencies);
-        var penumbra = dependencies.FirstOrDefault(health => health.Name == PluginLines.Penumbra);
-        var glamourer = dependencies.FirstOrDefault(health => health.Name == PluginLines.Glamourer);
-        var missing = new List<string>(2);
-        foreach (var (name, health) in new[] { (PluginLines.Penumbra, penumbra), (PluginLines.Glamourer, glamourer) })
-        {
-            if (health.Name is null)
-                missing.Add(PluginLines.Line(new DependencyHealth(name, false, false)));
-            else if (!PluginLines.Ready(health))
-                missing.Add(PluginLines.Line(health));
-        }
-        return new(penumbra.Name is not null && PluginLines.Ready(penumbra),
-            glamourer.Name is not null && PluginLines.Ready(glamourer),
-            missing);
-    }
-}
-
-/// <summary>
 /// The catch-all text for a failed appearance operation.
-/// Neither text promises that nothing changed: an upload, rename or copy may
-/// have taken effect. A copy's result is in Glamourer, not in the list.
+/// It does not promise that nothing changed: an upload or rename may have
+/// taken effect.
 /// </summary>
 internal static class AppearanceOperationText
 {
     internal const string FailedText =
         "Something went wrong (details in the log). Refresh the list to see the current state, then try again.";
-
-    internal const string CopyFailedText =
-        "Something went wrong (details in the log). Check Glamourer for the copy before trying again.";
-
-    internal static string Failed(bool copy) => copy ? CopyFailedText : FailedText;
-
-    /// <summary>
-    /// When closing the window discards an
-    /// un-uploaded capture, the message that capture set (its review or
-    /// refusal text) is cleared. Any other message, set after it, stays.
-    /// </summary>
-    internal static string? AfterCloseDiscard(string? message, string? captureMessage) =>
-        captureMessage is not null && ReferenceEquals(message, captureMessage) ? null : message;
 }
 
 /// <summary>Settings → About.</summary>

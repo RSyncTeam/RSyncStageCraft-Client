@@ -1,21 +1,25 @@
-#if RSC_DEVELOPMENT
 using System.Diagnostics;
 using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.ClientState.Objects.Enums;
-using Dalamud.Game.Command;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using RSyncStageCraft.Adapters;
 using RSyncStageCraft.Core.Actors;
 using RSyncStageCraft.Core.Actors.Humans;
 using RSyncStageCraft.Core.Appearance;
+using RSyncStageCraft.Core.Diagnostics;
+using RSyncStageCraft.Core.Storage;
+using RSyncStageCraft.Ui;
 
 namespace RSyncStageCraft;
 
 /// <summary>
-/// HV-5 M1 only: the local human catalogue's capture and listing. It exists
-/// only in a Debug build (RSC_DEVELOPMENT) loaded as a dev plugin, and its
-/// only trigger is one command typed in the Dalamud log window's console.
+/// The human looks' composition root: the local catalogue's capture and
+/// listing, and the shared human run (HV-6), which is also the shared human
+/// host. Its only trigger is the Appearances tab, through
+/// <see cref="RequestStep"/>; there is no console command. (A Debug build
+/// loaded as a dev plugin also composes the weapon visibility probe, which
+/// has its own console command; see <c>WeaponProbeRun</c>.)
 /// <list type="bullet">
 /// <item><c>capture &lt;label&gt;</c>: reads the owner's own character, read
 /// only (capture reads C1 to C7 and C9), stores its files and one immutable
@@ -25,68 +29,109 @@ namespace RSyncStageCraft;
 /// C8, the normal Customize+ profile active on the owner's character (owner
 /// decision D2), read only (<see cref="HumanCatalogueProfileReader"/>), and
 /// stored in a new entry of format <c>hv5-local-2</c>.</item>
+/// <item>Candidate S: <c>capture &lt;label&gt; current-customize+</c>, the
+/// Save button's step: the same reads, with the active normal profile stored
+/// when there is one, and none only when its absence is confirmed
+/// (<see cref="HumanCatalogueProfileMode.Current"/>); any other profile
+/// failure refuses the capture.</item>
+/// <item>Candidate S: <c>rename &lt;label&gt; =&gt; &lt;new label&gt;</c> and
+/// <c>delete-look &lt;short id&gt; &lt;label&gt;</c>, local only
+/// (<see cref="HumanCatalogueStore.RenameAsync"/>,
+/// <see cref="HumanCatalogueStore.DeleteAsync"/>); then the list again.</item>
+/// <item>Candidate S: <c>redraw-self</c>, Redraw my character: one Penumbra
+/// redraw of the player's own object (<see cref="HumanPlayerRedraw"/>), with
+/// no capture after it and no retry.</item>
 /// <item><c>list</c>: the catalogue's entries, by label and short id, with
 /// counts, completeness and versions; no path.</item>
-/// <item>HV-5 M2: <c>spawn &lt;label&gt;</c>, <c>spawn-test-scale &lt;label&gt;</c>, <c>remove</c> and
-/// <c>status</c>, run by <see cref="HumanCatalogueSpawnRun"/>: one actor from
-/// one entry, which is read and never modified.</item>
-/// <item>HV-6: <c>share</c>, <c>unshare</c>, <c>place-shared</c>,
-/// <c>move-shared</c>, <c>remove-shared</c> and <c>shared-status</c>, run by
-/// <see cref="HumanSharedActorRun"/>, which is also the shared human host.
-/// They are routed before HV-5's scene rule: HV-6 needs the server session
-/// that HV-5 refuses, and keeps its own GPose, cutscene, loading-screen and
-/// other-actor checks.</item>
+/// <item>HV-6: the shared steps, run by <see cref="HumanSharedActorRun"/>.
+/// They are routed before the capture's checks: HV-6 keeps its own GPose,
+/// cutscene, loading-screen and actor-limit checks.</item>
 /// </list>
 /// Capture writes nothing to the game; nothing is uploaded, exported or
-/// synchronized. The reads run on the framework thread, one framework call
-/// each; hashing and copying run off it. At load the retention journal is
-/// read, with the same-process marker: either, for this game process, refuses
-/// spawn and capture until the game restarts; a journal of an earlier process
-/// is cleared. Unload, the capture's step included, stays within one 5-second
-/// bound.
+/// synchronized by it. The reads run on the framework thread, one framework
+/// call each; hashing and copying run off it. Each storage session's
+/// retention journal is read when the session is composed, with the
+/// same-process marker: either, for this game process, refuses capture and
+/// shared drawing in that session (<see cref="StorageSession.JournalRefusal"/>).
+/// Unload, the capture's step included, stays within one 5-second bound.
+/// <para>Live data root (design r6, section 4): the run is composed at every
+/// load and kept for the whole load. It works in the current storage
+/// session: a capture, rename, delete or list is one top-level storage
+/// operation, which waits while a switch holds the latch, and uses the
+/// session current once it is let through. With no session (storage
+/// unavailable) it refuses and Settings offers "choose a data root".</para>
 /// </summary>
 internal sealed class HumanCatalogueRun
 {
-    /// <summary>Not a game command; registered only here, with no help listing.</summary>
-    internal const string Command = "/rschv5";
-
     internal const string LogPrefix = "RSC HV-5 ";
 
-    internal const string CatalogueFolder = "hv5-catalogue";
+    // S1: the default location's folder; the location in use is chosen at load (StorageLocationRun) and passed in.
+    internal const string CatalogueFolder = Core.Storage.StorageLayout.DefaultCatalogueFolder;
 
     private static readonly TimeSpan UnloadWait = TimeSpan.FromSeconds(5);
 
     private static readonly string[] PluginNames = ["Penumbra", "Glamourer", "CustomizePlus"];
 
     private readonly IDalamudPluginInterface pluginInterface;
-    private readonly ICommandManager commands;
     private readonly IFramework framework;
     private readonly IClientState clientState;
     private readonly ICondition condition;
     private readonly IObjectTable objects;
-    private readonly Func<bool> serverSessionPossible;
     private readonly Action<string> log;
-    private readonly string catalogueRoot;
+    private readonly StorageSessionSource sessions;
+    private readonly StorageOperations operations;
     private readonly DalamudAppearanceIpc appearance;
     private readonly DalamudAppearancePlayerLocator locator;
     private readonly HumanActorPenumbraIpc penumbra;
     private readonly HumanActorGlamourerIpc glamourer;
     private readonly HumanActorCustomizePlusIpc customizePlus;
-    private readonly Func<int> otherRscActors;
-    private readonly HumanCatalogueSpawnRun spawn;
+    // Candidate S: Redraw my character only.
+    private readonly PlayerRedrawIpc redraw;
+    // BC7 brief r4: the one texture conversion call, used only by a save with the option.
+    private readonly PenumbraTextureConverter textureConverter;
+    // BC7: the running BC7 save's own cancellation (the Save popup's Cancel), and its progress for the popup.
+    private CancellationTokenSource? bc7Cancel;
+    private Bc7ProgressState? bc7Progress;
+    // Coexistence (HV-6 only): the creature host's current places, counted as that host admits against them (owned plus unresolved).
+    private readonly Func<int> creaturePlaces;
     private readonly HumanSharedActorRun? shared;
-    private readonly string? journalRefusal;
-    private readonly bool commandAdded;
+#if RSC_DEVELOPMENT
+    // The weapon visibility probe (probe plan r2): Debug only, composed only for a dev plugin.
+    private readonly WeaponProbeRun? probe;
+    // Its gate with the catalogue's capture, rename and delete (probe brief r2): null when the probe is not composed.
+    private readonly WeaponProbeAdmission? admission;
+#endif
     private readonly object gate = new();
     private readonly CancellationTokenSource stopping = new();
     private string? pending;
+    // T-1: the UI's save ticket for the pending step (0 when it is not a save the UI started).
+    private long pendingTicket;
+    // Live data root (review of 05f9fe1): the pending step is the UI's automatic list after Scan/Refresh or a data root
+    // change; its refusals are neither logged nor reported (it is asked again later), and its run is followed.
+    private bool pendingQuiet;
+    private Task? quietList;
+    private int listsDone;
+    private readonly RepeatedLogLimit quietListLog = new();
     private Task? running;
-    private HumanCatalogueStore? store;
     private volatile bool shutDown;
+
+    internal AppearanceDebugState Debug { get; } = new();
+
+    /// <summary>
+    /// T-1: the saved looks' folder on this PC, for Settings, Storage (shown
+    /// only; nothing is read here). Live data root: the current session's;
+    /// null while storage is unavailable.
+    /// </summary>
+    internal string? CatalogueRoot => sessions.Current?.CatalogueRoot;
+
+    /// <summary>Why saved looks and stored files cannot be used while no storage session is current.</summary>
+    internal const string StorageUnavailable = "saved looks and downloads are unavailable; choose a data root in Settings, Storage";
+
+    /// <summary>Live data root: the current session's refusal of spawn and capture, or why there is no session.</summary>
+    private string? CurrentRefusal() => sessions.Current is { } session ? session.JournalRefusal : StorageUnavailable;
 
     internal HumanCatalogueRun(
         IDalamudPluginInterface pluginInterface,
-        ICommandManager commands,
         IFramework framework,
         IClientState clientState,
         ICondition condition,
@@ -94,37 +139,33 @@ internal sealed class HumanCatalogueRun
         IDataManager data,
         IPlayerState playerState,
         string configDirectory,
-        Func<int> otherRscActors,
-        Func<bool> serverSessionPossible,
+        StorageSessionSource sessions,
+        StorageOperations operations,
+        Func<int> creaturePlaces,
         Action<string> log,
-        HumanSharedServices? sharedServices = null)
+        HumanSharedServices? sharedServices = null
+#if RSC_DEVELOPMENT
+        , ICommandManager? weaponProbeCommands = null
+#endif
+        )
     {
         this.pluginInterface = pluginInterface ?? throw new ArgumentNullException(nameof(pluginInterface));
-        this.commands = commands ?? throw new ArgumentNullException(nameof(commands));
         this.framework = framework ?? throw new ArgumentNullException(nameof(framework));
         this.clientState = clientState ?? throw new ArgumentNullException(nameof(clientState));
         this.condition = condition ?? throw new ArgumentNullException(nameof(condition));
         this.objects = objects ?? throw new ArgumentNullException(nameof(objects));
-        this.serverSessionPossible = serverSessionPossible ?? throw new ArgumentNullException(nameof(serverSessionPossible));
-        this.otherRscActors = otherRscActors ?? throw new ArgumentNullException(nameof(otherRscActors));
-        this.log = log ?? throw new ArgumentNullException(nameof(log));
+        this.creaturePlaces = creaturePlaces ?? throw new ArgumentNullException(nameof(creaturePlaces));
+        ArgumentNullException.ThrowIfNull(log);
+        // C2: every line is still recorded for the diagnostics view, and routine lines stay routine on the way to the game log.
+        this.log = RscLog.Wrap(log, line => Debug.Record(line));
         ArgumentException.ThrowIfNullOrWhiteSpace(configDirectory);
-        catalogueRoot = Path.Combine(configDirectory, CatalogueFolder);
+        // Live data root: the saved looks' folder, store and refusal are the current session's; the shared humans' journal stays in
+        // the settings folder. A session's data-root journal (retained.json) and the same-process marker are read when the session
+        // is composed (StorageSessionRefusals.Probe), by the rules this constructor applied before.
+        this.sessions = sessions ?? throw new ArgumentNullException(nameof(sessions));
+        this.operations = operations ?? throw new ArgumentNullException(nameof(operations));
         var process = CurrentProcess();
-        // Amendment 1 §3: holds kept by an earlier load of this game process refuse spawn and capture until the game restarts.
-        // Item 7: the same-process marker refuses on its own, so a reload is refused even when both journal writes failed.
-        var marked = HumanCatalogueRetentionMarker.IsSet(process, out var markedCount);
-        journalRefusal = HumanCatalogueJournal.AtLoad(catalogueRoot, process, out var listed) switch
-        {
-            HumanCatalogueJournalState.SameProcess =>
-                $"an earlier load of this game process kept {listed} stored file(s) held after an unconfirmed cleanup; spawn and capture are refused until the game restarts",
-            HumanCatalogueJournalState.Unreadable =>
-                "the retention journal could not be read or cleared; spawn and capture are refused (remove it by hand only after the game has restarted)",
-            _ when marked =>
-                $"an earlier load of this game process recorded {markedCount} stored file(s) held after an unconfirmed cleanup (same-process marker); " +
-                "spawn and capture are refused until the game restarts",
-            _ => null,
-        };
+        var journalRefusal = CurrentRefusal();
         appearance = new DalamudAppearanceIpc(pluginInterface);
         locator = new DalamudAppearancePlayerLocator(objects);
         penumbra = new HumanActorPenumbraIpc(pluginInterface);
@@ -132,74 +173,151 @@ internal sealed class HumanCatalogueRun
         glamourer = new HumanActorGlamourerIpc(pluginInterface, () => 0);
         // HV-5 M3: the capture's Customize+ reads only (the gate, the active profile and its content, the fingerprint); the generation is unused here.
         customizePlus = new HumanActorCustomizePlusIpc(pluginInterface, () => 0);
-        spawn = new HumanCatalogueSpawnRun(pluginInterface, framework, data, playerState, SpawnSceneExit, Store, CurrentVersions, catalogueRoot,
-            process, log);
+        redraw = new PlayerRedrawIpc(pluginInterface);
+        textureConverter = new PenumbraTextureConverter(pluginInterface, framework);
         if (sharedServices is not null)
         {
             // HV-6's holds keep their own journal beside the catalogue; one kept by an earlier load of this process refuses HV-6's drawing too.
             var sharedRoot = Path.Combine(configDirectory, HumanSharedActorRun.HoldFolder);
-            var sharedRefusal = HumanCatalogueJournal.AtLoad(sharedRoot, process, out var sharedListed) switch
+            var sharedRefusal = HumanCatalogueJournal.AtLoad(sharedRoot, process, StorageNative.JournalCleanup, out var sharedListed) switch
             {
+                HumanCatalogueJournalState.Foreign =>
+                    "shared files may still be held by another game process; shared humans are not drawn (" + StorageStartupResolver.ForeignJournalNote + ")",
                 HumanCatalogueJournalState.SameProcess =>
                     $"an earlier load of this game process kept {sharedListed} shared file(s) held after an unconfirmed cleanup; shared humans are not drawn until the game restarts",
                 HumanCatalogueJournalState.Unreadable => "the shared humans' retention journal could not be read or cleared; shared humans are not drawn",
                 _ => null,
             };
             shared = new HumanSharedActorRun(pluginInterface, framework, data, playerState, SharedSceneExit, Store, CurrentVersions, sharedRoot, process,
-                sharedServices, log, sharedRefusal ?? journalRefusal);
+                sharedServices, this.log, () => sharedRefusal ?? CurrentRefusal(), creaturePlaces);
         }
-        commandAdded = commands.AddHandler(Command, new CommandInfo(OnCommand)
+#if RSC_DEVELOPMENT
+        // The probe's holds and journal are in its own folder in the settings folder; the load refusal above refuses it too
+        // (Debug only: the refusal current when the probe is composed; a data root change is refused while the probe holds files).
+        if (weaponProbeCommands is not null)
         {
-            HelpMessage = "HV-5 step, from the Dalamud log window's console only.",
-            ShowInHelp = false,
-        });
-        log(commandAdded
-            ? $"RSC HV-5 runner loaded. Steps, typed only in the Dalamud log window's console: {Command} capture <label>, " +
-                $"{Command} capture <label> with-customize+, {Command} list, " +
-                $"{Command} spawn <label>, {Command} spawn-test-scale <label>, {Command} remove, {Command} status." +
-                (shared is null ? string.Empty
-                    : $" HV-6: {Command} share <label>, {Command} unshare <label>, {Command} place-shared <label> (each with an optional with-customize+), " +
-                      $"{Command} move-shared, {Command} remove-shared, {Command} shared-status.")
-            : "RSC HV-5 runner loaded without its command; no step can run.");
+            admission = new WeaponProbeAdmission();
+            probe = new WeaponProbeRun(pluginInterface, weaponProbeCommands, framework, data, playerState, Store, CurrentVersions,
+                GameStateExit, sharedServices, () => shared?.Busy == true, creaturePlaces, configDirectory, process, journalRefusal, admission, this.log);
+        }
+#endif
+        log.Routine("RSC HV-5 runner loaded: human looks are available in Appearances." +
+            (shared is null ? " Shared humans are unavailable." : string.Empty));
         if (journalRefusal is not null)
             log("RSC HV-5: " + journalRefusal + ".");
-        // Last: the spawn runners' plugin-list subscriptions, so a constructor that throws leaves none behind.
-        spawn.Subscribe();
+        // A switch's new session's refusal is logged when it becomes current.
+        sessions.Changed += session =>
+        {
+            if (!shutDown && session.JournalRefusal is { } refusal)
+                log("RSC HV-5: " + refusal + ".");
+        };
+#if RSC_DEVELOPMENT
+        try
+        {
+            // Before the last step: the probe's command and plugin-list subscription (all or nothing), undone if anything after throws.
+            probe?.Start();
+            // Last: the shared run's plugin-list subscription, so a constructor that throws leaves none behind.
+            shared?.Subscribe();
+        }
+        catch
+        {
+            probe?.AbandonStartup();
+            throw;
+        }
+#else
+        // Last: the shared run's plugin-list subscription, so a constructor that throws leaves none behind.
         shared?.Subscribe();
+#endif
     }
 
-    /// <summary>HV-5's and HV-6's actors (each at most 1); read by the T3-1 and HV-1 to HV-4 runners' scene checks.</summary>
-    internal int LiveCount => spawn.LiveCount + (shared?.LiveCount ?? 0);
+#if RSC_DEVELOPMENT
+    /// <summary>
+    /// The connection could not finish composing after this run was built:
+    /// the probe's command and subscription are undone (the probe draws
+    /// nothing before its first command).
+    /// </summary>
+    internal void AbandonWeaponProbe() => probe?.AbandonStartup();
+
+    /// <summary>A capture, rename or delete of a saved look: the steps that share the local saved-look gate with the probe.</summary>
+    private static bool IsLocalLookWork(string step) =>
+        HumanCatalogueCaptureCommand.TryParse(step, out _, out HumanCatalogueProfileMode _, out _) ||
+        HumanCatalogueManageCommand.TryParseRename(step, out _, out _) || HumanCatalogueManageCommand.TryParseDelete(step, out _, out _);
+#endif
+
+    /// <summary>Live data root (design r6, section 5): true while the Debug weapon probe holds saved-look files (a switch is then refused).</summary>
+    internal bool ProbeHolding
+    {
+        get
+        {
+#if RSC_DEVELOPMENT
+            return probe?.Busy == true;
+#else
+            return false;
+#endif
+        }
+    }
 
     /// <summary>HV-6's shared human host, ticked by the connection with the desired shared humans; null when HV-6 is not composed.</summary>
     internal IHumanActorHostPort? SharedHost => shared;
 
-    /// <summary>Game thread, every framework update: the pending step, if any, then the spawn's draw steps.</summary>
+    /// <summary>I1: the same HV-6 run, for the Actors tab's senders and its status snapshot; null when HV-6 is not composed.</summary>
+    internal HumanSharedActorRun? Shared => shared;
+
+    /// <summary>Game thread, every framework update: the pending step, if any, then the status when the UI asked for it.</summary>
     internal void Tick()
     {
         if (shutDown)
             return;
         string? step;
         bool stepRunning;
+        long ticket;
+        bool quiet;
         lock (gate)
         {
             step = pending;
             pending = null;
+            ticket = pendingTicket;
+            pendingTicket = 0;
+            quiet = pendingQuiet;
+            pendingQuiet = false;
             stepRunning = running is { IsCompleted: false };
         }
         if (step is not null)
-            Run(step, stepRunning);
-        spawn.Tick();
+            Run(step, stepRunning, ticket, quiet);
+#if RSC_DEVELOPMENT
+        // The catalogue's hold on the local saved-look gate ends once no step is queued or running.
+        if (admission is not null)
+        {
+            lock (gate)
+                admission.ReleaseIfIdle(LocalLookWork.Catalogue, pending is not null || running is { IsCompleted: false });
+        }
+        probe?.Tick();
+#endif
+        if (!Debug.TakeStatusRequest())
+            return;
+        bool pendingAction;
+        lock (gate)
+            pendingAction = pending is not null || running is { IsCompleted: false };
+        Debug.Publish(shared?.StatusText ?? "Shared host unavailable.", shared?.StopReason,
+            pendingAction || shared?.CommandRunning == true, shared?.Busy == true, shared is not null);
     }
 
-    /// <summary>Game thread: one step. <c>remove</c> and <c>status</c> always run; the others are refused while anything blocks them.</summary>
-    private void Run(string chosen, bool stepRunning)
+    /// <summary>
+    /// Game thread: one step, refused while anything blocks it. T-1: a
+    /// refusal of a save the UI started (<paramref name="ticket"/> not 0) is
+    /// also reported as that save's outcome.
+    /// </summary>
+    private void Run(string chosen, bool stepRunning, long ticket, bool quiet = false)
     {
-        if (chosen is "remove" or "status")
+        void Refused(string line)
         {
-            spawn.Step(chosen);
-            return;
+            // The automatic list's refusal is silent: it is asked again later (RequestQuietList).
+            if (quiet)
+                return;
+            log.Routine(line);
+            Debug.SaveEnded(ticket, false, null, line);
         }
+
         // HV-6: before HV-5's scene rule (its own checks are in the run).
         if (shared is not null && HumanSharedCommand.TryParse(chosen, out _, out _) != HumanSharedStep.None)
         {
@@ -208,116 +326,317 @@ internal sealed class HumanCatalogueRun
         }
         if (stepRunning)
         {
-            log("RSC HV-5 refused: a step is still running.");
+            Refused("RSC HV-5 refused: a step is still running.");
             return;
         }
-        if (journalRefusal is not null && chosen != "list")
+        // Candidate S: the redraw runs here, on the framework thread, once, with its own gates.
+        if (chosen == HumanCatalogueManageCommand.Redraw)
         {
-            log($"RSC HV-5 refused: {journalRefusal}.");
+            log.Routine(LogPrefix + HumanPlayerRedraw.Request(RedrawRefusal, () => locator.LocalPlayer() is { } player && locator.IsStill(player)
+                ? player.ObjectIndex : null, index => redraw.Redraw(index)));
             return;
         }
-        var spawnStep = HumanCatalogueSpawnCommand.TryParse(chosen, out _, out _);
-        if (HumanCatalogueCaptureCommand.TryParse(chosen, out _, out _) && (spawn.Busy || shared?.Busy == true))
+        // Candidate S: a rename touches one entry file only, so it is allowed while files are held, even from an earlier load.
+        var renaming = HumanCatalogueManageCommand.TryParseRename(chosen, out _, out _);
+        if (sessions.Current is null)
         {
-            log("RSC HV-5 refused: a spawn is being prepared, an actor exists, or stored files are held; capture after the removal.");
+            Refused($"RSC HV-5 refused: {StorageUnavailable}.");
             return;
         }
-        if (spawnStep && shared?.Busy == true)
+        if (CurrentRefusal() is { } journalRefusal && chosen != "list" && !renaming)
         {
-            log("RSC HV-5 refused: a shared human is followed or its files are held; spawn after it is gone.");
+            Refused($"RSC HV-5 refused: {journalRefusal}.");
             return;
         }
-        if ((spawnStep ? SpawnSceneExit() : SceneExit()) is { } exit)
+        if (HumanCatalogueCaptureCommand.TryParse(chosen, out _, out HumanCatalogueProfileMode _, out _) && (shared?.Busy == true
+#if RSC_DEVELOPMENT
+            || probe?.Busy == true
+#endif
+            ))
         {
-            log($"RSC HV-5 refused: {exit}.");
+            Refused("RSC HV-5 refused: a spawn is being prepared, an actor exists, or stored files are held; capture after the removal.");
             return;
         }
-        if (spawnStep)
+        // UI 2: capture and list are local and may run while connected.
+        if (CaptureSceneExit() is { } exit)
         {
-            spawn.Step(chosen);
+            Refused($"RSC HV-5 refused: {exit}.");
             return;
         }
+#if RSC_DEVELOPMENT
+        // The final check before the task starts: the gate taken when the step was queued must still be the catalogue's.
+        if (admission is not null && IsLocalLookWork(chosen) && !admission.IsHeldBy(LocalLookWork.Catalogue))
+        {
+            Refused("RSC HV-5 refused: the local saved-look gate is not held by this step.");
+            return;
+        }
+#endif
         var token = stopping.Token;
-        var task = chosen == "list"
-            ? Task.Run(() => List(), token)
-            : Task.Run(() => CaptureAsync(chosen, token), token);
+        var refusable = chosen != "list" && !renaming;
+        var task = chosen == "list" ? Task.Run(() => InSessionAsync(false, Refused, () =>
+            {
+                // Counted only when the shown list was replaced: a failed list is asked again by the automatic refresh.
+                if (List(quiet))
+                    Interlocked.Increment(ref listsDone);
+                return Task.CompletedTask;
+            }, token), token)
+            : renaming || HumanCatalogueManageCommand.TryParseDelete(chosen, out _, out _)
+                ? Task.Run(() => InSessionAsync(refusable, Refused, () => ManageAsync(chosen, token), token), token)
+            : Task.Run(() => InSessionAsync(true, Refused, () => CaptureAsync(chosen, ticket, token), token), token);
         lock (gate)
+        {
             running = task;
+            if (quiet)
+                quietList = task;
+        }
+    }
+
+    /// <summary>How many list steps have read the saved looks (any list step, the UI's or the automatic one).</summary>
+    internal int ListsDone => Volatile.Read(ref listsDone);
+
+    /// <summary>True while the automatic list is queued or running.</summary>
+    internal bool QuietListOutstanding
+    {
+        get
+        {
+            lock (gate)
+                return pendingQuiet || quietList is { IsCompleted: false };
+        }
     }
 
     /// <summary>
-    /// Plugin unload: the command first, then any running step is cancelled.
+    /// Live data root (design r6, section 3; review of 05f9fe1): the list
+    /// step, queued only when nothing else is queued or running, and refused
+    /// silently (no log line, no reported problem) wherever the list would be
+    /// refused. The caller sees whether it ran through <see cref="ListsDone"/>
+    /// and asks again once <see cref="QuietListOutstanding"/> is false.
+    /// </summary>
+    internal bool RequestQuietList()
+    {
+        if (shutDown)
+            return false;
+        lock (gate)
+        {
+            if (pending is not null || running is { IsCompleted: false })
+                return false;
+            pending = "list";
+            pendingTicket = 0;
+            pendingQuiet = true;
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Live data root (design r6, section 4): one top-level storage operation
+    /// (it waits while a switch holds the latch; off the framework thread),
+    /// then one use of the session current once it is let through, kept until
+    /// <paramref name="work"/> ends. A switch cannot commit while it runs, so
+    /// every store read inside it is that session's. The session's refusal is
+    /// checked again here when <paramref name="refusable"/>.
+    /// </summary>
+    private async Task InSessionAsync(bool refusable, Action<string> refused, Func<Task> work, CancellationToken cancellationToken)
+    {
+        StorageOperations.StorageOperation operation;
+        try
+        {
+            operation = await operations.EnterAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            refused("RSC HV-5 step cancelled; nothing was changed.");
+            return;
+        }
+        using (operation)
+        {
+            using var use = sessions.Capture();
+            if (use is null)
+            {
+                refused($"RSC HV-5 refused: {StorageUnavailable}.");
+                return;
+            }
+            if (refusable && use.Session.JournalRefusal is { } refusal)
+            {
+                refused($"RSC HV-5 refused: {refusal}.");
+                return;
+            }
+            await work().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Plugin unload: any running step is cancelled.
     /// Off the framework thread it is waited for within a bounded time; on
     /// the framework thread it is not waited for (its next read would need
     /// that thread), and it ends through the cancellation and the unloading
     /// checks. A cancelled copy leaves no partial file, an entry is written
     /// whole or not at all, and nothing is logged once unloading has begun.
-    /// First HV-5 M2's spawn is unloaded (<see cref="HumanCatalogueSpawnRun.Shutdown"/>), then the step is waited for with what is left of the one 5 s bound.
+    /// First the shared run is unloaded, then the step is waited for with what is left of the one 5 s bound.
     /// </summary>
     internal void Shutdown()
     {
         if (shutDown)
             return;
         shutDown = true;
-        if (commandAdded)
-            commands.RemoveHandler(Command);
         stopping.Cancel();
-        // One bound for the whole unload: the spawn's cleanup first (it changes the game), then the capture's step with what is left.
-        var clock = Stopwatch.StartNew();
-        TimeSpan Remaining() => UnloadWait - clock.Elapsed;
-        spawn.Shutdown(Remaining);
-        shared?.Shutdown(Remaining);
-        Task? task;
-        lock (gate)
-            task = running;
-        if (task is not null && !framework.IsInFrameworkUpdateThread)
+        try
         {
-            try
+            // One bound for the whole unload: the shared run's cleanup first (it changes the game), then the capture's step with what is left.
+            var clock = Stopwatch.StartNew();
+            TimeSpan Remaining() => UnloadWait - clock.Elapsed;
+#if RSC_DEVELOPMENT
+            // The probe first: its command, then its actor's cleanup, within the same bound.
+            probe?.Shutdown(Remaining);
+#endif
+            shared?.Shutdown(Remaining);
+            Task? task;
+            lock (gate)
+                task = running;
+            CancelBc7();
+            if (task is not null && !framework.IsInFrameworkUpdateThread)
             {
-                var left = Remaining();
-                if (!task.IsCompleted && (left <= TimeSpan.Zero || !task.Wait(left)))
-                    log("RSC HV-5 unload did not finish its step within the 5 s bound; a leftover temporary file is removed at the next start.");
+                try
+                {
+                    var left = Remaining();
+                    if (!task.IsCompleted && (left <= TimeSpan.Zero || !task.Wait(left)))
+                        log("RSC HV-5 unload did not finish its step within the 5 s bound; a leftover temporary file is removed at the next start on a managed data root, or by \"Remove leftover temporary files\".");
+                }
+                catch (AggregateException)
+                {
+                    // Cancelled or failed: reported by the step itself where it could be.
+                }
             }
-            catch (AggregateException)
+        }
+        finally
+        {
+            // Always, even if a step above threw: otherwise the storage run's final release could close a root hold under a lease.
+            // BC7 brief r4, unload: a lease still held (a Penumbra conversion still running, or a save still reading) is detached:
+            // its lock and root hold stay open until the game exits, nothing is imported late, and BC7 is refused in this game
+            // process until it restarts. Nothing is detached when no lease is held. A settlement already claimed is not detached:
+            // the storage run's deferred release waits for it (HumanBc7Gate.UnloadKeeper) before it closes any root hold.
+            switch (HumanBc7Gate.DetachAtUnload())
             {
-                // Cancelled or failed: reported by the step itself where it could be.
+                case HumanBc7DetachResult.Reserving:
+                    log("RSC HV-5 unload: a texture conversion was starting; the storage holds are kept until it has stopped.");
+                    break;
+                case HumanBc7DetachResult.DetachedNotKept:
+                    log("RSC HV-5 unload: a texture conversion's files could not be kept protected until the game exits; restart the game before saving with BC7.");
+                    break;
+                case HumanBc7DetachResult.Settling:
+                    log("RSC HV-5 unload: a texture conversion's cleanup is finishing; the storage holds are kept until it has.");
+                    break;
             }
         }
     }
 
-    private void OnCommand(string command, string arguments)
+    /// <summary>
+    /// The UI queues one operation for the existing framework-thread
+    /// dispatcher. T-1: <paramref name="saveTicket"/> (from
+    /// <see cref="AppearanceDebugState.NextSaveTicket"/>) goes with a capture
+    /// step only, and every end of that save, a refusal here included, is
+    /// reported as its outcome. True when the step was queued.
+    /// </summary>
+    internal bool RequestStep(string arguments, long saveTicket = 0)
     {
         if (shutDown)
-            return;
+            return false;
         var text = arguments.Trim();
         string step;
-        if (text is "list" or "remove" or "status")
+        var ticket = 0L;
+        if (text is "list")
             step = text;
-        else if (HumanCatalogueCaptureCommand.TryParse(text, out _, out _) || HumanCatalogueSpawnCommand.TryParse(text, out _, out _))
+        else if (HumanCatalogueCaptureCommand.TryParse(text, out _, out HumanCatalogueProfileMode _, out _))
+        {
+            step = text;
+            ticket = saveTicket;
+        }
+        else if (HumanCatalogueManageCommand.IsManageStep(text))
             step = text;
         else if (shared is not null && HumanSharedCommand.TryParse(text, out _, out _) != HumanSharedStep.None)
             step = text;
         else
         {
-            log($"RSC HV-5 unknown step; use {Command} capture <label>, {Command} capture <label> with-customize+, {Command} list, {Command} spawn <label>, " +
-                $"{Command} spawn-test-scale <label>, {Command} remove, or {Command} status.");
-            return;
+            log("RSC HV-5 unknown step.");
+            Debug.SaveEnded(saveTicket, false, null, "RSC HV-5 unknown step.");
+            return false;
         }
+#if RSC_DEVELOPMENT
+        string? gated = null;
+#endif
         lock (gate)
         {
-            if (pending is not null)
+            // A queued automatic list gives way to the owner's step (it is asked again, since it did not run).
+            if (pending is null || pendingQuiet)
             {
-                log("RSC HV-5 refused: a step is already waiting for the next update.");
-                return;
+#if RSC_DEVELOPMENT
+                // A capture, rename or delete takes the local saved-look gate when it is queued, before anything runs.
+                gated = admission is not null && IsLocalLookWork(step) ? admission.TryEnter(LocalLookWork.Catalogue) : null;
+                if (gated is null)
+#endif
+                {
+                    pending = step;
+                    pendingTicket = ticket;
+                    pendingQuiet = false;
+                    return true;
+                }
             }
-            pending = step;
         }
+#if RSC_DEVELOPMENT
+        var waiting = gated is not null ? $"RSC HV-5 refused: {gated}." : "RSC HV-5 refused: a step is already waiting for the next update.";
+#else
+        const string waiting = "RSC HV-5 refused: a step is already waiting for the next update.";
+#endif
+        log.Routine(waiting);
+        Debug.SaveEnded(ticket, false, null, waiting);
+        return false;
     }
 
-    private HumanCatalogueStore Store()
+    /// <summary>
+    /// r6 (design section 4.7, D-E): "Remove these saved looks", after the
+    /// owner's confirmation: each look through the store's own removal, which
+    /// keeps any file another look still names, then the list again. Refused
+    /// as a delete step is (a retention record of this load, or unloading).
+    /// Never retried. Returns one line per look.
+    /// </summary>
+    internal async Task<IReadOnlyList<string>> RemoveLooksAsync(IReadOnlyList<(string Label, string ShortId)> looks, CancellationToken cancellationToken)
     {
-        lock (gate)
-            return store ??= new HumanCatalogueStore(catalogueRoot);
+        ArgumentNullException.ThrowIfNull(looks);
+        if (shutDown)
+            return ["Nothing was removed: the plugin is unloading."];
+        var lines = new List<string>();
+        await InSessionAsync(true, line => lines.Add("Nothing was removed: " + line.Replace("RSC HV-5 refused: ", string.Empty, StringComparison.Ordinal)), async () =>
+        {
+            foreach (var (label, shortId) in looks)
+            {
+                var result = await Store().DeleteAsync(shortId, label, cancellationToken).ConfigureAwait(false);
+                lines.Add(result.Deleted
+                    ? HumanCatalogueManageCommand.Deleted(label, shortId, result)
+                    : $"saved look \"{label}\" ({shortId}) was not removed: {result.Refusal}.");
+            }
+            List();
+        }, cancellationToken).ConfigureAwait(false);
+        return lines;
+    }
+
+    /// <summary>The current session's store (inside an operation, the session it captured); refused while storage is unavailable.</summary>
+    private HumanCatalogueStore Store() =>
+        sessions.Current?.Store() ?? throw new InvalidOperationException("No storage session is current.");
+
+    /// <summary>C7: the save's BC7 result for the Saved looks panel (compact line and full summary); null for a save without BC7.</summary>
+    private static AppearanceBc7Outcome? Bc7Outcome(HumanCatalogueCaptureResult result) =>
+        result.Bc7Summary is { } summary && result.Bc7Short is { } compact ? new AppearanceBc7Outcome(compact, summary) : null;
+
+    /// <summary>
+    /// BC7 r4: each kept texture's reason (bounded, path-free), in a Debug build only. A Release build keeps the save's one
+    /// summary line, whose groups already say why textures were kept.
+    /// </summary>
+    private void SayBc7Details(HumanCatalogueCaptureResult result)
+    {
+#if RSC_DEVELOPMENT
+        foreach (var line in result.Bc7Details)
+            SayRoutine(LogPrefix + line);
+#else
+        _ = result;
+#endif
     }
 
     /// <summary>Logs a line unless unloading has begun.</summary>
@@ -327,16 +646,52 @@ internal sealed class HumanCatalogueRun
             log(line);
     }
 
-    private void List()
+    /// <summary>C2: a routine line (a listing, a save's own lines, a refusal the Save popup shows), unless unloading has begun.</summary>
+    private void SayRoutine(string line)
     {
+        if (!shutDown)
+            log.Routine(line);
+    }
+
+    /// <summary>
+    /// Grouped r5: a rename's or delete's result, at the kind its outcome
+    /// chose. A clean success is routine; a refusal, or a delete that left
+    /// files it could not remove, stays a problem.
+    /// </summary>
+    private void SayManaged((string Line, HumanCatalogueManageLog Log) outcome)
+    {
+        if (outcome.Log == HumanCatalogueManageLog.Routine)
+            SayRoutine(LogPrefix + outcome.Line);
+        else
+            Say(LogPrefix + outcome.Line);
+    }
+
+    /// <summary>
+    /// Lists the store and publishes it; T-1 r1: true once the shown list was
+    /// replaced by this listing. <paramref name="quiet"/> (the automatic list
+    /// after Scan/Refresh or a data root change; Release logging): the
+    /// catalogue's lines are not logged, and a failure is logged once while it
+    /// repeats, within <see cref="RepeatedLogLimit"/>'s cap.
+    /// </summary>
+    private bool List(bool quiet = false)
+    {
+        var listed = false;
         try
         {
-            var list = Store().List();
-            Say($"RSC HV-5 catalogue: {list.Entries.Count} entr{(list.Entries.Count == 1 ? "y" : "ies")}, {list.UnreadableEntries} unreadable, " +
+            // Storage UI r1: one session for the listing and the record its use is bound to.
+            var session = sessions.Current ?? throw new InvalidOperationException("No storage session is current.");
+            var list = session.Store().List();
+            Debug.Catalogue(list.Entries.Select(entry => new AppearanceDebugEntry(entry.Label, entry.Files, entry.ProfileBones is not null, entry.ShortId)),
+                new AppearanceCatalogueUsage(list.UsedBytes, list.LimitBytes, session.Commit));
+            listed = true;
+            quietListLog.Clear();
+            if (quiet)
+                return true;
+            SayRoutine($"RSC HV-5 catalogue: {list.Entries.Count} entr{(list.Entries.Count == 1 ? "y" : "ies")}, {list.UnreadableEntries} unreadable, " +
                 $"{list.OrphanFiles} unreferenced file(s), {list.UsedBytes} of {list.LimitBytes} byte(s) used.");
             foreach (var entry in list.Entries)
             {
-                Say($"RSC HV-5 \"{entry.Label}\" {entry.ShortId}: captured {entry.CapturedUtc:u}, {entry.GamePaths} game path(s), {entry.Files} file(s), " +
+                SayRoutine($"RSC HV-5 \"{entry.Label}\" {entry.ShortId}: captured {entry.CapturedUtc:u}, {entry.GamePaths} game path(s), {entry.Files} file(s), " +
                     $"{entry.Bytes} byte(s), {entry.Outside} outside the mod folder left out, {(entry.Complete ? "complete" : "INCOMPLETE")}, " +
                     (entry.Skeleton is { } group ? $"skeleton c{group.RaceCode:D4} ({group.Members.Count}, deformer {(group.Deformer ? "yes" : "no")})" : "no skeleton group") +
                     $", game {entry.Versions.Game ?? "unknown"}, Penumbra {entry.Versions.Penumbra ?? "unknown"}, Glamourer {entry.Versions.Glamourer ?? "unknown"}, " +
@@ -348,59 +703,208 @@ internal sealed class HumanCatalogueRun
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
             // The type only: an exception message may name a path.
-            Say($"RSC HV-5 list failed ({exception.GetType().Name}).");
+            var line = $"RSC HV-5 list failed ({exception.GetType().Name}).";
+            if (!quiet)
+                Say(line);
+            else if (quietListLog.Line(line) is { } limited)
+                Say(limited);
         }
+        return listed;
     }
 
-    private async Task CaptureAsync(string step, CancellationToken cancellationToken)
+    /// <summary>
+    /// The capture step. T-1: after a save, the list is read again so the new
+    /// look is listed, and then the save's outcome (with the new look's short
+    /// id) is reported under <paramref name="ticket"/>; a refusal,
+    /// cancellation or failure is reported under it too. T-1 r1: the outcome
+    /// says whether that reload replaced the shown list.
+    /// </summary>
+    private async Task CaptureAsync(string step, long ticket, CancellationToken cancellationToken)
     {
+        string ended;
         try
         {
-            HumanCatalogueCaptureCommand.TryParse(step, out var label, out var withProfile);
-            var result = await HumanCatalogueCapture.CaptureAsync(label, Store(), token => ReadAsync(withProfile, token), () => DateTimeOffset.UtcNow,
-                cancellationToken, withProfile).ConfigureAwait(false);
-            if (result.Entry is null)
+            HumanCatalogueCaptureCommand.TryParse(step, out var label, out HumanCatalogueProfileMode mode, out var bc7);
+            // BC7 brief r4: the option, for this save only; its Cancel stops before the next file and never imports a late result.
+            using var cancel = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            HumanBc7Context? conversion = null;
+            if (bc7 && sessions.Current is { } session)
             {
-                Say($"RSC HV-5 capture refused: {result.Refusal}. No entry was written.");
+                Volatile.Write(ref bc7Cancel, cancel);
+                conversion = new HumanBc7Context(textureConverter, session, session.CatalogueRoot, session.Commit.CatalogueId, CurrentProcess(),
+                    HumanCatalogueHoldSet.DetachHandle, new Progress<HumanBc7Progress>(progress => Volatile.Write(ref bc7Progress, new Bc7ProgressState(cancel, progress))),
+                    FreeBytes: FreeBytes);
+            }
+            HumanCatalogueCaptureResult result;
+            try
+            {
+                result = await HumanCatalogueCapture.CaptureAsync(label, Store(), token => ReadAsync(mode, token), () => DateTimeOffset.UtcNow,
+                    cancel.Token, mode == HumanCatalogueProfileMode.Required, mode == HumanCatalogueProfileMode.Current, conversion).ConfigureAwait(false);
+            }
+            finally
+            {
+                Volatile.Write(ref bc7Cancel, null);
+                Volatile.Write(ref bc7Progress, null);
+            }
+            if (result.Entry is not { } entry)
+            {
+                ended = $"{AppearanceSaveOutcome.CaptureRefusedPrefix}{result.Refusal}. No entry was written.";
+                // Codex's review of 08d2832: a refused BC7 save's workspace lines (bounded, path-free), once, before the outcome.
+                foreach (var line in result.RefusalDiagnostics)
+                    Say(LogPrefix + line);
+                SayBc7Details(result);
+                // C2: the refusal itself is shown in the Save popup; its BC7 workspace lines above stay problems.
+                SayRoutine(ended);
+                Debug.SaveEnded(ticket, false, null, ended, bc7: Bc7Outcome(result));
                 return;
             }
             foreach (var line in result.Lines)
-                Say(LogPrefix + line);
+                SayRoutine(LogPrefix + line);
+            SayBc7Details(result);
+            // T-1 r1: the entry is written whatever the reload does; a failed reload is its own result, never "not saved".
+            var listed = ticket != 0 && List();
+            Debug.SaveEnded(ticket, true, entry.ShortId, AppearanceSaveOutcome.SavedText(entry.Label, entry.ShortId, listed), listed, Bc7Outcome(result));
+            return;
         }
         catch (OperationCanceledException)
         {
-            Say("RSC HV-5 capture cancelled; no entry was written.");
+            ended = "RSC HV-5 capture cancelled; no entry was written.";
+            SayRoutine(ended);
+            Debug.SaveEnded(ticket, false, null, ended);
+            return;
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
             // The type only: an exception message may name a path.
-            Say($"RSC HV-5 capture failed ({exception.GetType().Name}). No entry was written.");
+            ended = $"RSC HV-5 capture failed ({exception.GetType().Name}). No entry was written.";
+        }
+        Say(ended);
+        Debug.SaveEnded(ticket, false, null, ended);
+    }
+
+    /// <summary>
+    /// BC7: the running BC7 save's progress (the current file, and completed of total); null when none runs. A report
+    /// the thread pool delivers after its save ended belongs to that save's token source, not the current one, and is not shown.
+    /// </summary>
+    internal HumanBc7Progress? Bc7Progress =>
+        Volatile.Read(ref bc7Progress) is { } state && Volatile.Read(ref bc7Cancel) is { } current && ReferenceEquals(state.Owner, current)
+            ? state.Value
+            : null;
+
+    /// <summary>One progress report, with the save (its token source) that made it.</summary>
+    private sealed class Bc7ProgressState(CancellationTokenSource owner, HumanBc7Progress value)
+    {
+        public CancellationTokenSource Owner => owner;
+
+        public HumanBc7Progress Value => value;
+    }
+
+    /// <summary>True while a BC7 save can still be cancelled.</summary>
+    internal bool CanCancelBc7 => Volatile.Read(ref bc7Cancel) is not null;
+
+    /// <summary>
+    /// BC7: the Save popup's Cancel. The save stops before the next file and
+    /// is refused; a conversion already running is not interrupted, and its
+    /// result is never imported.
+    /// </summary>
+    internal void CancelBc7()
+    {
+        try
+        {
+            Volatile.Read(ref bc7Cancel)?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
         }
     }
 
+    /// <summary>The free bytes on <paramref name="folder"/>'s volume; null when unknown.</summary>
+    private static long? FreeBytes(string folder)
+    {
+        try
+        {
+            return Path.GetPathRoot(Path.GetFullPath(folder)) is { Length: > 0 } root ? new DriveInfo(root).AvailableFreeSpace : null;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Candidate S: a rename or a confirmed delete of one saved look, local
+    /// only, then the list again so Appearances shows the result.
+    /// </summary>
+    private async Task ManageAsync(string step, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (HumanCatalogueManageCommand.TryParseRename(step, out var label, out var newLabel))
+            {
+                var (renamed, refusal) = await Store().RenameAsync(label, newLabel, cancellationToken).ConfigureAwait(false);
+                SayManaged(HumanCatalogueManageCommand.RenameOutcome(label, newLabel, renamed, refusal));
+            }
+            else if (HumanCatalogueManageCommand.TryParseDelete(step, out var shortId, out var deleted))
+            {
+                var result = await Store().DeleteAsync(shortId, deleted, cancellationToken).ConfigureAwait(false);
+                SayManaged(HumanCatalogueManageCommand.DeleteOutcome(deleted, shortId, result));
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            Say("RSC HV-5 rename or delete cancelled; nothing was changed.");
+            return;
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            // The type only: an exception message may name a path.
+            Say($"RSC HV-5 rename or delete failed ({exception.GetType().Name}).");
+        }
+        List();
+    }
+
+    /// <summary>Candidate S, framework thread: why Redraw my character is refused now, or null.</summary>
+    private string? RedrawRefusal()
+    {
+        if (shutDown)
+            return "the plugin is unloading";
+        if (shared?.Busy == true)
+            return "a human actor is shown or being prepared, or stored files are held";
+#if RSC_DEVELOPMENT
+        if (probe?.Busy == true)
+            return "a weapon visibility probe actor is shown or being prepared, or its files are held";
+#endif
+        if (CaptureSceneExit() is { } exit)
+            return exit;
+        if (appearance.PenumbraState() != AppearanceApiState.Ready)
+            return "Penumbra is not available";
+        return null;
+    }
+
     /// <summary>One read, on the framework thread, in one framework call.</summary>
-    private async Task<HumanCatalogueReadResult> ReadAsync(bool withProfile, CancellationToken cancellationToken)
+    private async Task<HumanCatalogueReadResult> ReadAsync(HumanCatalogueProfileMode mode, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (shutDown)
             return HumanCatalogueReadResult.Refused("the plugin is unloading");
-        return await framework.RunOnFrameworkThread<HumanCatalogueReadResult>(() => ReadOnFramework(withProfile)).ConfigureAwait(false);
+        return await framework.RunOnFrameworkThread<HumanCatalogueReadResult>(() => ReadOnFramework(mode)).ConfigureAwait(false);
     }
 
     /// <summary>
     /// Framework thread. The player is re-checked as the exact same object
     /// before and after every read; any change refuses the read. Nothing is
-    /// written to the game or to any plugin. HV-5 M3: with
-    /// <paramref name="withProfile"/>, the Customize+ profile is read last, in
-    /// the same call, with the skeleton's bone names (memory only).
+    /// written to the game or to any plugin. HV-5 M3: with a profile
+    /// <paramref name="mode"/>, the Customize+ profile is read last, in the
+    /// same call, with the skeleton's bone names (memory only; Candidate S:
+    /// read only once a profile's content was read).
     /// </summary>
-    private HumanCatalogueReadResult ReadOnFramework(bool withProfile)
+    private HumanCatalogueReadResult ReadOnFramework(HumanCatalogueProfileMode mode)
     {
         if (shutDown)
             return HumanCatalogueReadResult.Refused("the plugin is unloading");
         try
         {
-            if (SceneExit() is { } exit)
+            if (CaptureSceneExit() is { } exit)
                 return HumanCatalogueReadResult.Refused(exit);
             if (appearance.PenumbraState() != AppearanceApiState.Ready)
                 return HumanCatalogueReadResult.Refused("Penumbra is not available");
@@ -451,21 +955,23 @@ internal sealed class HumanCatalogueRun
             // The player's own skeleton summary, as T3-1 reads it, without its
             // hash of the resource file name (which can be a local path): bone
             // counts and hashes of the names, parents and reference pose only.
-            var summary = HumanPuppetNativeBackend.SkeletonSummary(player.Address, "player")
+            var summary = HumanSkeletonNative.SkeletonSummary(player.Address, "player")
                 .Select(fact => (fact.Key.StartsWith("player ", StringComparison.Ordinal) ? fact.Key["player ".Length..] : fact.Key) + ": " +
                     HumanCatalogueEntryCodec.WithoutFileHash(fact.Value))
                 .ToList();
             if (!locator.IsStill(player))
                 return HumanCatalogueReadResult.Refused(changed);
             HumanCatalogueProfileRead? profile = null;
-            if (withProfile)
+            string? absent = null;
+            if (mode != HumanCatalogueProfileMode.None)
             {
                 // D2 and D-M3-2: the active normal profile on this object, and only its content; the bone names classify it and are dropped.
-                var bones = HumanPuppetNativeBackend.SkeletonBoneNames(player.Address);
-                if (!locator.IsStill(player))
-                    return HumanCatalogueReadResult.Refused(changed);
-                var (profileRead, refusal) = HumanCatalogueProfileReader.Read(customizePlus, player.ObjectIndex, bones, summary);
-                if (profileRead is null)
+                // Candidate S: the bone names are read only once a profile's content was read; the player is re-checked after the read.
+                // Candidate S r1: and immediately before it (not unloading, still the local player at its table entry), so a stale address is never read.
+                var (profileRead, refusal) = HumanCatalogueProfileReader.Read(customizePlus, player.ObjectIndex,
+                    HumanCatalogueProfileReader.SkeletonGate(() => shutDown, locator, player),
+                    () => HumanSkeletonNative.SkeletonBoneNames(player.Address), summary, mode == HumanCatalogueProfileMode.Current, out absent);
+                if (profileRead is null && absent is null)
                     return HumanCatalogueReadResult.Refused(refusal ?? "Customize+ profile: not read");
                 if (!locator.IsStill(player))
                     return HumanCatalogueReadResult.Refused(changed);
@@ -473,7 +979,7 @@ internal sealed class HumanCatalogueRun
             }
             var versions = CurrentVersions();
             return new HumanCatalogueReadResult(new HumanCatalogueRead(modDirectory, resources, state, reference, manipulations, race, bodyType,
-                summary, versions, $"{player.ObjectIndex}:{player.Address}:{player.GameObjectId}", profile), null);
+                summary, versions, $"{player.ObjectIndex}:{player.Address}:{player.GameObjectId}", profile, absent), null);
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
@@ -504,61 +1010,31 @@ internal sealed class HumanCatalogueRun
     private HumanCatalogueVersions CurrentVersions() =>
         new(DalamudGameVersion.Read(), LoadedVersion("Penumbra"), LoadedVersion("Glamourer"), LoadedVersion("CustomizePlus"));
 
-    /// <summary>The game process: its id and start time, for the retention journal.</summary>
-    private static HumanCatalogueProcess CurrentProcess()
+    /// <summary>The game process: its id and start time, for the retention journal (and S1's storage move lease).</summary>
+    internal static HumanCatalogueProcess CurrentProcess()
     {
         using var process = Process.GetCurrentProcess();
         return new HumanCatalogueProcess(process.Id, process.StartTime.ToUniversalTime().Ticks);
     }
 
-    /// <summary>HV-5 M2: a capture's scene checks, and no other RSC actor or puppet. Total.</summary>
-    private string? SpawnSceneExit()
-    {
-        if (SceneExit() is { } exit)
-            return exit;
-        try
-        {
-            return otherRscActors() + (shared?.LiveCount ?? 0) != 0 ? "another RSC actor or puppet is in the scene" : null;
-        }
-        catch (Exception exception)
-        {
-            return $"the scene could not be read ({exception.GetType().Name})";
-        }
-    }
-
     /// <summary>
     /// HV-6: the game-state checks (logged in, no GPose, cutscene or loading
-    /// screen) and no other RSC actor or puppet, HV-5's included. Unlike
-    /// <see cref="SceneExit"/>, a server session is required rather than refused.
+    /// screen). A server session is required by the run itself.
+    /// Coexistence: creatures are not counted here, so a drawn human is never
+    /// dropped for one; they share the actor limit through the creature
+    /// places given to the HV-6 run, which only a new human is checked against.
     /// </summary>
-    private string? SharedSceneExit()
-    {
-        if (GameStateExit() is { } exit)
-            return exit;
-        try
-        {
-            return otherRscActors() + spawn.LiveCount != 0 ? "another RSC actor or puppet is in the scene" : null;
-        }
-        catch (Exception exception)
-        {
-            return $"the scene could not be read ({exception.GetType().Name})";
-        }
-    }
+    private string? SharedSceneExit() => GameStateExit();
 
-    /// <summary>Null while a capture may read; otherwise why not. Total.</summary>
-    private string? SceneExit()
-    {
-        if (GameStateExit() is { } exit)
-            return exit;
-        try
-        {
-            return serverSessionPossible() ? "an RSC server session is active or may start" : null;
-        }
-        catch (Exception exception)
-        {
-            return $"the scene could not be read ({exception.GetType().Name})";
-        }
-    }
+    /// <summary>
+    /// UI 2: the local capture's and list's scene checks. The game-state checks
+    /// (logged in, no GPose, cutscene or loading screen) are kept; an RSC server
+    /// session no longer refuses them (owner request of 2026-11-18). Capture
+    /// still refuses while a human is shown or prepared or stored files are held
+    /// (checked in Run), and still re-checks the player around every read. Both
+    /// stay local: nothing is uploaded or published. Total.
+    /// </summary>
+    private string? CaptureSceneExit() => GameStateExit();
 
     /// <summary>Logged in, and no GPose, cutscene or loading screen. Total.</summary>
     private string? GameStateExit()
@@ -582,4 +1058,3 @@ internal sealed class HumanCatalogueRun
         }
     }
 }
-#endif

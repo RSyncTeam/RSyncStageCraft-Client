@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using Dalamud.Plugin;
 using Penumbra.Api.Enums;
 using RSyncStageCraft.Core.Actors.Humans;
@@ -19,7 +18,7 @@ using PenumbraSetCutsceneParentIndex = Penumbra.Api.IpcSubscribers.SetCutscenePa
 namespace RSyncStageCraft.Adapters;
 
 /// <summary>
-/// HV-2 only (Debug build, dev plugin): Penumbra through the pinned
+/// HV-2: Penumbra through the pinned
 /// Penumbra.Api 5.15.1 subscribers, for one actor-specific temporary
 /// collection. Bound: <c>ApiVersion</c>, <c>GetModDirectory</c>,
 /// <c>GetGameObjectResourcePaths</c>, <c>GetMetaManipulations</c>,
@@ -120,6 +119,41 @@ internal sealed class HumanActorPenumbraIpc : IHumanActorPenumbra
         {
             return null;
         }
+    }
+
+    /// <summary>
+    /// SK-1: Penumbra's per-object resource maps for two indices in one call
+    /// (each side null when its index is out of range or its map is
+    /// incomplete); null when the call fails or answers another shape.
+    /// </summary>
+    public (IReadOnlyList<AppearanceResourceEntry>? First, IReadOnlyList<AppearanceResourceEntry>? Second)? ResourcePaths(int first, int second)
+    {
+        if (first is < 0 or > ushort.MaxValue || second is < 0 or > ushort.MaxValue)
+            return null;
+        try
+        {
+            if (resourcePaths.Invoke([(ushort)first, (ushort)second]) is not { Length: 2 } maps)
+                return null;
+            return (Entries(maps[0]), Entries(maps[1]));
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static IReadOnlyList<AppearanceResourceEntry>? Entries(Dictionary<string, HashSet<string>>? map)
+    {
+        if (map is null)
+            return null;
+        var entries = new List<AppearanceResourceEntry>(map.Count);
+        foreach (var (actual, gamePaths) in map)
+        {
+            if (actual is null || gamePaths is null)
+                return null;
+            entries.Add(new AppearanceResourceEntry(actual, gamePaths.ToArray()));
+        }
+        return entries;
     }
 
     public string? MetaManipulations(int globalIndex)
@@ -242,4 +276,3 @@ internal sealed class HumanActorPenumbraIpc : IHumanActorPenumbra
         }
     }
 }
-#endif

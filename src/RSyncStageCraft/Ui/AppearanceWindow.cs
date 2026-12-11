@@ -5,19 +5,27 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility.Raii;
 using RSyncStageCraft.Core.Appearance;
 using RSyncStageCraft.Core.Protocol;
+using RSyncStageCraft.Core.Actors.Humans;
 
 namespace RSyncStageCraft.Ui;
 
 /// <summary>
 /// The Appearances tab of the main window (a window of its own
-/// before, hence the name). Appearances: capture the owner's own appearance (read-only), review
-/// the disclosure and exclusion summary, upload it as a new entry or an
-/// explicit revision, and manage the owner's entries (rename, publish to this
-/// private group, unpublish, delete). Other group members' published entries
+/// before, hence the name). Appearances: the human looks (save, upload and
+/// publish, <see cref="HumanLookControls"/>), and the owner's entries (rename,
+/// publish to this private group, unpublish, delete). Other group members' published entries
 /// are listed read-only; the server enforces ownership anyway. Nothing is
-/// applied to any character or puppet here. Another member's
-/// published entry can be copied into the recipient's own Glamourer as a new
-/// local design, after an explicit confirmation (one design per confirmation).
+/// applied to any character or puppet here, and nothing is written to
+/// Glamourer's design library.
+/// <para>
+/// T-1 (UI only): two subtabs. Saved looks holds the human-look controls;
+/// Shared looks holds the server storage line and the two server lists, each
+/// with a name search and a list of bounded height. My appearances also has a
+/// folder filter and Move (F0): Move sends only the entry's Folder (the
+/// server's existing metadata; empty clears it), so its name, description,
+/// publication and bundle stay as they are. A folder is a label: nothing is
+/// moved on disk, and there are no empty folders or folder operations.
+/// </para>
 /// <para>
 /// Threading: work runs on the thread pool one operation at a time; its
 /// completion is queued and applied by <see cref="ProcessCompletions"/>,
@@ -27,58 +35,58 @@ namespace RSyncStageCraft.Ui;
 /// <para>
 /// Lifecycle: entering the tab, or opening the main
 /// window on it, refreshes the list as opening the window did. Switching to
-/// another tab keeps a capture and a running operation. Closing the main
-/// window does what closing this window did.
+/// another tab keeps a running operation.
 /// </para>
 /// </summary>
 internal sealed class AppearanceWindow
 {
-    private const string NewEntryDefaultName = "My appearance";
-    private const string DesignEntryDefaultName = "My saved design";
     private static readonly Vector4 Good = new(0.45f, 0.85f, 0.45f, 1f);
     private static readonly Vector4 Waiting = new(0.95f, 0.8f, 0.35f, 1f);
     private static readonly Vector4 Bad = new(0.95f, 0.45f, 0.4f, 1f);
 
     private readonly PluginConnection connection;
-    private readonly Func<AppearanceGate> gate;
     private readonly Action<string>? log;
-    private AppearanceGate allowed = new(true, true, []);
-    // The message the current capture set (its review or refusal text), so
-    // closing can clear exactly that one when it discards the capture.
-    private string? planMessage;
+    // UI 1: the human-look controls, separated from the removed debug test panel.
+    private readonly HumanLookControls humanLooks = new();
+    // I1: each listed bundle's manifest format (immutable per bundle id), read with AllowHumanPackages.
+    private readonly Dictionary<ContentHash, int> formats = [];
+    // I1 r1: the HV-6 run's count of ended uploads last seen (null until first seen).
+    private int? uploadsSeen;
     private readonly ConcurrentQueue<Action> completions = new();
     private readonly Dictionary<ContentHash, int> fileCounts = [];
     private readonly Dictionary<ContentHash, string> renameDrafts = [];
-    private string? message;
+    // T-1: each own entry's folder box while it differs from the entry's folder, the lists' name searches,
+    // and My appearances' folder filter (null: all folders; empty: entries with no folder).
+    private readonly Dictionary<ContentHash, string> folderDrafts = [];
+    private string mineSearch = string.Empty;
+    private string othersSearch = string.Empty;
+    private string? folderFilter;
+    // T-1 r1: one selection per catalogue, by bundle id; details and actions are drawn outside the list.
+    private ContentHash? selectedMine;
+    private ContentHash? selectedOther;
+    // U-T1-2: the last result line; a later successful load clears one it superseded.
+    private readonly AppearanceWindowMessage message = new();
     private AppearanceUsage? usage;
     private IReadOnlyList<AppearanceBundleSummary> bundles = [];
-    private IReadOnlyList<AppearanceDesignEntry> designs = [];
-    private AppearanceCapturePlan? plan;
     private CancellationTokenSource? operation;
     private string? busyLabel;
-    private Guid? selectedDesign;
-    private string newName = NewEntryDefaultName;
-    private bool asRevision;
-    private ContentHash? revisionTarget;
     private ContentHash? confirmDelete;
-    private ContentHash? confirmCopy;
-    private bool copyRunning;
-    private string? copyResult;
     private bool refreshAfter;
 
-    // Set from the upload's thread: while a commit request is in flight the
-    // upload can no longer be cancelled (-1 = no upload phase).
-    private int uploadPhase = -1;
-
-    /// <param name="gate">Which actions the plugins allow now.</param>
-    internal AppearanceWindow(PluginConnection connection, Func<AppearanceGate> gate, Action<string>? log = null)
+    internal AppearanceWindow(PluginConnection connection, Action<string>? log = null)
     {
         this.connection = connection;
-        this.gate = gate;
         this.log = log;
     }
 
     private bool Busy => busyLabel is not null;
+
+    internal const string ServerStorageNote =
+        "Your space in the connected server's appearance catalogue (My appearances). Storage on this PC (saved looks and the download cache) " +
+        "is shown in Settings, under Storage.";
+    internal const string MoveNote =
+        "Sets this entry's folder on the server; an empty folder removes it from its folder. Only the folder changes: its name, description, " +
+        "publication and files stay as they are. A folder is a label: nothing is moved on disk.";
 
     /// <summary>
     /// Applies finished operations. The main window calls this every frame
@@ -95,13 +103,15 @@ internal sealed class AppearanceWindow
     internal void Entered()
     {
         ProcessCompletions();
+        // Review r1, finding 5: this refresh already covers an upload that ended while the tab was hidden.
+        if (connection.HumanShared is { } run)
+            uploadsSeen = run.UploadsEnded;
         Refresh();
     }
 
     internal void Draw()
     {
         ProcessCompletions();
-        allowed = gate();
         if (connection.Appearance is not { } authoring)
         {
             ImGui.TextColored(Bad, "Appearances are unavailable: the appearance cache folder could not be prepared.");
@@ -112,55 +122,70 @@ internal sealed class AppearanceWindow
         var self = connection.Service.SelfUserId;
         if (busyLabel is { } label)
         {
-            var phase = Volatile.Read(ref uploadPhase);
-            var committing = phase is (int)AppearanceUploadPhase.CheckingServer or (int)AppearanceUploadPhase.Finishing;
-            ImGui.TextColored(Waiting, phase switch
-            {
-                (int)AppearanceUploadPhase.CheckingServer => "Checking with the server...",
-                (int)AppearanceUploadPhase.UploadingFiles => "Uploading files (re-read and checked while they are sent)...",
-                (int)AppearanceUploadPhase.Finishing => "Finishing upload...",
-                _ => label,
-            });
+            ImGui.TextColored(Waiting, label);
             ImGui.SameLine();
-            // A commit request already sent cannot be recalled.
-            using (ImRaii.Disabled(committing))
+            if (ImGui.Button("Cancel"))
+                operation?.Cancel();
+        }
+        if (message.Text is { } text)
+            ImGui.TextWrapped(text);
+
+        // T-1: the busy line and the last result stay above both subtabs.
+        using (var bar = ImRaii.TabBar("##appearance-subtabs"))
+        {
+            if (bar.Success)
             {
-                if (ImGui.Button("Cancel"))
-                    operation?.Cancel();
+                using (var saved = ImRaii.TabItem("Saved looks"))
+                {
+                    // UI 1: the human looks (save, upload, then publish and choose in My appearances).
+                    if (saved.Success)
+                        humanLooks.Draw(connection);
+                }
+                using (var shared = ImRaii.TabItem("Shared looks"))
+                {
+                    // Candidate P: the older capture controls are retired in both builds; existing entries are still listed.
+                    if (shared.Success)
+                    {
+                        DrawUsage();
+                        ImGui.Spacing();
+                        ImGui.Separator();
+                        DrawEntries(authoring, self);
+                    }
+                }
             }
         }
-        if (message is { } text)
-            ImGui.TextWrapped(text);
-        if (copyResult is { } result)
-            DrawCopyResult(result);
-
-        DrawUsage();
-        ImGui.Spacing();
-        ImGui.Separator();
-        DrawCapture(authoring);
-        ImGui.Spacing();
-        ImGui.Separator();
-        DrawEntries(authoring, self);
+        // Whichever subtab is shown: an ended upload still reloads the list.
+        RefreshAfterHumanUpload();
     }
 
-    /// <summary>The main window closed: what closing the Appearances window did.</summary>
-    internal void MainWindowClosed()
+    /// <summary>
+    /// I1 r1: once each time an upload (Upload &amp; Publish, or the console's upload) ends, its outcome is shown and the
+    /// list is reloaded (after the running operation, if any), so the entry
+    /// and its current state appear (Publish when it is private). Nothing else is sent.
+    /// </summary>
+    private void RefreshAfterHumanUpload()
     {
-        ProcessCompletions();
-        // A capture that was not uploaded is discarded (its working file too),
-        // and with it its own review message; no other message.
-        if (!Busy && plan is not null)
+        if (connection.HumanShared is not { } run)
+            return;
+        var ended = run.UploadsEnded;
+        if (uploadsSeen is not { } seen)
         {
-            DiscardPlan();
-            message = AppearanceOperationText.AfterCloseDiscard(message, planMessage);
-            planMessage = null;
+            uploadsSeen = ended;
+            return;
         }
-        // A copy still asking the server is cancelled; once Glamourer is
-        // called the attempt finishes on its own (no partial step).
-        if (copyRunning)
-            operation?.Cancel();
-        confirmCopy = null;
+        if (ended == seen)
+            return;
+        uploadsSeen = ended;
+        if (run.LastUpload is { } line)
+            message.Set("Last upload: " + line);
+        if (Busy)
+            refreshAfter = true;
+        else
+            Refresh(afterOperation: true);
     }
+
+    /// <summary>The main window closed: finished operations are applied; nothing else changes.</summary>
+    internal void MainWindowClosed() => ProcessCompletions();
 
     private void DrawUsage()
     {
@@ -171,250 +196,166 @@ internal sealed class AppearanceWindow
         if (usage is { } current)
         {
             ImGui.TextUnformatted(
-                $"Storage: {AppearanceCaptureText.Size(current.UsedBytes)} of {AppearanceCaptureText.Size(current.QuotaBytes)} used · " +
+                $"Server storage: {AppearanceCaptureText.Size(current.UsedBytes)} of {AppearanceCaptureText.Size(current.QuotaBytes)} used · " +
                 $"{current.Entries} of {current.EntryLimit} entries");
         }
         else
         {
-            ImGui.TextDisabled("Storage: could not be read (press Refresh).");
+            ImGui.TextDisabled("Server storage: could not be read (press Refresh).");
         }
-    }
-
-    private void DrawCapture(AppearanceAuthoring authoring)
-    {
-        ImGui.TextUnformatted("Capture");
-        ImGui.TextWrapped(AppearanceCaptureText.ReadOnlyNote);
-        // One line per missing plugin, saying what it disables (no banner),
-        // also while a capture is under review (Make a copy is below).
-        foreach (var line in allowed.MissingLines)
-        {
-            ImGui.PushTextWrapPos(0f);
-            ImGui.TextColored(Waiting, line);
-            ImGui.PopTextWrapPos();
-        }
-        if (plan is { } current)
-        {
-            DrawSummary(authoring, current);
-            return;
-        }
-        using (ImRaii.Disabled(Busy || !allowed.CanCaptureCurrent))
-        {
-            if (ImGui.Button("Capture my current character"))
-                Run("Reading your appearance...", authoring.CaptureCurrentCharacterAsync, OnCaptured);
-        }
-        ImGui.SameLine();
-        using (ImRaii.Disabled(Busy || !allowed.CanUseSavedDesigns))
-        {
-            if (ImGui.Button("Load saved Glamourer designs"))
-                Run("Reading your saved designs...", authoring.ListDesignsAsync, OnDesigns);
-        }
-        if (designs.Count == 0)
-            return;
-        ImGui.TextDisabled($"A saved design is captured as Glamourer state only ({AppearanceCaptureText.StateOnlyLabel}).");
-        using (var child = ImRaii.Child("##appearance-designs", new Vector2(-1, 140), true))
-        {
-            if (child.Success)
-            {
-                foreach (var design in designs)
-                {
-                    using var id = ImRaii.PushId(design.Id.ToString("N"));
-                    if (ImGui.Selectable($"{design.Name}##design", selectedDesign == design.Id))
-                        selectedDesign = design.Id;
-                }
-            }
-        }
-        var chosen = designs.FirstOrDefault(design => design.Id == selectedDesign);
-        using (ImRaii.Disabled(Busy || chosen is null || !allowed.CanUseSavedDesigns))
-        {
-            if (ImGui.Button("Capture design (state only)") && chosen is not null)
-                Run("Reading the design...", token => authoring.CaptureDesignAsync(chosen, token), OnCaptured);
-        }
-    }
-
-    private void DrawSummary(AppearanceAuthoring authoring, AppearanceCapturePlan current)
-    {
-        ImGui.Spacing();
-        ImGui.TextColored(current.StateOnly ? Waiting : Good, AppearanceCaptureText.Title(current));
-        if (!current.CanUpload)
-        {
-            ImGui.TextColored(Bad, AppearanceCaptureText.Refusal(current.Refusal, current.ConflictingGamePath));
-            DrawExcluded(current);
-            using (ImRaii.Disabled(Busy))
-            {
-                if (ImGui.Button("Discard"))
-                    DiscardPlan();
-            }
-            return;
-        }
-
-        ImGui.TextWrapped(AppearanceCaptureText.Disclosure(current));
-        if (!current.StateOnly)
-        {
-            var types = string.Join(", ", current.FilesByType.OrderBy(pair => pair.Key, StringComparer.Ordinal)
-                .Select(pair => $"{pair.Value} {pair.Key}"));
-            ImGui.TextUnformatted($"{current.FileCount} game paths from {current.DistinctFiles} distinct files ({types}); " +
-                $"{AppearanceCaptureText.Size(current.TotalBytes)} in total.");
-            ImGui.TextDisabled($"Unmodified game files in use (not uploaded): {current.VanillaPaths}");
-        }
-        foreach (var warning in AppearanceCaptureText.Warnings(current))
-            ImGui.TextColored(Waiting, warning);
-        if (!current.StateOnly && ImGui.CollapsingHeader($"Files to upload ({current.FileCount})##appearance-included"))
-        {
-            using var child = ImRaii.Child("##appearance-included-list", new Vector2(-1, 160), true);
-            if (child.Success)
-            {
-                foreach (var file in current.Manifest!.Files)
-                    ImGui.TextUnformatted($"{file.GamePath}  ({AppearanceCaptureText.Size(file.Content.Size)})");
-            }
-        }
-        DrawExcluded(current);
-
-        ImGui.Spacing();
-        using (ImRaii.Disabled(Busy))
-        {
-            if (ImGui.RadioButton("New entry", !asRevision))
-                asRevision = false;
-            ImGui.SameLine();
-            if (ImGui.RadioButton("Revision of one of my entries", asRevision))
-                asRevision = true;
-            if (!asRevision)
-            {
-                ImGui.SetNextItemWidth(320);
-                ImGui.InputText("Name", ref newName, 64);
-            }
-            else
-            {
-                DrawRevisionTargets();
-            }
-            var ready = asRevision ? revisionTarget is not null : AppearanceAuthoring.IsValidName(newName);
-            using (ImRaii.Disabled(!ready))
-            {
-                if (ImGui.Button("Confirm and upload"))
-                {
-                    var target = asRevision ? AppearanceUploadTarget.Revision(revisionTarget!.Value) : AppearanceUploadTarget.NewEntry(newName);
-                    Volatile.Write(ref uploadPhase, -1);
-                    Run("Checking that your appearance has not changed...",
-                        token => authoring.UploadAsync(current, target, token, phase => Volatile.Write(ref uploadPhase, (int)phase)), OnUploaded);
-                }
-            }
-            ImGui.SameLine();
-            if (ImGui.Button("Discard"))
-                DiscardPlan();
-        }
-    }
-
-    private void DrawRevisionTargets()
-    {
-        var self = connection.Service.SelfUserId;
-        var mine = bundles.Where(bundle => self is { } user && bundle.Owner == user.Value).ToList();
-        if (mine.Count == 0)
-        {
-            ImGui.TextDisabled("You have no entries to revise.");
-            return;
-        }
-        ImGui.TextDisabled("Choose the entry this revises (it keeps that entry's name and published state):");
-        using var child = ImRaii.Child("##appearance-revision", new Vector2(-1, 110), true);
-        if (!child.Success)
-            return;
-        foreach (var bundle in mine)
-        {
-            using var id = ImRaii.PushId("rev-" + bundle.BundleId.Value);
-            if (ImGui.Selectable($"{Label(bundle)}##revision", revisionTarget == bundle.BundleId))
-                revisionTarget = bundle.BundleId;
-        }
-    }
-
-    private static void DrawExcluded(AppearanceCapturePlan current)
-    {
-        if (current.Excluded.Count == 0 || !ImGui.CollapsingHeader($"Excluded files ({current.Excluded.Count})##appearance-excluded"))
-            return;
-        using var child = ImRaii.Child("##appearance-excluded-list", new Vector2(-1, 140), true);
-        if (!child.Success)
-            return;
-        foreach (var item in current.Excluded)
-            ImGui.TextUnformatted($"{item.GamePath}: {AppearanceCaptureText.Exclusion(item.Reason)}");
+        HumanLookControls.Info(ServerStorageNote);
     }
 
     private void DrawEntries(AppearanceAuthoring authoring, RscUserId? self)
     {
         var mine = bundles.Where(bundle => self is { } user && bundle.Owner == user.Value).ToList();
         var others = bundles.Where(bundle => self is not { } user || bundle.Owner != user.Value).ToList();
+        // T-1 r1: a selection whose entry is gone is dropped, with any edit or delete state that belonged to it.
+        var chosenMine = selectedMine is { } mineId ? mine.FirstOrDefault(bundle => bundle.BundleId == mineId) : null;
+        if (chosenMine is null)
+            SelectMine(null);
+        var chosenOther = selectedOther is { } otherId ? others.FirstOrDefault(bundle => bundle.BundleId == otherId) : null;
+        if (chosenOther is null)
+            selectedOther = null;
 
         ImGui.TextUnformatted($"My appearances ({mine.Count})");
         ImGui.TextDisabled(AppearanceCaptureText.UnpublishNotice);
-        foreach (var bundle in mine)
-            DrawOwnEntry(authoring, bundle);
-
-        ImGui.Spacing();
-        ImGui.TextUnformatted($"Published by others in the group ({others.Count})");
-        foreach (var bundle in others)
+        // Grouped revision C5 (item 4): disconnected or not signed in is its own state, not an empty list.
+        if (UiText.NotCurrent(HumanUploadGate.Refusal(connection.Service.Status.State, self)) is { } stale)
+            ImGui.TextColored(Waiting, stale);
+        // T-1: a name search and the folder filter, then a list of bounded height.
+        ImGui.SetNextItemWidth(UiText.Scaled(220));
+        ImGui.InputTextWithHint("##mine-search", "Search my appearances by name", ref mineSearch, 64);
+        ImGui.SameLine();
+        DrawFolderFilter(mine);
+        var shownMine = mine.Where(bundle => AppearanceListFilter.Matches(bundle.Name, mineSearch) &&
+            AppearanceListFilter.InFolder(bundle.Folder, folderFilter)).ToList();
+        ImGui.TextDisabled(UiText.ListLine("entries", mine.Count, shownMine.Count, "Upload & Publish in Saved looks adds one."));
+        // T-1 r1: compact rows only; choosing one sends nothing. Its details and actions are drawn below the list.
+        using (var list = ImRaii.Child("##mine-list", new Vector2(-1, UiText.Scaled(180)), true))
         {
-            using var id = ImRaii.PushId("other-" + bundle.BundleId.Value);
-            ImGui.TextUnformatted(Label(bundle));
-            ImGui.SameLine();
-            ImGui.TextDisabled($"by {OwnerLabel(bundle)} · {AppearanceCaptureText.Size(bundle.TotalBytes)}");
-            // Only another member's published entry, and only while this
-            // account's own id is known (fails closed otherwise).
-            if (connection.AppearanceCopy is not { } copier || self is not { } user || bundle.Owner == user.Value || !bundle.Published)
-                continue;
-            if (confirmCopy == bundle.BundleId)
+            if (list.Success)
             {
-                DrawCopyConfirmation(copier, bundle);
-            }
-            else
-            {
-                using (ImRaii.Disabled(Busy || !allowed.CanCopy))
+                foreach (var bundle in shownMine)
                 {
-                    if (ImGui.Button(AppearanceCaptureText.CopyButton))
-                        confirmCopy = bundle.BundleId;
+                    var human = formats.ContainsKey(bundle.BundleId) && HumanRow(bundle, self).IsHumanLook;
+                    if (Row("mine-" + bundle.BundleId.Value, selectedMine == bundle.BundleId,
+                            $"{Label(bundle)} · {(bundle.Published ? "published" : "private")}{(human ? " · " + HumanLookCatalogue.Kind : string.Empty)} · " +
+                            FolderText(bundle.Folder)))
+                        SelectMine(bundle.BundleId);
                 }
             }
         }
-    }
+        // T-1 r2: resolved again after the rows, so a row clicked this frame is the one whose details and actions follow.
+        chosenMine = selectedMine is { } clickedMine ? mine.FirstOrDefault(bundle => bundle.BundleId == clickedMine) : null;
+        if (chosenMine is not null)
+            DrawOwnEntry(authoring, chosenMine);
+        else
+            ImGui.TextDisabled("Choose an entry in the list to see its details and actions.");
 
-    private void DrawCopyConfirmation(AppearanceCopier copier, AppearanceBundleSummary bundle)
-    {
-        ImGui.Indent(0f);
-        ImGui.PushTextWrapPos(0f);
-        ImGui.TextUnformatted($"Make a copy of \"{Label(bundle)}\" by {OwnerLabel(bundle)} in your Glamourer?");
-        foreach (var fact in AppearanceCaptureText.CopyFacts)
-            ImGui.TextUnformatted("- " + fact);
-        ImGui.PopTextWrapPos();
-        using (ImRaii.Disabled(Busy || !allowed.CanCopy))
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.TextUnformatted($"Published by others in the group ({others.Count})");
+        ImGui.SetNextItemWidth(UiText.Scaled(220));
+        ImGui.InputTextWithHint("##others-search", "Search by name", ref othersSearch, 64);
+        var shownOthers = others.Where(bundle => AppearanceListFilter.Matches(bundle.Name, othersSearch)).ToList();
+        ImGui.TextDisabled(UiText.ListLine("published looks", others.Count, shownOthers.Count, string.Empty));
+        using (var list = ImRaii.Child("##others-list", new Vector2(-1, UiText.Scaled(150)), true))
         {
-            if (ImGui.Button("Create the copy"))
+            if (list.Success)
             {
-                // One confirmation, one attempt: the confirmation closes on its
-                // first click, the window runs one operation at a time, and the
-                // copier refuses a second attempt while one runs.
-                confirmCopy = null;
-                copyResult = null;
-                copyRunning = true;
-                Run("Making a copy in Glamourer...", token => copier.CopyAsync(bundle, token), OnCopied);
+                foreach (var bundle in shownOthers)
+                {
+                    if (Row("other-" + bundle.BundleId.Value, selectedOther == bundle.BundleId, $"{Label(bundle)} · by {OwnerLabel(bundle)}"))
+                        selectedOther = bundle.BundleId;
+                }
             }
         }
+        // Others' entries stay read-only: details only, no action. T-1 r2: resolved again after the rows, as above.
+        chosenOther = selectedOther is { } clickedOther ? others.FirstOrDefault(bundle => bundle.BundleId == clickedOther) : null;
+        if (chosenOther is not null)
+            DrawOtherDetails(chosenOther, self);
+    }
+
+    /// <summary>
+    /// T-1 r1: one compact selectable row. Its ImGui identity is
+    /// <paramref name="identity"/> (the bundle id), and its text is drawn
+    /// literally, so a name or folder holding "##" is shown in full.
+    /// </summary>
+    private static bool Row(string identity, bool selected, string text)
+    {
+        using var id = ImRaii.PushId(identity);
+        var pressed = ImGui.Selectable("##row", selected);
         ImGui.SameLine();
-        if (ImGui.Button("Cancel##copy"))
-            confirmCopy = null;
-        ImGui.Unindent(0f);
+        ImGui.TextUnformatted(text);
+        return pressed;
     }
 
-    private void DrawCopyResult(string result)
+    /// <summary>T-1 r1: changing (or losing) My appearances' selection drops the drafts and an armed delete.</summary>
+    private void SelectMine(ContentHash? bundleId)
     {
-        ImGui.PushTextWrapPos(0f);
-        ImGui.TextUnformatted(result);
-        foreach (var fact in AppearanceCaptureText.CopyFacts)
-            ImGui.TextUnformatted("- " + fact);
-        ImGui.PopTextWrapPos();
-        if (ImGui.Button("Dismiss##copy-result"))
-            copyResult = null;
+        if (selectedMine == bundleId)
+            return;
+        selectedMine = bundleId;
+        confirmDelete = null;
+        renameDrafts.Clear();
+        folderDrafts.Clear();
     }
 
-    private void OnCopied(AppearanceCopyOutcome outcome)
+    /// <summary>T-1 r1: another member's entry, read-only.</summary>
+    private void DrawOtherDetails(AppearanceBundleSummary bundle, RscUserId? self)
     {
-        copyRunning = false;
-        copyResult = AppearanceCaptureText.CopyResult(outcome);
+        using var id = ImRaii.PushId("other-details");
+        ImGui.Separator();
+        ImGui.TextUnformatted(Label(bundle));
+        // I1: another member's human look is labelled as one (it is used for human actors).
+        if (formats.ContainsKey(bundle.BundleId) && HumanRow(bundle, self).IsHumanLook)
+        {
+            ImGui.SameLine();
+            ImGui.TextColored(Waiting, HumanLookCatalogue.Kind);
+        }
+        ImGui.TextDisabled($"by {OwnerLabel(bundle)} · {AppearanceCaptureText.Size(bundle.TotalBytes)} · " +
+            $"created {bundle.CreatedAt.ToLocalTime().ToString("g", CultureInfo.CurrentCulture)} · {FolderText(bundle.Folder)}");
+        if (bundle.Description.Length > 0)
+        {
+            ImGui.PushTextWrapPos(0f);
+            ImGui.TextUnformatted(bundle.Description);
+            ImGui.PopTextWrapPos();
+        }
     }
+
+    /// <summary>
+    /// T-1: My appearances' folder filter: all folders, no folder, or one
+    /// folder in use (exactly as stored). A chosen folder that is no longer
+    /// in use falls back to all folders. T-1 r1: the combo is an arrow only
+    /// and the current filter is drawn beside it literally; each folder row
+    /// has its own index identity and literal text, so "##" is shown as typed.
+    /// </summary>
+    private void DrawFolderFilter(IReadOnlyList<AppearanceBundleSummary> mine)
+    {
+        var folders = AppearanceListFilter.Folders(mine.Select(bundle => bundle.Folder));
+        if (folderFilter is { Length: > 0 } current && !folders.Contains(current, StringComparer.Ordinal))
+            folderFilter = null;
+        // T-1 r2: a successful BeginCombo makes its popup the current window, so the options and EndCombo come
+        // first, and the caption is drawn after them, back in the parent window.
+        if (ImGui.BeginCombo("##mine-folder", string.Empty, ImGuiComboFlags.NoPreview))
+        {
+            if (Row("folder-all", folderFilter is null, "All folders"))
+                folderFilter = null;
+            if (Row("folder-none", folderFilter is { Length: 0 }, "No folder"))
+                folderFilter = string.Empty;
+            for (var index = 0; index < folders.Count; index++)
+            {
+                if (Row("folder-" + index.ToString(CultureInfo.InvariantCulture), folderFilter == folders[index], folders[index]))
+                    folderFilter = folders[index];
+            }
+            ImGui.EndCombo();
+        }
+        ImGui.SameLine();
+        ImGui.TextUnformatted("Folder: " + (folderFilter is null ? "All folders" : folderFilter.Length == 0 ? "No folder" : folderFilter));
+    }
+
+    private static string FolderText(string? folder) => string.IsNullOrEmpty(folder) ? "no folder" : "folder " + folder;
 
     private void DrawOwnEntry(AppearanceAuthoring authoring, AppearanceBundleSummary bundle)
     {
@@ -426,28 +367,44 @@ internal sealed class AppearanceWindow
             ImGui.TextColored(Good, "published to the group");
         else
             ImGui.TextDisabled("private");
-        ImGui.TextDisabled($"{AppearanceCaptureText.Size(bundle.TotalBytes)} · created {bundle.CreatedAt.ToLocalTime().ToString("g", CultureInfo.CurrentCulture)}");
+        var human = HumanRow(bundle, connection.Service.SelfUserId);
+        if (human.IsHumanLook)
+        {
+            ImGui.SameLine();
+            ImGui.TextColored(Waiting, HumanLookCatalogue.Kind);
+        }
+        ImGui.TextDisabled($"{AppearanceCaptureText.Size(bundle.TotalBytes)} · created {bundle.CreatedAt.ToLocalTime().ToString("g", CultureInfo.CurrentCulture)} · " +
+            FolderText(bundle.Folder));
 
         using var disabled = ImRaii.Disabled(Busy);
         if (!renameDrafts.TryGetValue(bundle.BundleId, out var draft))
             draft = bundle.Name;
-        ImGui.SetNextItemWidth(240);
+        ImGui.SetNextItemWidth(UiText.Scaled(240));
         if (ImGui.InputText("##name", ref draft, 64))
             renameDrafts[bundle.BundleId] = draft;
         ImGui.SameLine();
-        using (ImRaii.Disabled(!AppearanceAuthoring.IsValidName(draft) || draft.Trim() == bundle.Name))
+        var renameBlock = UiText.RenameBlock(AppearanceAuthoring.IsValidName(draft), draft.Trim() == bundle.Name);
+        using (ImRaii.Disabled(renameBlock is not null))
         {
             if (ImGui.Button("Rename"))
             {
                 var name = draft.Trim();
-                Edit("Renaming...", token => authoring.Client.UpdateBundleAsync(bundle.BundleId, new AppearanceBundleEdit(Name: name), token), "Renamed.");
+                Edit(authoring, "Renaming...", token => authoring.Client.UpdateBundleAsync(bundle.BundleId, new AppearanceBundleEdit(Name: name), token), "Renamed.");
             }
         }
-        ImGui.SameLine();
+        // Grouped revision C5 (item 1): the disabled Rename says why.
+        if (renameBlock is not null)
+            HumanLookControls.ItemTooltip(renameBlock);
+        DrawMove(authoring, bundle);
+        if (human.IsHumanLook)
+        {
+            DrawHumanLookOperations(authoring, human);
+            return;
+        }
         if (ImGui.Button(bundle.Published ? "Unpublish" : "Publish to the group"))
         {
             var published = !bundle.Published;
-            Edit(published ? "Publishing..." : "Unpublishing...",
+            Edit(authoring, published ? "Publishing..." : "Unpublishing...",
                 token => authoring.Client.UpdateBundleAsync(bundle.BundleId, new AppearanceBundleEdit(Published: published), token),
                 published ? "Published to the group." : "Unpublished. " + AppearanceCaptureText.UnpublishNotice);
         }
@@ -457,17 +414,136 @@ internal sealed class AppearanceWindow
             if (ImGui.Button("Really delete"))
             {
                 confirmDelete = null;
-                Edit("Deleting...", token => authoring.Client.DeleteBundleAsync(bundle.BundleId, token), "Deleted.");
+                Edit(authoring, "Deleting...", token => authoring.Client.DeleteBundleAsync(bundle.BundleId, token), "Deleted.");
             }
             ImGui.SameLine();
             if (ImGui.Button("Keep"))
                 confirmDelete = null;
+            // Grouped revision C5 (item 5): the question names the entry and the scope.
+            ImGui.TextColored(Waiting, UiText.DeleteEntryQuestion(Label(bundle)));
         }
         else if (ImGui.Button("Delete"))
         {
             confirmDelete = bundle.BundleId;
         }
     }
+
+    /// <summary>
+    /// T-1 (F0): the folder box and Move. Move sends only Folder (empty
+    /// clears it), checked first by the server's recorded rule; the server
+    /// checks again and its answer is shown as it is, with no retry.
+    /// </summary>
+    private void DrawMove(AppearanceAuthoring authoring, AppearanceBundleSummary bundle)
+    {
+        var stored = bundle.Folder ?? string.Empty;
+        if (!folderDrafts.TryGetValue(bundle.BundleId, out var draft))
+            draft = stored;
+        ImGui.SetNextItemWidth(240);
+        if (ImGui.InputTextWithHint("##folder", "Folder (empty: no folder)", ref draft, 256))
+            folderDrafts[bundle.BundleId] = draft;
+        ImGui.SameLine();
+        var refusal = AppearanceFolderName.Refusal(draft);
+        var unchanged = string.Equals(draft, stored, StringComparison.Ordinal);
+        using (ImRaii.Disabled(refusal is not null || unchanged))
+        {
+            if (ImGui.Button("Move") && refusal is null && !unchanged)
+            {
+                var folder = draft;
+                Edit(authoring, folder.Length == 0 ? "Removing from its folder..." : "Moving...",
+                    token => authoring.Client.UpdateBundleAsync(bundle.BundleId, new AppearanceBundleEdit(Folder: folder), token),
+                    folder.Length == 0 ? "Removed from its folder." : $"Moved to the folder \"{folder}\".");
+            }
+        }
+        HumanLookControls.ItemTooltip(refusal is { } why ? "Move: " + why + "."
+            : unchanged ? "Type a folder name (empty: no folder), then press Move. " + MoveNote
+            : MoveNote);
+        if (refusal is not null)
+        {
+            ImGui.SameLine();
+            ImGui.TextColored(Waiting, refusal);
+        }
+    }
+
+    /// <summary>
+    /// I1: an own human look's operations, each one request kind: Publish
+    /// (only Published: true), Unpublish (only Published: false; the look
+    /// stays), Delete (confirmed; the only delete). A 409 is shown as its
+    /// reason and nothing is retried. Use in Actors only chooses the look.
+    /// </summary>
+    private void DrawHumanLookOperations(AppearanceAuthoring authoring, HumanLookRow human)
+    {
+        var bundle = human.Bundle;
+        // I1 r1 (A6): a courtesy guard from the human host's last snapshot of this scene; the server's 409 decides elsewhere and in a race.
+        var usedHere = connection.HumanShared?.HostStatus.UsedHere(bundle.BundleId) == true;
+        if (!bundle.Published)
+        {
+            if (ImGui.Button("Publish"))
+                Run(authoring, "Publishing...", token => HumanLookCatalogue.PublishAsync(authoring.Client, bundle.BundleId, token),
+                    result => HumanLookDone(result, "Published to the group. It can now be placed from Actors."));
+        }
+        else
+        {
+            using (ImRaii.Disabled(usedHere))
+            {
+                if (ImGui.Button("Unpublish") && !usedHere)
+                    Run(authoring, "Unpublishing...", token => HumanLookCatalogue.UnpublishAsync(authoring.Client, bundle.BundleId, token),
+                        result => HumanLookDone(result, "Unpublished. The look stays in your catalogue, private."));
+            }
+            // Grouped revision C5 (item 1).
+            if (usedHere)
+                HumanLookControls.ItemTooltip(UiText.UsedHere);
+        }
+        ImGui.SameLine();
+        if (usedHere && confirmDelete == bundle.BundleId)
+            confirmDelete = null;
+        if (confirmDelete == bundle.BundleId)
+        {
+            if (ImGui.Button("Really delete"))
+            {
+                confirmDelete = null;
+                Run(authoring, "Deleting...", token => HumanLookCatalogue.DeleteAsync(authoring.Client, bundle.BundleId, token),
+                    result => HumanLookDone(result, "Deleted."));
+            }
+            ImGui.SameLine();
+            if (ImGui.Button("Keep"))
+                confirmDelete = null;
+            // Grouped revision C5 (item 5).
+            ImGui.TextColored(Waiting, UiText.DeleteEntryQuestion(Label(bundle)));
+        }
+        else
+        {
+            using (ImRaii.Disabled(usedHere))
+            {
+                if (ImGui.Button("Delete") && !usedHere)
+                    confirmDelete = bundle.BundleId;
+            }
+            // Grouped revision C5 (item 1).
+            if (usedHere)
+                HumanLookControls.ItemTooltip(UiText.UsedHere);
+        }
+        if (HumanLookSelection.CanUseInActors(human, connection.Service.SelfUserId))
+        {
+            ImGui.SameLine();
+            if (ImGui.Button("Use in Actors"))
+            {
+                connection.HumanLooks.Choose(bundle.BundleId);
+                message.Set($"\"{HumanLookChoice.Name(human)}\" is chosen for Actors: open Actors and press Place human here.");
+            }
+        }
+        if (usedHere)
+            ImGui.TextColored(Waiting, HumanLookCatalogue.UsedHere);
+    }
+
+    private void HumanLookDone(AppearanceTransferResult result, string success)
+    {
+        message.Set(HumanLookCatalogue.Outcome(result, success), superseded: !result.Succeeded);
+        refreshAfter = true;
+    }
+
+    /// <summary>I1: the bundle's classification from its recorded manifest format (unclassified while unread).</summary>
+    private HumanLookRow HumanRow(AppearanceBundleSummary bundle, RscUserId? self) =>
+        new(bundle, formats.TryGetValue(bundle.BundleId, out var format) ? format : null,
+            self is { IsValid: true } me && bundle.Owner == me.Value);
 
     private string Label(AppearanceBundleSummary bundle)
     {
@@ -480,115 +556,72 @@ internal sealed class AppearanceWindow
     private string OwnerLabel(AppearanceBundleSummary bundle) =>
         connection.Service.OwnerDisplayName(new RscUserId(bundle.Owner)) ?? bundle.Owner;
 
-    private void OnCaptured(AppearanceCaptureOutcome outcome)
-    {
-        if (outcome.Status != AppearanceReadStatus.Ok || outcome.Plan is null)
+    private void Edit(AppearanceAuthoring authoring, string label, Func<CancellationToken, Task<AppearanceTransferResult>> action, string success) =>
+        Run(authoring, label, action, result =>
         {
-            message = AppearanceCaptureText.Read(outcome.Status);
-            return;
-        }
-        DiscardPlan();
-        plan = outcome.Plan;
-        // A neutral default: the local design name is selection data and goes
-        // to the server only if the owner types it as the entry's name.
-        newName = outcome.Plan.Source == AppearanceCaptureSource.SavedDesign ? DesignEntryDefaultName : NewEntryDefaultName;
-        asRevision = false;
-        revisionTarget = null;
-        message = outcome.Plan.CanUpload
-            ? "Review what would be uploaded, then confirm or discard."
-            : AppearanceCaptureText.Refusal(outcome.Plan.Refusal, outcome.Plan.ConflictingGamePath);
-        planMessage = message;
-    }
-
-    private void OnDesigns(AppearanceReadResult<IReadOnlyList<AppearanceDesignEntry>> result)
-    {
-        if (!result.Ok)
-        {
-            message = AppearanceCaptureText.Read(result.Status);
-            return;
-        }
-        designs = result.Value!.OrderBy(design => design.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
-        message = designs.Count == 0 ? "You have no saved Glamourer designs." : null;
-    }
-
-    private void OnUploaded(AppearanceUploadOutcome outcome)
-    {
-        if (outcome.Result.Status == AppearanceTransferStatus.CaptureChanged)
-        {
-            // The summary no longer describes the appearance: it is invalidated.
-            DiscardPlan();
-            message = outcome.Result.Message;
-            return;
-        }
-        if (!outcome.Result.Succeeded)
-        {
-            // The capture stays for another try (or discard); nothing was committed.
-            message = outcome.Result.Message;
-            return;
-        }
-        DiscardPlan();
-        message = outcome.Revision
-            ? "Revised. The entry keeps its name and published state."
-            : outcome.AlreadyExisted
-                ? outcome.NameApplied
-                    ? "This appearance was already uploaded but unnamed; it now has the name you chose. Its published state is unchanged."
-                    : "This appearance is already one of your entries. Nothing new was created; its name and published state are unchanged."
-                : outcome.NameApplied
-                    ? "Uploaded. The entry is private until you publish it."
-                    : "Uploaded, but the name could not be set; the entry is private and unnamed.";
-        refreshAfter = true;
-    }
-
-    private void DiscardPlan()
-    {
-        plan?.Dispose();
-        plan = null;
-    }
-
-    private void Edit(string label, Func<CancellationToken, Task<AppearanceTransferResult>> action, string success) =>
-        Run(label, action, result =>
-        {
-            message = result.Succeeded ? success : result.Message;
+            message.Set(result.Succeeded ? success : result.Message, superseded: !result.Succeeded);
             refreshAfter = true;
         });
 
-    /// <summary>Reloads usage and the entry list (and which entries carry files).</summary>
-    private void Refresh()
+    /// <summary>
+    /// Reloads usage and the entry list (and which entries carry files).
+    /// U-T1-2: a successful load clears a message it superseded (an earlier
+    /// failed load's or a refused transfer's), unless it is the reload that
+    /// follows that very operation (<paramref name="afterOperation"/>), whose result stays shown.
+    /// </summary>
+    private void Refresh(bool afterOperation = false)
     {
         if (Busy || connection.Appearance is not { } authoring)
             return;
         var known = fileCounts.Keys.ToHashSet();
-        Run("Loading appearances...", async token =>
+        // I1 r1: the rows are applied for the account this load ran as, and only if no newer load was applied first.
+        var lookTicket = connection.HumanLooks.BeginLoad();
+        var loadedAs = connection.Service.SelfUserId;
+        Run(authoring, "Loading appearances...", async token =>
         {
             var usageRead = await authoring.Client.GetUsageAsync(token).ConfigureAwait(false);
             var list = await authoring.Client.ListBundlesAsync(token).ConfigureAwait(false);
             var counts = new Dictionary<ContentHash, int>();
+            var read = new Dictionary<ContentHash, int>();
             if (list.Result.Succeeded)
             {
                 foreach (var bundle in list.Bundles.Where(bundle => !known.Contains(bundle.BundleId)))
                 {
-                    var manifest = await authoring.Client.GetManifestAsync(bundle.BundleId, token).ConfigureAwait(false);
-                    if (manifest.Manifest is { } read)
-                        counts[bundle.BundleId] = read.Files.Count;
+                    // I1: format-3 manifests are read too, only to classify human looks (the listing carries no format).
+                    var manifest = await authoring.Client.GetManifestAsync(bundle.BundleId, token, AppearanceManifestReadOptions.AllowHumanPackages)
+                        .ConfigureAwait(false);
+                    if (manifest.Manifest is { } current)
+                    {
+                        counts[bundle.BundleId] = current.Files.Count;
+                        read[bundle.BundleId] = current.FormatVersion;
+                    }
                 }
             }
-            return (usageRead, list, counts);
+            return (usageRead, list, counts, read);
         }, loaded =>
         {
             if (loaded.usageRead.Usage is { } current)
                 usage = current;
             if (!loaded.list.Result.Succeeded)
             {
-                message = loaded.list.Result.Message;
+                message.Set(loaded.list.Result.Message, superseded: true);
                 return;
             }
             bundles = loaded.list.Bundles;
             renameDrafts.Clear();
+            folderDrafts.Clear();
             var present = bundles.Select(bundle => bundle.BundleId).ToHashSet();
             foreach (var stale in fileCounts.Keys.Where(id => !present.Contains(id)).ToList())
                 fileCounts.Remove(stale);
             foreach (var (id, count) in loaded.counts)
                 fileCounts[id] = count;
+            foreach (var stale in formats.Keys.Where(id => !present.Contains(id)).ToList())
+                formats.Remove(stale);
+            foreach (var (id, format) in loaded.read)
+                formats[id] = format;
+            if (!afterOperation)
+                message.LoadSucceeded();
+            connection.HumanLooks.CompleteLoad(lookTicket, loadedAs, bundles.Select(bundle => HumanRow(bundle, loadedAs)).ToArray());
         }, keepMessage: true);
     }
 
@@ -596,7 +629,9 @@ internal sealed class AppearanceWindow
     /// Runs one operation at a time off the framework thread; Cancel stops it.
     /// The completion is queued and applied on the draw thread.
     /// </summary>
-    private void Run<T>(string label, Func<CancellationToken, Task<T>> action, Action<T> completed, bool keepMessage = false)
+    /// <param name="authoring">The authoring instance <paramref name="action"/> uses, as the draw captured it (Codex's review of
+    /// 57aab98: never read again here, so the session checked is the session used).</param>
+    private void Run<T>(AppearanceAuthoring authoring, string label, Func<CancellationToken, Task<T>> action, Action<T> completed, bool keepMessage = false)
     {
         if (busyLabel is not null)
             return;
@@ -604,18 +639,27 @@ internal sealed class AppearanceWindow
         var cancel = new CancellationTokenSource();
         operation = cancel;
         if (!keepMessage)
-            message = null;
+            message.Set(null);
+        // Live data root (design r6, section 4): the session this draw read, passed in with the action that uses it; the operation
+        // runs only in that same session.
+        var captured = authoring;
         _ = Task.Run(async () =>
         {
             Action apply;
             try
             {
+                // One top-level storage operation (it waits while a data root switch holds the latch).
+                using var storage = await connection.EnterAppearanceAsync(captured, cancel.Token).ConfigureAwait(false);
                 var result = await action(cancel.Token).ConfigureAwait(false);
                 apply = () => completed(result);
             }
             catch (OperationCanceledException)
             {
-                apply = () => message = "Cancelled.";
+                apply = () => message.Set("Cancelled.");
+            }
+            catch (StorageSessionChangedException)
+            {
+                apply = () => message.Set("The data root changed while this started; nothing was sent. Try again.");
             }
             catch (Exception exception) when (exception is not OutOfMemoryException)
             {
@@ -625,7 +669,7 @@ internal sealed class AppearanceWindow
                 apply = () =>
                 {
                     log?.Invoke($"RSC appearance operation \"{label}\" failed ({type}).");
-                    message = AppearanceOperationText.Failed(copyRunning);
+                    message.Set(AppearanceOperationText.FailedText);
                 };
             }
             completions.Enqueue(() =>
@@ -637,23 +681,49 @@ internal sealed class AppearanceWindow
                 catch (Exception exception) when (exception is not OutOfMemoryException)
                 {
                     log?.Invoke($"RSC appearance result could not be applied ({exception.GetType().Name}).");
-                    message = AppearanceOperationText.Failed(copyRunning);
+                    message.Set(AppearanceOperationText.FailedText);
                 }
                 finally
                 {
                     operation = null;
                     busyLabel = null;
-                    copyRunning = false;
-                    Volatile.Write(ref uploadPhase, -1);
                     cancel.Dispose();
                 }
                 // A change was made: reload the list once the operation is over.
                 if (refreshAfter)
                 {
                     refreshAfter = false;
-                    Refresh();
+                    Refresh(afterOperation: true);
                 }
             });
         });
+    }
+}
+
+/// <summary>
+/// U-T1-2: the Appearances tab's one result line. A message from a failed
+/// load or a refused transfer is marked superseded-by-load: the next
+/// successful load (other than the reload that follows that operation)
+/// clears it. Any other result, and a current error, stays until replaced.
+/// </summary>
+internal sealed class AppearanceWindowMessage
+{
+    private bool supersededByLoad;
+
+    internal string? Text { get; private set; }
+
+    internal void Set(string? text, bool superseded = false)
+    {
+        Text = text;
+        supersededByLoad = superseded && text is not null;
+    }
+
+    /// <summary>A load succeeded: a message it superseded is cleared.</summary>
+    internal void LoadSucceeded()
+    {
+        if (!supersededByLoad)
+            return;
+        Text = null;
+        supersededByLoad = false;
     }
 }

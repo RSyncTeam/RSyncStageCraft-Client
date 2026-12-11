@@ -2,6 +2,7 @@ using System.Net.WebSockets;
 using RSyncStageCraft.Core.Authentication;
 using RSyncStageCraft.Core.Protocol;
 using RSyncStageCraft.Core.Receiver;
+using RSyncStageCraft.Core.Diagnostics;
 
 namespace RSyncStageCraft.Core.Connection;
 
@@ -505,7 +506,7 @@ public sealed class ServerConnectionService : IAsyncDisposable
                     selfUserId = signIn.UserId is { } user && new RscUserId(user).IsValid ? new RscUserId(user) : null;
                     selfDisplayName = selfUserId is not null && RscDisplayName.IsValid(signIn.DisplayName) ? signIn.DisplayName : null;
                 }
-                log?.Invoke($"RSC signed in to {endpoint.Host}.");
+                log.Routine($"RSC signed in to {endpoint.Host}.");
                 Publish(new(ServerConnectionState.Syncing, "Signed in. Loading the scene..."));
                 var active = new Connected(connection, socket, session, identity, endpoint.Host);
                 return await SyncAsync(active, token).ConfigureAwait(false);
@@ -628,7 +629,7 @@ public sealed class ServerConnectionService : IAsyncDisposable
                             // The server can no longer continue from this
                             // cursor. A session admits one snapshot, so start
                             // a fresh session for a fresh snapshot.
-                            log?.Invoke($"RSC resync needed ({batch.Status}).");
+                            log.Routine($"RSC resync needed ({batch.Status}).");
                             return Outcome.Restart();
                     }
                     break;
@@ -957,7 +958,7 @@ public sealed class ServerConnectionService : IAsyncDisposable
             status = next;
         }
         if (previous.State != next.State)
-            log?.Invoke($"RSC connection: {next.State}. {next.Detail}");
+            log.Routine($"RSC connection: {next.State}. {next.Detail}");
     }
 
     // Changes to the address or key restart the connection. The key itself is

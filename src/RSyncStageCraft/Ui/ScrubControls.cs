@@ -1,7 +1,5 @@
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
-using Dalamud.Interface;
-using Dalamud.Interface.Components;
 using Dalamud.Interface.Utility.Raii;
 using RSyncStageCraft.Core.Furniture;
 
@@ -23,6 +21,8 @@ internal static class ScrubControls
     internal static readonly Vector4 FacingColor = new(0.90f, 0.72f, 0.30f, 1f);
 
     private const float BarWidth = 3f;
+    private const float BarValueWidth = 80f;
+    internal const float FacingBarMaximum = 359.99f;
     private const string Help = "Drag sideways or scroll to adjust; double-click to type.\nAlt: finer. Shift: coarser.";
 
     /// <summary>True while the mouse is over a scrub field (the window should not scroll with the wheel then).</summary>
@@ -48,44 +48,49 @@ internal static class ScrubControls
     }
 
     /// <summary>
-    /// Facing in degrees, with left/right chevrons for one-degree steps.
-    /// The caller normalizes the result. Returns true when it changed.
+    /// UI 3: a value bar in the style of Brio's animation-speed control (the
+    /// idea only, no code copied): a horizontal bar to drag across
+    /// <paramref name="min"/> to <paramref name="max"/>, and beside it an
+    /// editable box for an exact value. The bar never goes past its range; a
+    /// typed value is passed through and the caller's draft validates or
+    /// normalizes it, as before. Returns true when the value changed.
     /// </summary>
-    internal static bool Facing(string id, ref float degrees, float fieldWidth)
+    internal static bool Bar(string id, ref float value, float min, float max, string format, string tooltip, float totalWidth)
     {
         var changed = false;
-        using (ImRaii.PushId($"{id}-facing"))
+        using (ImRaii.PushId($"{id}-bar"))
         {
-            if (ImGuiComponents.IconButton(FontAwesomeIcon.ChevronLeft))
+            var spacing = ImGui.GetStyle().ItemSpacing.X;
+            var barWidth = MathF.Max(80f, totalWidth - BarValueWidth - spacing);
+            var shown = Math.Clamp(float.IsFinite(value) ? value : min, min, max);
+            ImGui.SetNextItemWidth(barWidth);
+            if (ImGui.SliderFloat("##bar", ref shown, min, max, format, ImGuiSliderFlags.AlwaysClamp | ImGuiSliderFlags.NoInput))
             {
-                degrees -= FurnitureScrub.FacingStep;
+                value = shown;
                 changed = true;
             }
+            // UI 3 r2: the bar and its box are one field for apply-on-release.
+            var active = ImGui.IsItemActive();
+            var hovered = ImGui.IsItemHovered();
+            if (hovered)
+                ImGui.SetTooltip($"{tooltip}\nDrag the bar, or type an exact value in the box.");
+            ImGui.SameLine();
+            ImGui.SetNextItemWidth(BarValueWidth);
+            changed |= ImGui.InputFloat("##value", ref value, 0f, 0f, format);
+            active |= ImGui.IsItemActive();
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Turn 1 degree (decrease)");
-            ImGui.SameLine(0, 2);
-            changed |= Field("value", ref degrees, FacingColor, fieldWidth, FurnitureScrub.FacingStep,
-                FurnitureScrub.FacingDragStep, "%.2f", $"Facing (degrees, 0 to 359.99)\n{Help}");
-            ImGui.SameLine(0, 2);
-            if (ImGuiComponents.IconButton(FontAwesomeIcon.ChevronRight))
             {
-                degrees += FurnitureScrub.FacingStep;
-                changed = true;
+                hovered = true;
+                ImGui.SetTooltip(tooltip);
             }
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Turn 1 degree (increase)");
+            EditControls.RecordField(id, changed, active, hovered, wheel: false);
         }
         return changed;
     }
 
-    /// <summary>
-    /// One scrub field for a light value (brightness, range), with the
-    /// same wheel, drag and typed-entry behaviour as the position fields.
-    /// The caller's draft validates the bounds. Returns true when it changed.
-    /// </summary>
-    internal static bool Value(string id, ref float value, Vector4 color, float width, float step, string format,
-        string tooltip) =>
-        Field(id, ref value, color, width, step, step, format, $"{tooltip}\n{Help}");
+    /// <summary>UI 3: Facing (0 to 359.99 degrees) as a value bar; the caller normalizes the result, as before.</summary>
+    internal static bool FacingBar(string id, ref float degrees, float totalWidth) =>
+        Bar($"{id}-facing", ref degrees, 0f, FacingBarMaximum, "%.2f", "Facing (degrees, 0 to 359.99)", totalWidth);
 
     private static bool Field(string id, ref float value, Vector4 color, float width, float wheelStep, float dragStep,
         string format, string tooltip)
@@ -119,7 +124,9 @@ internal static class ScrubControls
             }
         }
 
-        if (ImGui.IsItemHovered())
+        var hovered = ImGui.IsItemHovered();
+        var wheeled = false;
+        if (hovered)
         {
             AnyHovered = true;
             if (!ImGui.IsItemActive())
@@ -131,9 +138,13 @@ internal static class ScrubControls
                 {
                     value = next;
                     changed = true;
+                    wheeled = true;
                 }
             }
         }
+        // UI 3 r2: each scrub field is its own field for apply-on-release.
+        // UI 3 r3: only an actual wheel step counts as a wheel change.
+        EditControls.RecordField(id, changed, ImGui.IsItemActive(), hovered, wheeled);
         return changed;
     }
 }

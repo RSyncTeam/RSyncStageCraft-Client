@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Numerics;
 using RSyncStageCraft.Core.Actors;
 using RSyncStageCraft.Core.Actors.Humans;
@@ -294,6 +293,12 @@ internal sealed class FakeHumanActorScene : IHumanActorBackend
     /// <summary>The COM index the allocator reports instead of the first free one.</summary>
     public int? CreateReturnsIndex { get; set; }
     public bool CopyCopiesKind { get; set; } = true;
+    /// <summary>G8 r1: the customize write is recorded and not applied.</summary>
+    public bool CustomizeWriteIgnored { get; set; }
+    /// <summary>G8 r1: after the customize write, this index reads back one higher than written.</summary>
+    public int? CustomizeWriteAlsoChanges { get; set; }
+    /// <summary>G8 r1: runs inside a draw request, as a provider subscribed to the creation would (the object is the drawn one).</summary>
+    public Action<Obj>? DuringDraw { get; set; }
     public bool CopyCopiesName { get; set; }
     public bool NameWriteFails { get; set; }
     /// <summary>
@@ -308,6 +313,14 @@ internal sealed class FakeHumanActorScene : IHumanActorBackend
     /// <summary>HV-4: runs inside the home world write, before it lands.</summary>
     public Action? DuringWorldWrite { get; set; }
     public bool DrawAppears { get; set; } = true;
+    /// <summary>I1 r3: the draw object's own placement write is recorded and not applied (what T-I1 observed).</summary>
+    public bool DrawnWriteIgnored { get; set; }
+    /// <summary>I1 r3: a human draw object is reported, but its placement cannot be read.</summary>
+    public bool DrawnReadFails { get; set; }
+    /// <summary>I1 r4: what the drawn placement reads back as, instead of what it is (for example NaN).</summary>
+    public HumanActorPlacement? DrawnReadsAs { get; set; }
+    /// <summary>I1 r4: what an actor's (never the player's) object placement reads back as, instead of what it is.</summary>
+    public HumanActorPlacement? PlacementReadsAs { get; set; }
     /// <summary>Ready-to-draw reads before the first true one.</summary>
     public int ReadyAfter { get; set; }
 
@@ -370,7 +383,7 @@ internal sealed class FakeHumanActorScene : IHumanActorBackend
         if (!byAddress.TryGetValue(address, out var obj))
             return new(-1, 0, 0, -1, null, false, 0, 0, 0, false, null, true);
         return new(obj.GlobalIndex, (ulong)obj.EntityId, obj.EntityId, obj.Kind, obj.Name, obj.Name is not null, obj.World, 0,
-            HumanPuppetFacts.NoOwner, obj.DrawEnabled && (DrawAppears || obj == Player), obj.Customize, obj.Targetable);
+            HumanPuppetFacts.NoOwner, HasHumanModel(obj), (byte[]?)obj.Customize?.Clone(), obj.Targetable);
     }
 
     public void WriteName(nint actor, string name)
@@ -388,6 +401,22 @@ internal sealed class FakeHumanActorScene : IHumanActorBackend
         DuringWorldWrite?.Invoke();
         if (!WorldWriteIgnored)
             obj.World = homeWorld;
+    }
+
+    /// <summary>
+    /// G8 r1: the whole customize write, recorded, and ignored (never applied)
+    /// when <see cref="CustomizeWriteIgnored"/> is set. Like the native one, it
+    /// writes nothing unless given exactly 26 bytes.
+    /// </summary>
+    public void WriteAppearance(nint actor, byte[] customize)
+    {
+        var obj = byAddress[actor];
+        Calls.Add($"customize {obj.GlobalIndex}");
+        if (CustomizeWriteIgnored || customize is not { Length: HumanPuppetFacts.CustomizeLength })
+            return;
+        obj.Customize = (byte[])customize.Clone();
+        if (CustomizeWriteAlsoChanges is { } index)
+            obj.Customize[index]++;
     }
 
     public void CopyCharacter(nint actor, nint source)
@@ -408,7 +437,9 @@ internal sealed class FakeHumanActorScene : IHumanActorBackend
     }
 
     public HumanActorPlacement? ReadPlacement(nint address) =>
-        byAddress.TryGetValue(address, out var obj) ? new HumanActorPlacement(obj.Position, obj.Rotation) : null;
+        !byAddress.TryGetValue(address, out var obj) ? null
+        : obj != Player && PlacementReadsAs is { } reads ? reads
+        : new HumanActorPlacement(obj.Position, obj.Rotation);
 
     public void Place(nint actor, HumanActorPlacement placement)
     {
@@ -417,6 +448,25 @@ internal sealed class FakeHumanActorScene : IHumanActorBackend
         obj.Position = placement.Position;
         obj.Rotation = placement.Rotation;
     }
+
+    /// <summary>I1 r3: the human draw object's placement, separate from the object's; null without one.</summary>
+    public HumanActorPlacement? ReadDrawnPlacement(nint address) =>
+        byAddress.TryGetValue(address, out var obj) && HasHumanModel(obj) && !DrawnReadFails
+            ? DrawnReadsAs ?? new HumanActorPlacement(obj.DrawnPosition, obj.DrawnRotation)
+            : null;
+
+    /// <summary>I1 r3: like the native one, writes nothing without a human draw object.</summary>
+    public void PlaceDrawn(nint actor, HumanActorPlacement placement)
+    {
+        var obj = byAddress[actor];
+        Calls.Add($"place drawn {obj.GlobalIndex}");
+        if (!HasHumanModel(obj) || DrawnWriteIgnored)
+            return;
+        obj.DrawnPosition = placement.Position;
+        obj.DrawnRotation = placement.Rotation;
+    }
+
+    private bool HasHumanModel(Obj obj) => obj.DrawEnabled && (DrawAppears || obj == Player);
 
     public void MakeUntargetable(nint actor)
     {
@@ -447,6 +497,10 @@ internal sealed class FakeHumanActorScene : IHumanActorBackend
         var obj = byAddress[actor];
         Calls.Add($"draw on {obj.GlobalIndex}");
         obj.DrawEnabled = true;
+        // I1 r3: the game builds the draw object where the object stands; later object writes do not move it.
+        obj.DrawnPosition = obj.Position;
+        obj.DrawnRotation = obj.Rotation;
+        DuringDraw?.Invoke(obj);
     }
 
     public void DisableDraw(nint actor)
@@ -481,6 +535,8 @@ internal sealed class FakeHumanActorScene : IHumanActorBackend
         public bool Targetable { get; set; } = true;
         public bool DrawEnabled { get; set; }
         public float Alpha { get; set; } = 1f;
+        /// <summary>I1 r3: where the human draw object is drawn, set when it is built.</summary>
+        public Vector3 DrawnPosition { get; set; }
+        public float DrawnRotation { get; set; }
     }
 }
-#endif

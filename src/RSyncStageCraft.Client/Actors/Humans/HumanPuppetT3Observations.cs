@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Security.Cryptography;
 using System.Text;
 using RSyncStageCraft.Core.Appearance;
@@ -9,7 +8,7 @@ namespace RSyncStageCraft.Core.Actors.Humans;
 /// T3-1M's read-only puppet observations after the draw (P1-M): pure text
 /// shaping for the puppet's own skeleton summary and the skeleton-resource
 /// entries in Penumbra's per-object resource report. It reads nothing, writes
-/// nothing and never sees a file's contents. Debug only: compiled out of Release.
+/// nothing and never sees a file's contents.
 /// </summary>
 /// <remarks>
 /// A <em>hashed path</em> is the first 16 lowercase hexadecimal characters of
@@ -236,4 +235,3 @@ public static class HumanPuppetT3Observations
         return entries;
     }
 }
-#endif

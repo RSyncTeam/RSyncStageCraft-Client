@@ -33,22 +33,13 @@ public sealed class AssemblyBoundaryTests
         "RSyncStageCraft.Protocol",
     ];
 
-#if RSC_DEVELOPMENT
-    private const bool Debug = true;
-#else
-    private const bool Debug = false;
-#endif
-
-    // A branch on the constant itself is unreachable code (CS0162) in one build.
-    private static bool DebugBuild() => Debug;
-
     /// <summary>
-    /// HV-3 (owner-approved, Debug only): the pinned Glamourer.Api 2.8.2
+    /// HV-3 (owner-approved; in both builds since Candidate P): the pinned Glamourer.Api 2.8.2
     /// declares <c>GetState</c>'s IPC result as Newtonsoft's <c>JObject</c>,
     /// so its one caller must reference Newtonsoft.Json. Dalamud supplies that
     /// assembly to every plugin; RSC adds no package and bundles no copy.
     /// Only HV-3's Glamourer adapter, and types the compiler nests in it, may
-    /// use it; Release references it not at all.
+    /// use it.
     /// </summary>
     private const string Hv3OnlyReference = "Newtonsoft.Json";
 
@@ -68,24 +59,17 @@ public sealed class AssemblyBoundaryTests
     {
         Assert.All(Plugin.References, name => Assert.True(
             IsBaseLibrary(name) || name == "Dalamud" || name.StartsWith("Dalamud.", StringComparison.Ordinal) || PluginReferences.Contains(name) ||
-            (DebugBuild() && name == Hv3OnlyReference),
+            name == Hv3OnlyReference,
             $"unexpected assembly reference {name}"));
         Assert.Contains("RSyncStageCraft.Client", Plugin.References);
         Assert.Contains("RSyncStageCraft.Protocol", Plugin.References);
     }
 
     [Fact]
-    public void NewtonsoftJsonIsReferencedOnlyInDebugAndOnlyByTheHv3GlamourerAdapter()
+    public void NewtonsoftJsonIsReferencedOnlyByTheHv3GlamourerAdapter()
     {
         var users = TypesUsingAssembly(Plugin.Path, Hv3OnlyReference);
-        if (!DebugBuild())
-        {
-            // Release: no assembly reference, so no type can use it.
-            Assert.DoesNotContain(Hv3OnlyReference, Plugin.References);
-            Assert.Empty(users);
-            return;
-        }
-        // Debug: the reference exists (the check is not vacuous), and every
+        // Both builds: the reference exists (the check is not vacuous), and every
         // plugin type whose signatures, fields, locals, base types or IL use a
         // Newtonsoft type is the HV-3 adapter or a type the compiler nests in it.
         Assert.Contains(Hv3OnlyReference, Plugin.References);

@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using RSyncStageCraft.Core.Actors.Humans;
 using RSyncStageCraft.Core.Appearance;
 using RSyncStageCraft.Core.Protocol;
@@ -108,7 +107,7 @@ public sealed class HumanSharedEndToEndTests : IDisposable
 
         // Place (A), as the server broadcasts it to both players.
         var scene = new RscSceneId(Guid.NewGuid());
-        var placed = new HumanActorState(new RscObjectId(Guid.NewGuid()), new ObjectRevision(1), PlayerA, scene, id.Value, new Vector3State(1, 2, 3), 0.5f);
+        var placed = new HumanActorState(new RscObjectId(Guid.NewGuid()), new ObjectRevision(1), PlayerA, scene, id.Value, new Vector3State(1, 2, 3), 0.5f, HumanWeaponVisibility.Hidden);
         service.SetReferenced(id, held: true);
         Broadcast(new ObjectCreatedMessage(new ServerSequence(1), placed), a, b);
 
@@ -226,4 +225,3 @@ public sealed class HumanSharedEndToEndTests : IDisposable
         Assert.Equal(0, b.Cache.Usage.InUseEntries);
     }
 }
-#endif

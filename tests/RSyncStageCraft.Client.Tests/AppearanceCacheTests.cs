@@ -32,10 +32,13 @@ public sealed class AppearanceCacheTests : IDisposable
         Assert.StartsWith(Path.Combine(cache.Root, "blobs", ContentHash.Of(raw).Value[..2]), cache.PathOf(ContentHash.Of(raw)), StringComparison.Ordinal);
         Assert.Empty(Directory.EnumerateFiles(cache.TemporaryDirectory));
 
-        // Left over by an interrupted session: removed when the cache opens.
-        await File.WriteAllBytesAsync(Path.Combine(cache.TemporaryDirectory, "left.raw"), [1, 2, 3]);
+        // Left over by an interrupted session (a name the cache makes): removed when the cache opens. A foreign name is kept
+        // (Codex's review of 30583d4: own names only, start-up included).
+        var foreign = Path.Combine(cache.TemporaryDirectory, "left.raw");
+        await File.WriteAllBytesAsync(Path.Combine(cache.TemporaryDirectory, $"{ContentHash.Of(raw).Value}.{Guid.NewGuid():N}.raw"), [1, 2, 3]);
+        await File.WriteAllBytesAsync(foreign, [4]);
         var reopened = new AppearanceBlobCache(root);
-        Assert.Empty(Directory.EnumerateFiles(reopened.TemporaryDirectory));
+        Assert.Equal(new[] { foreign }, Directory.EnumerateFiles(reopened.TemporaryDirectory).ToArray());
         Assert.Equal(AppearanceCacheState.Present, (await reopened.TryGetAsync(Ref(raw))).State);
 
         // Entirely disposable: deleting it only loses copies.

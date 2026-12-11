@@ -19,4 +19,16 @@ public sealed class Configuration : IPluginConfiguration
 
     /// <summary>Connect automatically when the plugin loads.</summary>
     public bool ConnectEnabled { get; set; }
+
+    /// <summary>
+    /// S2: Settings, Storage, "Compress new files". Off by default (a missing
+    /// property reads as false); applied to the storage folders at each load
+    /// while on, and cleared from the folders RSC set when turned off.
+    /// Grouped revision C4: no longer read by any operational path. The
+    /// saved file's property is read once, as the migration input, when no
+    /// preference authority (<c>compression-preference.json</c>) exists yet;
+    /// after that this is only a best-effort copy for older builds, written
+    /// from the authority by every save of this build.
+    /// </summary>
+    public bool CompressNewFiles { get; set; }
 }

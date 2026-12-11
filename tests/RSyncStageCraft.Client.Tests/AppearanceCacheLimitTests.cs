@@ -29,12 +29,18 @@ public sealed class AppearanceCacheLimitTests : IDisposable
     }
 
     [Fact]
-    public async Task TheLimitIsTenGiBByDefaultAndAdjustableFromTwoToSixtyFourGiB()
+    public async Task TheLimitIsTwentyGiBByDefaultAndAdjustableFromTwoToSixtyFourGiB()
     {
-        Assert.Equal(10 * GiB, AppearanceBlobCache.DefaultLimitBytes);
-        var cache = new AppearanceBlobCache(Folder());
-        Assert.Equal(10 * GiB, cache.LimitBytes);
-        Assert.Equal(10 * GiB, cache.Usage.LimitBytes);
+        // The owner's decision of 2026-12-06: exactly 21,474,836,480 bytes, a capacity (nothing is preallocated).
+        Assert.Equal(21_474_836_480L, AppearanceBlobCache.DefaultLimitBytes);
+        Assert.Equal(20 * GiB, AppearanceBlobCache.DefaultLimitBytes);
+        Assert.True(AppearanceBlobCache.IsValidLimit(AppearanceBlobCache.DefaultLimitBytes));
+        var folder = Folder();
+        var cache = new AppearanceBlobCache(folder);
+        Assert.Equal(20 * GiB, cache.LimitBytes);
+        Assert.Equal(20 * GiB, cache.Usage.LimitBytes);
+        Assert.Equal(0, cache.Usage.TotalBytes);
+        Assert.Empty(Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories));
 
         Assert.True(AppearanceBlobCache.IsValidLimit(2 * GiB));
         Assert.True(AppearanceBlobCache.IsValidLimit(64 * GiB));
@@ -44,7 +50,7 @@ public sealed class AppearanceCacheLimitTests : IDisposable
         Assert.Throws<ArgumentOutOfRangeException>(() => new AppearanceBlobCache(Folder(), 64 * GiB + 1));
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => cache.SetLimitAsync(64 * GiB + 1));
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => cache.SetLimitAsync(1 * GiB));
-        Assert.Equal(10 * GiB, cache.LimitBytes);
+        Assert.Equal(20 * GiB, cache.LimitBytes);
 
         await cache.SetLimitAsync(2 * GiB);
         Assert.Equal(2 * GiB, cache.LimitBytes);
@@ -613,7 +619,7 @@ public sealed class AppearanceCacheLimitTests : IDisposable
     public async Task ACapturesWorkingFileIsReservedWithinTheLimitUntilThePlanIsDisposed()
     {
         var work = Folder();
-        var read = new AppearanceCaptureRead(AppearanceCaptureSource.SavedDesign, "design-base64-state", [], "Evening look");
+        var read = new AppearanceCaptureRead(AppearanceCaptureSource.CurrentCharacter, "design-base64-state", []);
         var state = Encoding.UTF8.GetByteCount(read.GlamourerState);
 
         // No room: refused before anything is written.

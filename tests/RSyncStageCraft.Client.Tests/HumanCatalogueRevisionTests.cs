@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using RSyncStageCraft.Core.Actors.Humans;
 using RSyncStageCraft.Core.Appearance;
 
@@ -158,6 +157,221 @@ public sealed class HumanCatalogueRevisionTests : IDisposable
         Assert.Equal([component], result.Differing);
     }
 
+    // ---------- HV-6 G8 r3: weapon scope W-1 and field names ----------
+
+    /// <summary>The reference with both weapon slots, as Glamourer exports a human's.</summary>
+    private static readonly string Weapons = With("\"Equipment\":{", "\"Equipment\":{" +
+        "\"MainHand\":{\"ItemId\":101,\"Apply\":true,\"ApplyStain\":true,\"Stain\":2,\"Stain2\":0}," +
+        "\"OffHand\":{\"ItemId\":102,\"Crest\":true,\"Apply\":true,\"ApplyStain\":true,\"ApplyCrest\":true,\"Stain\":0,\"Stain2\":0},");
+
+    public static TheoryData<string, string> WeaponOmissions => new()
+    {
+        // Glamourer leaves the receiver's main hand: another item.
+        { "\"ItemId\":101", "\"ItemId\":201" },
+        // Its stain too.
+        { "\"ItemId\":101,\"Apply\":true,\"ApplyStain\":true,\"Stain\":2", "\"ItemId\":201,\"Apply\":true,\"ApplyStain\":true,\"Stain\":5" },
+        // The off hand: another item, no crest.
+        { "\"ItemId\":102,\"Crest\":true", "\"ItemId\":0" },
+        // Different application markers on a weapon slot.
+        { "\"ItemId\":102,\"Crest\":true,\"Apply\":true,\"ApplyStain\":true,\"ApplyCrest\":true", "\"ItemId\":102" },
+        // A weapon slot missing from the readback.
+        { "\"OffHand\":{\"ItemId\":102,\"Crest\":true,\"Apply\":true,\"ApplyStain\":true,\"ApplyCrest\":true,\"Stain\":0,\"Stain2\":0},", "" },
+    };
+
+    [Theory]
+    [MemberData(nameof(WeaponOmissions))]
+    public void AnIntentionalWeaponOmissionIsToleratedUnderPolicyW1(string from, string to)
+    {
+        Assert.Contains(from, Weapons, StringComparison.Ordinal);
+        var result = HumanGlamourerComparison.Compare(Weapons, Weapons.Replace(from, to, StringComparison.Ordinal))!;
+        Assert.Empty(result.Differing);
+        Assert.Empty(result.Fields);
+        Assert.Equal(2, result.ExcludedWeaponSlots);
+        Assert.Equal("W-1", HumanGlamourerComparison.WeaponPolicy);
+        Assert.Equal(["MainHand", "OffHand"], HumanGlamourerComparison.WeaponSlots);
+    }
+
+    public static TheoryData<string, string, string, string> StrictFields => new()
+    {
+        // Hands is an armour slot, not a weapon: strict.
+        { "\"Hands\":{\"ItemId\":8", "\"Hands\":{\"ItemId\":9", "Equipment", "Equipment.Hands.ItemId" },
+        { "\"Stain\":3", "\"Stain\":4", "Equipment", "Equipment.Head.Stain" },
+        { "\"Crest\":true,\"Apply\":true,\"ApplyStain\":true,\"ApplyCrest\":true,\"Stain\":3",
+          "\"Apply\":true,\"ApplyStain\":true,\"ApplyCrest\":true,\"Stain\":3", "Equipment", "Equipment.Head.Crest" },
+        { "\"Hat\":{\"Show\":true", "\"Hat\":{\"Show\":false", "Equipment", "Equipment.Hat.Show" },
+        // The weapon visibility meta state is not a weapon slot: strict.
+        { "\"Hat\":{\"Show\":true,\"Apply\":true}", "\"Hat\":{\"Show\":true,\"Apply\":true},\"Weapon\":{\"Show\":false,\"Apply\":true}", "Equipment", "Equipment.Weapon" },
+        { "\"Clan\":{\"Value\":1,\"Apply\":true}", "\"Clan\":{\"Value\":1}", "Customize", "Customize.Clan.Apply" },
+        { "\"Hairstyle\":{\"Value\":5", "\"Hairstyle\":{\"Value\":6", "Customize", "Customize.Hairstyle.Value" },
+        { "\"BonusId\":0", "\"BonusId\":4", "Bonus", "Bonus.Glasses.BonusId" },
+        { "\"DiffuseR\":1}", "\"DiffuseR\":0.5}", "Materials", "Materials.00010203" },
+        { "\"FileVersion\":1", "\"FileVersion\":2", "FileVersion", "FileVersion" },
+    };
+
+    [Theory]
+    [MemberData(nameof(StrictFields))]
+    public void ANonWeaponMismatchStillDiffersAndNamesOnlyItsField(string from, string to, string component, string field)
+    {
+        // The weapons differ too, and are left out; the other field is still named, and only by name.
+        Assert.Contains(from, Weapons, StringComparison.Ordinal);
+        var readback = Weapons.Replace("\"ItemId\":101", "\"ItemId\":201", StringComparison.Ordinal).Replace(from, to, StringComparison.Ordinal);
+        var result = HumanGlamourerComparison.Compare(Weapons, readback)!;
+        Assert.Equal([component], result.Differing);
+        Assert.Equal([field], result.Fields);
+        Assert.Equal(0, result.MoreFields);
+        Assert.Equal(field, result.FieldList());
+        Assert.DoesNotContain(result.Fields, name => name.Contains("MainHand", StringComparison.Ordinal) || name.Contains("201", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void TheFieldNamesAreBoundedAndCarryNoValueOrUnexpectedText()
+    {
+        // Ten differing armour slots: eight are named, the rest counted.
+        var slots = Enumerable.Range(0, 10).Select(index => $"Slot{index}").ToArray();
+        string Equipment(int item) => "{\"FileVersion\":1,\"Equipment\":{" +
+            string.Join(",", slots.Select(slot => $"\"{slot}\":{{\"ItemId\":{item},\"Apply\":true}}")) + "}}";
+        var result = HumanGlamourerComparison.Compare(Equipment(1), Equipment(2))!;
+        Assert.Equal(["Equipment"], result.Differing);
+        Assert.Equal(HumanGlamourerComparison.MaxFields, result.Fields.Count);
+        Assert.Equal(2, result.MoreFields);
+        Assert.EndsWith(", and 2 more", result.FieldList(), StringComparison.Ordinal);
+        // A member name that is not a plain identifier is never echoed.
+        var odd = HumanGlamourerComparison.Compare("{\"Equipment\":{\"a b\":{\"ItemId\":1,\"Apply\":true}}}",
+            "{\"Equipment\":{\"a b\":{\"ItemId\":2,\"Apply\":true}}}")!;
+        Assert.Equal(["Equipment.?.ItemId"], odd.Fields);
+        // A component only on one side is named by itself.
+        Assert.Equal(["Unknown"], HumanGlamourerComparison.Compare(Reference, With("\"FileVersion\":1,", "\"FileVersion\":1,\"Unknown\":{},"))!.Fields);
+    }
+
+    // ---------- HV-6 G8 r4: weapon material keys under W-1, and folder counts ----------
+
+    [Theory]
+    // Main hand and off hand, slot 0, material below 10, row below 32: Glamourer's own validity rules.
+    [InlineData("02000000", true)]
+    [InlineData("03000000", true)]
+    [InlineData("02000900", true)]
+    [InlineData("0200091F", true)]
+    [InlineData("0300091F", true)]
+    [InlineData("03000415", true)]
+    // Just outside each rule: material 10, material 32, row 32, slot 1, type 4, types 0 and 1.
+    [InlineData("02000A00", false)]
+    [InlineData("02002000", false)]
+    [InlineData("02000020", false)]
+    [InlineData("02010000", false)]
+    [InlineData("03010000", false)]
+    [InlineData("04000000", false)]
+    [InlineData("00000000", false)]
+    [InlineData("01000000", false)]
+    [InlineData("01000203", false)]
+    // Not as Glamourer writes a key ({key:X8}): lower case, too short or long, not hexadecimal, signed or spaced.
+    [InlineData("0200091f", false)]
+    [InlineData("0200000", false)]
+    [InlineData("020000000", false)]
+    [InlineData("", false)]
+    [InlineData("0G000000", false)]
+    [InlineData("+2000000", false)]
+    [InlineData(" 2000000", false)]
+    [InlineData("0x020000", false)]
+    public void AWeaponMaterialKeyIsExactlyAValidMainOrOffHandKey(string key, bool weapon)
+    {
+        Assert.Equal(weapon, HumanGlamourerComparison.IsWeaponMaterialKey(key));
+    }
+
+    /// <summary>The reference with a human material and two enabled weapon materials.</summary>
+    private static readonly string WeaponMaterials = With("\"Materials\":{", "\"Materials\":{" +
+        "\"01000203\":{\"Enabled\":true,\"Mode\":\"Legacy\",\"DiffuseR\":1}," +
+        "\"02000000\":{\"Enabled\":true,\"Mode\":\"Legacy\",\"DiffuseR\":1}," +
+        "\"03000105\":{\"Enabled\":true,\"Mode\":\"Legacy\",\"DiffuseR\":1},");
+
+    public static TheoryData<string, string, int> WeaponMaterialOmissions => new()
+    {
+        // Glamourer leaves the receiver's weapon: its material values differ.
+        { "\"02000000\":{\"Enabled\":true,\"Mode\":\"Legacy\",\"DiffuseR\":1}", "\"02000000\":{\"Enabled\":true,\"Mode\":\"Legacy\",\"DiffuseR\":0.5}", 2 },
+        // A weapon material missing from the readback.
+        { "\"03000105\":{\"Enabled\":true,\"Mode\":\"Legacy\",\"DiffuseR\":1},", "", 2 },
+        // A weapon material disabled in the readback.
+        { "\"02000000\":{\"Enabled\":true,", "\"02000000\":{", 2 },
+        // A weapon material enabled only in the readback, at the boundary of the rules.
+        { "\"Materials\":{", "\"Materials\":{\"0200091F\":{\"Enabled\":true,\"Mode\":\"Legacy\",\"DiffuseR\":1},", 3 },
+    };
+
+    [Theory]
+    [MemberData(nameof(WeaponMaterialOmissions))]
+    public void AValidWeaponMaterialEntryIsToleratedUnderPolicyW1AndCounted(string from, string to, int excluded)
+    {
+        Assert.Contains(from, WeaponMaterials, StringComparison.Ordinal);
+        var result = HumanGlamourerComparison.Compare(WeaponMaterials, WeaponMaterials.Replace(from, to, StringComparison.Ordinal))!;
+        Assert.Empty(result.Differing);
+        Assert.Empty(result.Fields);
+        Assert.Equal(excluded, result.ExcludedWeaponMaterials);
+        // The weapon materials are neither compared nor counted as unapplied: race and the disabled 00010204 only.
+        Assert.Equal(2, result.Unapplied);
+    }
+
+    public static TheoryData<string, string, string> StrictMaterials => new()
+    {
+        // The human's material: strict, even while the weapon materials differ.
+        { "\"01000203\":{\"Enabled\":true,\"Mode\":\"Legacy\",\"DiffuseR\":1}", "\"01000203\":{\"Enabled\":true,\"Mode\":\"Legacy\",\"DiffuseR\":0.5}", "Materials.01000203" },
+        { "\"01000203\":{\"Enabled\":true,\"Mode\":\"Legacy\",\"DiffuseR\":1},", "", "Materials.01000203" },
+        // A readback-only enabled entry whose key is outside the weapon rules.
+        { "\"Materials\":{", "\"Materials\":{\"02000A00\":{\"Enabled\":true},", "Materials.02000A00" },
+        { "\"Materials\":{", "\"Materials\":{\"02000020\":{\"Enabled\":true},", "Materials.02000020" },
+        { "\"Materials\":{", "\"Materials\":{\"02010000\":{\"Enabled\":true},", "Materials.02010000" },
+        { "\"Materials\":{", "\"Materials\":{\"04000000\":{\"Enabled\":true},", "Materials.04000000" },
+        { "\"Materials\":{", "\"Materials\":{\"0200001f\":{\"Enabled\":true},", "Materials.0200001f" },
+        { "\"Materials\":{", "\"Materials\":{\"01000300\":{\"Enabled\":true},", "Materials.01000300" },
+        // A malformed key is never echoed and never exempt.
+        { "\"Materials\":{", "\"Materials\":{\"02 00 00 00\":{\"Enabled\":true},", "Materials.?" },
+    };
+
+    [Theory]
+    [MemberData(nameof(StrictMaterials))]
+    public void AHumanOrInvalidMaterialKeyStaysStrictWhileTheWeaponMaterialsDiffer(string from, string to, string field)
+    {
+        Assert.Contains(from, WeaponMaterials, StringComparison.Ordinal);
+        var readback = WeaponMaterials.Replace("\"03000105\":{\"Enabled\":true,\"Mode\":\"Legacy\",\"DiffuseR\":1},", "", StringComparison.Ordinal)
+            .Replace(from, to, StringComparison.Ordinal);
+        var result = HumanGlamourerComparison.Compare(WeaponMaterials, readback)!;
+        Assert.Equal(["Materials"], result.Differing);
+        Assert.Equal([field], result.Fields);
+        Assert.Equal(2, result.ExcludedWeaponMaterials);
+    }
+
+    [Fact]
+    public void AReferenceEnabledInvalidKeyStaysStrictToo()
+    {
+        // The reference enables a key just outside the rules; the readback leaves it out.
+        var reference = With("\"Materials\":{", "\"Materials\":{\"02000A00\":{\"Enabled\":true,\"DiffuseR\":1},");
+        var result = HumanGlamourerComparison.Compare(reference, Reference)!;
+        Assert.Equal(["Materials"], result.Differing);
+        Assert.Equal(["Materials.02000A00"], result.Fields);
+        Assert.Equal(0, result.ExcludedWeaponMaterials);
+    }
+
+    [Fact]
+    public void TheFolderCountsNameOnlyAFolderClassAndACount()
+    {
+        Assert.Equal("none", HumanActorPenumbraStage.FolderCounts(Array.Empty<string>()));
+        string[] paths =
+        [
+            "chara/xls/bonedeformer/human.pbd",
+            "chara/weapon/w0101/obj/body/b0001/model/w0101b0001.mdl",
+            "chara/human/c0101/skeleton/base/b0001/skl_c0101b0001.sklb",
+            "Chara/Equipment/e0002/texture/v01_c0101e0002_top_n.tex",
+            "chara/equipment/e0001/model/c0101e0001_top.mdl",
+            "chara/accessory/a0001/model/c0101a0001_ear.mdl",
+            "chara/common/texture/skin_m.tex",
+            "chara/weaponx/w0101/a.tex",
+            "chara/weapon",
+            "vfx/common/eff/a.avfx",
+        ];
+        var counts = HumanActorPenumbraStage.FolderCounts(paths);
+        Assert.Equal("human 1, equipment 2, accessory 1, weapon 1, common 1, other 4", counts);
+        Assert.DoesNotContain("/", counts, StringComparison.Ordinal);
+        Assert.DoesNotContain("w0101", counts, StringComparison.Ordinal);
+        Assert.Equal(new[] { "human", "equipment", "accessory", "weapon", "common" }, HumanActorPenumbraStage.Folders.Select(folder => folder.Name).ToArray());
+    }
+
     [Fact]
     public void AComponentOnOneSideOnlyDiffersExceptMaterialsWithNothingEnabled()
     {
@@ -203,6 +417,37 @@ public sealed class HumanCatalogueRevisionTests : IDisposable
 
     private static string DeformerFile(HumanCatalogueFixture fixture) =>
         fixture.Resources.Single(resource => resource.GamePaths.Contains(FakeHumanActorPenumbra.Deformer)).ActualPath;
+
+    // ---------- HV-6 G8: the entry's identity, which the actor is initialized from ----------
+
+    [Fact]
+    public void ThePlayableEntryIdentityWithItsOwnSkeletonGroupPasses()
+    {
+        var entry = EntryOf(Fixture());
+        Assert.Equal((ushort)101, entry.Skeleton!.RaceCode);
+        Assert.Null(HumanCatalogueSpawnPreparation.IdentityRefusal(entry));
+    }
+
+    [Theory]
+    [InlineData(9, 17, 0, 1)]
+    [InlineData(1, 3, 0, 1)]
+    [InlineData(1, 1, 2, 1)]
+    [InlineData(1, 1, 0, 4)]
+    public void AnEntryIdentityThatIsNotPlayableIsRefused(byte race, byte tribe, byte sex, byte body)
+    {
+        var entry = EntryOf(Fixture()) with { Race = race, Tribe = tribe, Sex = sex, BodyType = body };
+        Assert.Equal($"the entry's identity (race {race} clan {tribe} gender {sex} body {body}) is not a playable race, clan, gender and adult body type",
+            HumanCatalogueSpawnPreparation.IdentityRefusal(entry));
+    }
+
+    [Fact]
+    public void AnEntryWhoseSkeletonGroupIsForAnotherRaceIsRefused()
+    {
+        // A playable Au Ra / Raen / female identity over the fixture's c0101 group: phase 1 could never see that group.
+        var entry = EntryOf(Fixture()) with { Race = 6, Tribe = 11, Sex = 1, BodyType = 1 };
+        Assert.Equal("the entry's skeleton group is for c0101, not its identity's c1401 (race 6 clan 11 gender 1 body 1)",
+            HumanCatalogueSpawnPreparation.IdentityRefusal(entry));
+    }
 
     [Fact]
     public void AnUnchangedDeformerPassesTheReCheck()
@@ -268,30 +513,6 @@ public sealed class HumanCatalogueRevisionTests : IDisposable
 
     // ---------- U-6: the spawn steps ----------
 
-    [Theory]
-    [InlineData("spawn Rsc One", "Rsc One", false)]
-    [InlineData("spawn Rsc One test-scale", "Rsc One test-scale", false)]
-    [InlineData("spawn test-scale", "test-scale", false)]
-    [InlineData("spawn-test-scale Rsc One", "Rsc One", true)]
-    [InlineData("spawn-test-scale Rsc One test-scale", "Rsc One test-scale", true)]
-    [InlineData("spawn-test-scale spawn-test-scale", "spawn-test-scale", true)]
-    public void EveryLabelIsAddressableAndTheTestScaleIsItsOwnStep(string step, string label, bool testScale)
-    {
-        Assert.True(HumanCatalogueSpawnCommand.TryParse(step, out var parsed, out var scaled));
-        Assert.Equal((label, testScale), (parsed, scaled));
-        // Each parsed label is valid under the unchanged label rule.
-        Assert.Equal(label, HumanCatalogueLabel.Normalize(parsed, out _));
-    }
-
-    [Theory]
-    [InlineData(null)]
-    [InlineData("spawn")]
-    [InlineData("spawn ")]
-    [InlineData("spawn-test-scale")]
-    [InlineData("spawnRsc One")]
-    [InlineData("capture Rsc One")]
-    public void OtherTextIsNotASpawnStep(string? step) => Assert.False(HumanCatalogueSpawnCommand.TryParse(step, out _, out _));
-
     // ---------- item 7: the same-process marker ----------
 
     [Fact]
@@ -324,4 +545,3 @@ public sealed class HumanCatalogueRevisionTests : IDisposable
         }
     }
 }
-#endif

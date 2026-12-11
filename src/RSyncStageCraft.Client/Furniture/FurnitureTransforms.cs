@@ -48,6 +48,22 @@ public static class FurnitureTransforms
         return Quaternion.Normalize(Quaternion.CreateFromAxisAngle(Vector3.UnitY, delta) * basis);
     }
 
+    /// <summary>
+    /// UI 2 (MoveAndTurn): the gizmo's position and the heading of
+    /// <paramref name="rotation"/> (normalized) on <paramref name="startRotation"/>.
+    /// A part the gizmo changed by less than the click thresholds keeps its
+    /// start value exactly, so moving never also sends a turn from float noise,
+    /// and turning never also sends a move.
+    /// </summary>
+    public static (Vector3 Position, Quaternion Rotation) MoveAndTurn(
+        Vector3 startPosition, Quaternion startRotation, Vector3 position, Quaternion rotation)
+    {
+        var nextPosition = Vector3.Distance(position, startPosition) < PositionEpsilon ? startPosition : position;
+        var turned = WithYawOf(startRotation, rotation);
+        var nextRotation = AngleBetween(turned, startRotation) < AngleEpsilon ? startRotation : turned;
+        return (nextPosition, nextRotation);
+    }
+
     public static bool SameTransform(Vector3 positionA, Quaternion rotationA, Vector3 positionB, Quaternion rotationB) =>
         Vector3.Distance(positionA, positionB) < PositionEpsilon &&
         AngleBetween(rotationA, rotationB) < AngleEpsilon;

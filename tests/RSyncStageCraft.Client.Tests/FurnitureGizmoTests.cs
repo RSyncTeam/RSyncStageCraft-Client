@@ -432,6 +432,55 @@ public sealed class FurnitureGizmoTests
         Assert.True(FurnitureTransforms.AngleBetween(turned, Quaternion.CreateFromAxisAngle(Vector3.UnitY, MathF.PI / 2)) < 1e-3f);
     }
 
+    [Fact]
+    public void MoveAndTurnModeTakesThePositionAndOnlyTheHeading()
+    {
+        // UI 2: the movement arrows and the facing ring together; pitch and roll from the gizmo are ignored
+        // (an item's existing tilt is kept, as in Rotate).
+        var fixture = new Fixture();
+        var (state, _) = fixture.Spawn(new Vector3State(1, 0, 1));
+        fixture.Gizmo.Select(state.ObjectId);
+        fixture.Gizmo.SetMode(FurnitureGizmoMode.MoveAndTurn);
+
+        fixture.Gizmo.BeginDrag(state);
+        fixture.Gizmo.Drag(new Vector3(3, 0, 1), Quaternion.CreateFromYawPitchRoll(MathF.PI / 2, 0.5f, 0.2f));
+        fixture.Gizmo.EndDrag();
+        fixture.Gizmo.Pump();
+
+        var patch = Assert.IsType<FurnitureTransformPatch>(Assert.IsType<UpdateObjectRequest>(Assert.Single(fixture.Sent)).Patch);
+        Assert.Equal(new Vector3State(3, 0, 1), patch.Position);
+        Assert.Equal(90, FurnitureEditor.YawDegrees(patch.Rotation!.Value), 2);
+    }
+
+    [Fact]
+    public void MoveAndTurnModeSendsOnlyThePartTheDragReallyChanged()
+    {
+        // A move with a ring that only jittered sends the position alone.
+        var fixture = new Fixture();
+        var (state, _) = fixture.Spawn(new Vector3State(1, 0, 1));
+        fixture.Gizmo.Select(state.ObjectId);
+        fixture.Gizmo.SetMode(FurnitureGizmoMode.MoveAndTurn);
+
+        fixture.Gizmo.BeginDrag(state);
+        fixture.Gizmo.Drag(new Vector3(3, 0, 1), Quaternion.CreateFromAxisAngle(Vector3.UnitY, 1e-6f));
+        fixture.Gizmo.EndDrag();
+        fixture.Gizmo.Pump();
+
+        var patch = Assert.IsType<FurnitureTransformPatch>(Assert.IsType<UpdateObjectRequest>(Assert.Single(fixture.Sent)).Patch);
+        Assert.Equal(new Vector3State(3, 0, 1), patch.Position);
+        Assert.Null(patch.Rotation);
+    }
+
+    [Fact]
+    public void FurnitureTransformsMoveAndTurnKeepsTheStartForNoiseOnly()
+    {
+        var start = Quaternion.CreateFromAxisAngle(Vector3.UnitY, 0.5f);
+        var (position, rotation) = FurnitureTransforms.MoveAndTurn(new Vector3(1, 0, 1), start, new Vector3(1, 0, 1.000001f),
+            Quaternion.CreateFromAxisAngle(Vector3.UnitY, 0.5000001f));
+        Assert.Equal(new Vector3(1, 0, 1), position);
+        Assert.Equal(start, rotation);
+    }
+
     // A refused move reads "Not moved. {text}", where the
     // text is the command's own player text. The reply's Detail (here a path
     // and an exception message) and the enum name never appear.

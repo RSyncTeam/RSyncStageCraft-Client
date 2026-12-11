@@ -37,7 +37,7 @@ public enum AppearanceEnvelopeStatus
 ///  4  1  format version (1)
 ///  5  1  codec (0 raw, 1 Brotli)
 ///  6  2  reserved, must be 0
-///  8  8  uncompressed (raw) size, 1..64 MiB
+///  8  8  uncompressed (raw) size, 1..256 MiB
 /// 16  8  stored payload size: raw = the raw size; Brotli = 1..raw size
 /// 24 32  SHA-256 of the raw content (the blob's identity)
 /// 56     payload (exactly the stored size), nothing after it

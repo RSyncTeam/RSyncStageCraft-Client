@@ -1,5 +1,5 @@
-#if RSC_DEVELOPMENT
 using RSyncStageCraft.Core.Appearance;
+using RSyncStageCraft.Core.Diagnostics;
 
 namespace RSyncStageCraft.Core.Actors.Humans;
 
@@ -7,7 +7,7 @@ namespace RSyncStageCraft.Core.Actors.Humans;
 /// HV-2's whole Penumbra surface, through Penumbra's public IPC only. Every
 /// member is called on the game thread and is total: a provider that does not
 /// answer gives null or false. The only implementation is the plugin's
-/// Debug-only HV-2 adapter. There is no forced assignment, no
+/// HV-2 adapter. There is no forced assignment, no
 /// <c>SetCollectionForObject</c>, no collection-wide write and no Penumbra
 /// redraw: the actor is undrawn and drawn again by RSC itself.
 /// </summary>
@@ -121,7 +121,7 @@ public sealed record HumanActorPenumbraPackage(
 }
 
 /// <summary>
-/// HV-2 (Debug only): one actor-specific temporary collection for HV-1's
+/// HV-2: one actor-specific temporary collection for HV-1's
 /// visible human, through Penumbra's ordinary pipeline. Called by
 /// <see cref="HumanActorBaseline"/> only, on the game thread, after the
 /// actor's first draw (still at alpha 0):
@@ -167,7 +167,7 @@ public sealed record HumanActorPenumbraPackage(
 /// resources (BC-3); <see cref="ModTag"/> and <see cref="TemporaryCollectionName"/>
 /// name HV-5's own mod and collection (BC-9); <see cref="Split"/> spreads the
 /// collection, the mod and the assignment over three later updates through
-/// <see cref="Advance"/> (BC-8); and <see cref="Confirm(IReadOnlySet{string}?, string, out bool)"/>
+/// <see cref="Advance"/> (BC-8); and <see cref="Confirm(IReadOnlySet{string}?, string, out bool, bool)"/>
 /// confirms in two phases (BC-4). The <c>Redirects == 0</c> refusal is kept.</para>
 /// </summary>
 public sealed class HumanActorPenumbraStage
@@ -237,8 +237,11 @@ public sealed class HumanActorPenumbraStage
     /// otherwise why not (anything made is then released). HV-3 passes
     /// <paramref name="beforeCollection"/>, run once the parent reads −1 and
     /// before anything is created: a non-null answer refuses with nothing made.
+    /// HV-6 G8 r1 passes <paramref name="beforeFirstDraw"/> for an actor that
+    /// has never been drawn; only the log differs (no rebuild is needed for
+    /// the first draw object to be built under the collection).
     /// </summary>
-    public string? Apply(int actorIndex, int playerIndex, Func<string?>? beforeCollection = null)
+    public string? Apply(int actorIndex, int playerIndex, Func<string?>? beforeCollection = null, bool beforeFirstDraw = false)
     {
         if (held is not null || pending is not null)
             return "a temporary collection is already held";
@@ -294,11 +297,11 @@ public sealed class HumanActorPenumbraStage
         }
         if (package.Redirects == 0)
             return $"the package has no redirect to a file beneath the mod folder ({package.Outside} left out), so nothing could be confirmed";
-        var step = new Pending(actorIndex, playerIndex, player, parent.Value, package, meta);
+        var step = new Pending(actorIndex, playerIndex, player, parent.Value, package, meta, beforeFirstDraw);
         if (Split)
         {
             pending = step;
-            log(prefix + $"Penumbra: parent {(parent == -1 ? "-1" : $"{parent}, now -1")}, package {package.Redirects} redirect(s), " +
+            log.Routine(prefix + $"Penumbra: parent {(parent == -1 ? "-1" : $"{parent}, now -1")}, package {package.Redirects} redirect(s), " +
                 $"{package.Swaps} swap(s); the collection, the mod and the assignment follow, one per update.");
             return null;
         }
@@ -374,10 +377,29 @@ public sealed class HumanActorPenumbraStage
         if (Safe(() => penumbra.CollectionFor(step.ActorIndex), null) is not { ObjectValid: true } after || after.EffectiveCollection != id)
             return Undo("the actor does not resolve to the temporary collection");
         var package = step.Package;
-        log(prefix + $"Penumbra: parent {(step.Parent == -1 ? "-1" : $"{step.Parent}, now -1")}, package {package.Redirects} redirect(s), " +
+        log.Routine(prefix + $"Penumbra: parent {(step.Parent == -1 ? "-1" : $"{step.Parent}, now -1")}, package {package.Redirects} redirect(s), " +
             $"{package.Swaps} swap(s), {package.Vanilla} vanilla, {package.Outside} outside the mod folder left out, manipulations " +
             $"{(step.Meta.Length == 0 ? "none" : "yes")}; temporary collection assigned to this actor only, player's collection unchanged; " +
-            "undrawing to rebuild under it.");
+            (step.BeforeFirstDraw ? "the actor is undrawn; drawing under it." : "undrawing to rebuild under it."));
+        return null;
+    }
+
+    /// <summary>
+    /// HV-6 G8 r1, read-only, immediately before the first draw: null when
+    /// the assignment is complete, the actor's Penumbra parent still reads −1,
+    /// the actor still resolves to the held collection and the player's
+    /// reading is unchanged; otherwise why not. Nothing is written.
+    /// </summary>
+    public string? StillAssigned(int actorIndex)
+    {
+        if (pending is not null || held is not { ModAdded: true, AssignAttempted: true } holding || holding.ActorIndex != actorIndex)
+            return "the temporary collection is not assigned";
+        if (Safe(() => penumbra.GetParent(actorIndex), null) != -1)
+            return "the actor's Penumbra parent is no longer -1";
+        if (Safe(() => penumbra.CollectionFor(actorIndex), null) is not { ObjectValid: true } actor || actor.EffectiveCollection != holding.Collection)
+            return "the actor no longer resolves to the temporary collection";
+        if (Safe(() => penumbra.CollectionFor(holding.PlayerIndex), null) != holding.Player)
+            return "the player's collection changed";
         return null;
     }
 
@@ -395,11 +417,16 @@ public sealed class HumanActorPenumbraStage
     /// HV-5 (BC-4): <see cref="Confirm(out bool)"/> in two phases. With
     /// <paramref name="required"/> (phase 1, before Glamourer), only those
     /// packaged redirects must be reported yet; every packaged path the actor
-    /// reports must still resolve to the package. Without it (phase 2), every
+    /// reports must still resolve to the package. HV-6 G8 r4: with
+    /// <paramref name="byFolder"/> (the spawn from an entry only), the missing
+    /// redirects are also counted by the folder their game path lies in
+    /// (<see cref="FolderCounts"/>): counts only, never a path. A folder names
+    /// where a file lies, not what uses it, so it is a diagnostic only and
+    /// changes no requirement. Without <paramref name="required"/> (phase 2), every
     /// packaged redirect must be reported. <paramref name="label"/> heads the
     /// log line.
     /// </summary>
-    public string? Confirm(IReadOnlySet<string>? required, string label, out bool settling)
+    public string? Confirm(IReadOnlySet<string>? required, string label, out bool settling, bool byFolder = false)
     {
         ArgumentNullException.ThrowIfNull(label);
         settling = false;
@@ -437,6 +464,7 @@ public sealed class HumanActorPenumbraStage
             }
         }
         int missingRedirects = 0, missingSwaps = 0, missingRequired = 0, deferred = 0;
+        List<string> missingPaths = [], requiredPaths = [], deferredPaths = [];
         foreach (var (gamePath, source) in holding.Package.Paths)
         {
             if (seen.Contains(gamePath))
@@ -444,10 +472,17 @@ public sealed class HumanActorPenumbraStage
             if (AppearanceCapturePlanner.IsLocalFile(source))
             {
                 missingRedirects++;
+                missingPaths.Add(gamePath);
                 if (required is null || required.Contains(gamePath))
+                {
                     missingRequired++;
+                    requiredPaths.Add(gamePath);
+                }
                 else
+                {
                     deferred++;
+                    deferredPaths.Add(gamePath);
+                }
             }
             else
             {
@@ -462,20 +497,22 @@ public sealed class HumanActorPenumbraStage
             if (missingRequired > 0)
             {
                 settling = true;
-                return $"{missingRequired} of {requiredCount} required redirect(s) were not reported for the actor after the redraw";
+                return $"{missingRequired} of {requiredCount} required redirect(s) were not reported for the actor after the redraw" +
+                    (byFolder ? $" (missing by folder: {FolderCounts(requiredPaths)})" : "");
             }
-            log(prefix + $"{label}: {requiredCount} of {requiredCount} required redirect(s) reported, {seen.Count} of {holding.Package.Paths.Count} " +
+            log.Routine(prefix + $"{label}: {requiredCount} of {requiredCount} required redirect(s) reported, {seen.Count} of {holding.Package.Paths.Count} " +
                 $"packaged path(s) resolved to the package, 0 elsewhere, {deferred} redirect(s) not yet reported (checked again after Glamourer), " +
-                $"{missingSwaps} swap(s) not reported, {other} other redirect(s); parent -1, temporary collection effective, player's collection unchanged.");
+                $"{missingSwaps} swap(s) not reported, {other} other redirect(s); parent -1, temporary collection effective, player's collection unchanged" +
+                (byFolder && deferred > 0 ? $"; not yet reported by folder: {FolderCounts(deferredPaths)}." : "."));
             return null;
         }
         if (missingRedirects > 0)
         {
             settling = true;
             return $"{missingRedirects} of {holding.Package.Redirects} packaged redirect(s) were not reported for the actor after the redraw " +
-                $"({missingSwaps} swap(s) not reported)";
+                $"({missingSwaps} swap(s) not reported" + (byFolder ? $"; missing by folder: {FolderCounts(missingPaths)})" : ")");
         }
-        log(prefix + $"{label}: {seen.Count} of {holding.Package.Paths.Count} packaged path(s) resolved to the package, 0 elsewhere, " +
+        log.Routine(prefix + $"{label}: {seen.Count} of {holding.Package.Paths.Count} packaged path(s) resolved to the package, 0 elsewhere, " +
             $"0 redirect(s) missing, {missingSwaps} swap(s) not reported, {other} other redirect(s); parent -1, temporary collection effective, " +
             "player's collection unchanged.");
         return null;
@@ -509,7 +546,7 @@ public sealed class HumanActorPenumbraStage
         var playerSame = Safe(() => penumbra.CollectionFor(holding.PlayerIndex), null) == holding.Player;
         if (!deleted)
             Residue++;
-        log(prefix + $"Penumbra released: mod removed {(modRemoved ? removal == HumanModRemoval.Removed ? "yes" : "none present" : "no")}, " +
+        log.Report(!deleted || !modRemoved || !playerSame, prefix + $"Penumbra released: mod removed {(modRemoved ? removal == HumanModRemoval.Removed ? "yes" : "none present" : "no")}, " +
             $"collection deleted {(deleted ? "yes" : "no")}, actor off it {actorOff}, player's collection unchanged {(playerSame ? "yes" : "no")}.");
         if (!deleted)
             return "the temporary collection's deletion was not confirmed";
@@ -552,7 +589,7 @@ public sealed class HumanActorPenumbraStage
         if (!deleted)
             Residue++;
         var mod = !holding.ModAdded ? "none added" : !deleted ? "no" : assignedSeen ? "with the collection" : "with the collection only if it was still assigned (not provable)";
-        log(prefix + $"Penumbra released: mod removed {mod}, collection deleted {(deleted ? "yes" : "no")}, actor off it {actorOff}, " +
+        log.Report(!deleted || !playerSame, prefix + $"Penumbra released: mod removed {mod}, collection deleted {(deleted ? "yes" : "no")}, actor off it {actorOff}, " +
             $"player's collection unchanged {(playerSame ? "yes" : "no")}.");
         if (!deleted)
             return "the temporary collection's deletion was not confirmed";
@@ -586,8 +623,41 @@ public sealed class HumanActorPenumbraStage
         }
     }
 
+    /// <summary>HV-6 G8 r4: the folder classes counted, in this order; any other game path is "other".</summary>
+    public static readonly IReadOnlyList<(string Prefix, string Name)> Folders =
+    [
+        ("chara/human/", "human"), ("chara/equipment/", "equipment"), ("chara/accessory/", "accessory"),
+        ("chara/weapon/", "weapon"), ("chara/common/", "common"),
+    ];
+
+    /// <summary>
+    /// HV-6 G8 r4: game paths counted by the folder they lie in, for example
+    /// "equipment 1, other 1": the non-zero classes in a fixed order, or
+    /// "none". Counts only: no path, id or file name. A folder is where a
+    /// file lies, not which part of the character uses it.
+    /// </summary>
+    public static string FolderCounts(IEnumerable<string> gamePaths)
+    {
+        var counts = new int[Folders.Count + 1];
+        foreach (var path in gamePaths)
+        {
+            var index = 0;
+            while (index < Folders.Count && !path.StartsWith(Folders[index].Prefix, StringComparison.OrdinalIgnoreCase))
+                index++;
+            counts[index]++;
+        }
+        var parts = new List<string>();
+        for (var index = 0; index <= Folders.Count; index++)
+        {
+            if (counts[index] > 0)
+                parts.Add(FormattableString.Invariant($"{(index < Folders.Count ? Folders[index].Name : "other")} {counts[index]}"));
+        }
+        return parts.Count == 0 ? "none" : string.Join(", ", parts);
+    }
+
     private sealed record Pending(
-        int ActorIndex, int PlayerIndex, HumanCollectionReading Player, int Parent, HumanActorPenumbraPackage Package, string Meta);
+        int ActorIndex, int PlayerIndex, HumanCollectionReading Player, int Parent, HumanActorPenumbraPackage Package, string Meta,
+        bool BeforeFirstDraw);
 
     private sealed class Held(Guid collection, int actorIndex, int playerIndex, HumanCollectionReading player, HumanActorPenumbraPackage package)
     {
@@ -600,4 +670,3 @@ public sealed class HumanActorPenumbraStage
         public bool AssignAttempted { get; set; }
     }
 }
-#endif

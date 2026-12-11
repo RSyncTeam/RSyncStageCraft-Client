@@ -64,8 +64,8 @@ public sealed record AppearanceBundleHoldResult(
 /// </list>
 /// <para><b>Capacity.</b> One group has at most
 /// <see cref="SkeletonResourceGroupAssembler.MaximumMembers"/> members of at most
-/// 4 MiB each, one open handle per distinct member. In steady state eight
-/// actors therefore hold at most 352 MiB and 88 handles. These are not limits
+/// 4 MiB each, one open handle per distinct member. In steady state 20
+/// actors (C20) therefore hold at most 880 MiB and 220 handles. These are not limits
 /// during a replacement: each actor being replaced can briefly hold a second
 /// group (up to another 44 MiB and 11 handles) until its old hold is disposed.</para>
 /// </summary>

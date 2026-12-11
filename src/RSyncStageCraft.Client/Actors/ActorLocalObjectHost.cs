@@ -118,7 +118,8 @@ public sealed class ActorLocalObjectHost :
     public const string AbandonedNotice =
         "RSC could no longer prove this client-only object was its own, so it stopped writing to it and did not delete it";
     /// <summary>The fixed maximum of abandoned records kept (current orphans only; see <see cref="PruneAbandoned"/>).</summary>
-    public const int MaximumAbandoned = 16;
+    /// <remarks>C20: 30, the absolute actor maximum, so a scene of 20 drawn actors can keep a record of each loss.</remarks>
+    public const int MaximumAbandoned = ActorCapacityPolicy.AbsoluteMaximumActorsPerScene;
 
     /// <summary>How many creation attempts are kept for diagnostics (newest last).</summary>
     public const int MaximumCreationAttempts = 8;
@@ -151,6 +152,9 @@ public sealed class ActorLocalObjectHost :
     private readonly Func<uint, ActorDrawPlanResult> resolve;
     private readonly int creationAttempts;
     private readonly int activeLimit;
+    // Places in the scene held by RSC actors of another host (a shared human,
+    // drawn or pending); null in the production composition of a Release build.
+    private readonly Func<int>? otherActors;
     private readonly object gate = new();
     private readonly Dictionary<Guid, Owned> owned = new();
     // RSC's per-actor control/hook state. An address is in it
@@ -195,6 +199,16 @@ public sealed class ActorLocalObjectHost :
     /// <param name="verification">Which control paths passed their in-game check; production uses <see cref="ActorControlVerification.Current"/>.</param>
     /// <param name="allowlist">The curated animation allowlist; production uses <see cref="ActorAnimationAllowlist.Current"/>.</param>
     /// <param name="gameVersion">This client's game version; animation is offered only when it matches the allowlist's.</param>
+    /// <param name="otherActors">
+    /// Coexistence: how many places of <paramref name="activeLimit"/> another
+    /// host's actors hold now, drawn, pending or unresolved. Read only when a
+    /// new actor is admitted, never for one already drawn. With it, this host
+    /// also counts its own <see cref="UnresolvedPlaces"/> at admission, and a
+    /// <see cref="PruneAbandoned"/> that forgets a record retries an actor
+    /// refused for the limit (a location change's cleanup does not; its callers reset).
+    /// Null (the default) counts neither, which is the behaviour without it.
+    /// A failed read admits nothing.
+    /// </param>
     public ActorLocalObjectHost(
         IActorSceneBackend backend,
         Func<uint, ActorDrawPlanResult> resolve,
@@ -204,7 +218,8 @@ public sealed class ActorLocalObjectHost :
         IActorTimelineData? timelines = null,
         ActorControlVerification? verification = null,
         ActorAnimationAllowlist? allowlist = null,
-        string? gameVersion = null)
+        string? gameVersion = null,
+        Func<int>? otherActors = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(resolve);
@@ -215,6 +230,7 @@ public sealed class ActorLocalObjectHost :
         this.allowlist = allowlist ?? ActorAnimationAllowlist.Current;
         this.gameVersion = gameVersion;
         this.resolve = resolve;
+        this.otherActors = otherActors;
         this.creationAttempts = creationAttempts ?? DefaultCreationAttempts;
         this.activeLimit = activeLimit ?? ActorCapacityPolicy.ActiveMaximumActorsPerScene;
         if (this.creationAttempts < 1)
@@ -292,6 +308,25 @@ public sealed class ActorLocalObjectHost :
         }
     }
 
+    /// <summary>
+    /// Coexistence: the places this host's unresolved objects may still hold:
+    /// each current abandoned record (forgotten only when <see cref="PruneAbandoned"/>
+    /// observes its object gone), plus every record dropped at
+    /// <see cref="MaximumAbandoned"/>, which can never be observed again and so
+    /// is never cleared. Never the lifetime <see cref="AbandonedCount"/>.
+    /// </summary>
+    public int UnresolvedPlaces
+    {
+        get
+        {
+            lock (gate)
+                return UnresolvedPlacesUnsafe();
+        }
+    }
+
+    private int UnresolvedPlacesUnsafe() =>
+        (int)Math.Min((long)abandoned.Count + abandonedDropped, ActorCapacityPolicy.AbsoluteMaximumActorsPerScene);
+
     /// <summary>How many records were ever retired without deleting their object (a counter, not a history).</summary>
     public long AbandonedCount
     {
@@ -320,7 +355,13 @@ public sealed class ActorLocalObjectHost :
     /// if another party's object now lives there. Game thread. Returns how many
     /// were forgotten.
     /// </summary>
-    public int PruneAbandoned()
+    public int PruneAbandoned() => Prune(notify: true);
+
+    /// <param name="notify">
+    /// Coexistence: whether a forgotten record may raise <see cref="CapacityFreed"/>
+    /// (the periodic prune); a location change's cleanup prunes without it.
+    /// </param>
+    private int Prune(bool notify)
     {
         (AbandonedActor Record, nint Address)[] current;
         lock (gate)
@@ -341,8 +382,17 @@ public sealed class ActorLocalObjectHost :
         }
         if (gone.Count == 0)
             return 0;
+        int forgotten;
+        bool capacityFreed;
         lock (gate)
-            return abandoned.RemoveAll(item => gone.Contains(item.Record.Sequence));
+        {
+            forgotten = abandoned.RemoveAll(item => gone.Contains(item.Record.Sequence));
+            // Coexistence only: a cleared record frees its place; an actor refused for the limit is tried again.
+            capacityFreed = notify && otherActors is not null && forgotten > 0 && !closed && limitRefused.Count > 0;
+        }
+        if (capacityFreed)
+            CapacityFreed?.Invoke();
+        return forgotten;
     }
 
     public bool IsShutDown
@@ -382,9 +432,13 @@ public sealed class ActorLocalObjectHost :
         // wrong state; it is listed instead (default controls always draw).
         if (UnavailableControlReason(actor) is { } controlReason)
             return Refuse(actor, controlReason);
+        // Coexistence: read before the lock (the other host takes its own).
+        var others = OtherActorsNow();
         lock (gate)
         {
-            if (owned.Count >= activeLimit)
+            // Coexistence only: this host's unresolved objects keep their places until the existing prune clears them.
+            var unresolved = otherActors is null ? 0 : UnresolvedPlacesUnsafe();
+            if ((long)owned.Count + unresolved + others >= activeLimit)
             {
                 limitRefused.Add(actor.ObjectId);
                 ReportUnsafe(actor.ObjectId, IdentityOf(actor.BNpcBaseId), LocalObjectReportKind.NotSupported, LimitReason);
@@ -525,6 +579,37 @@ public sealed class ActorLocalObjectHost :
         return new(ApplyPortStatus.Succeeded);
     }
 
+    /// <summary>
+    /// Coexistence (game thread): another host's actor gave up its place.
+    /// When an actor was refused for the actor limit, <see cref="CapacityFreed"/>
+    /// is raised so it is tried again, exactly as when one of this host's own
+    /// actors is released.
+    /// </summary>
+    public void OtherActorReleased()
+    {
+        bool capacityFreed;
+        lock (gate)
+            capacityFreed = !closed && limitRefused.Count > 0;
+        if (capacityFreed)
+            CapacityFreed?.Invoke();
+    }
+
+    /// <summary>The other host's places now: none without one; a failed or negative read counts as the whole limit, so nothing is admitted.</summary>
+    private int OtherActorsNow()
+    {
+        if (otherActors is null)
+            return 0;
+        try
+        {
+            var count = otherActors();
+            return count < 0 ? activeLimit : Math.Min(count, activeLimit);
+        }
+        catch (Exception)
+        {
+            return activeLimit;
+        }
+    }
+
     public ApplyPortResult ReleaseOwned(LocalObjectInstanceHandle handle)
     {
         Owned? entry;
@@ -572,7 +657,7 @@ public sealed class ActorLocalObjectHost :
                 freed++;
         }
         // A location change may have let the game clear abandoned objects.
-        PruneAbandoned();
+        Prune(notify: false);
         return freed;
     }
 

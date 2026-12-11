@@ -81,29 +81,6 @@ public sealed class AppearanceCaptureTests : IDisposable
     }
 
     [Fact]
-    public async Task ASavedDesignIsStateOnlyAndNeverImpliesItsModsAreIncluded()
-    {
-        var model = Write("model.mdl", RandomNumberGenerator.GetBytes(500));
-        // Even if a reader returned resources, a saved design carries none.
-        var read = new AppearanceCaptureRead(AppearanceCaptureSource.SavedDesign, "design-base64",
-            [new(model, ["chara/x/body.mdl"])], "Evening look");
-
-        using var plan = await AppearanceCapturePlanner.PlanAsync(Owner, read, Path.Combine(root, "work"));
-
-        Assert.True(plan.CanUpload);
-        Assert.True(plan.StateOnly);
-        Assert.Empty(plan.Manifest!.Files);
-        Assert.Equal(0, plan.FileCount);
-        Assert.False(plan.PenumbraMetaExcluded);
-        Assert.Contains(AppearanceCaptureText.StateOnlyLabel, AppearanceCaptureText.Title(plan), StringComparison.Ordinal);
-        var disclosure = AppearanceCaptureText.Disclosure(plan);
-        Assert.Contains("No Penumbra mod files are captured or uploaded", disclosure, StringComparison.Ordinal);
-        Assert.Contains("will not be reproduced", disclosure, StringComparison.Ordinal);
-        Assert.DoesNotContain("modded file", disclosure, StringComparison.Ordinal);
-        Assert.Contains(AppearanceCaptureText.Warnings(plan), warning => warning.Contains("state only", StringComparison.Ordinal));
-    }
-
-    [Fact]
     public async Task ConflictingFilesForOneGamePathRefuseTheCaptureButIdenticalOnesCountOnce()
     {
         var content = RandomNumberGenerator.GetBytes(800);

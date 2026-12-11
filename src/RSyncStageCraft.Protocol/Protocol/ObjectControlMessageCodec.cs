@@ -290,7 +290,8 @@ public sealed class ObjectControlMessageCodec
                     new(typeof(ActorControlPatch), "actorControl"), new(typeof(FurnitureTransformPatch), "furnitureTransform"),
                     new(typeof(FurnitureStainPatch), "furnitureStain"),
                     new(typeof(LightPointPatch), "lightPoint"),
-                    new(typeof(HumanTransformPatch), "humanTransform"));
+                    new(typeof(HumanTransformPatch), "humanTransform"),
+                    new(typeof(HumanDisplayPatch), "humanDisplay"));
         });
         var options = new JsonSerializerOptions
         {

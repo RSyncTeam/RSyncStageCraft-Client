@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using System.Security.Cryptography;
 using System.Text;
 using Dalamud.Plugin;
@@ -8,7 +7,7 @@ using RSyncStageCraft.Core.Actors.Humans;
 namespace RSyncStageCraft.Adapters;
 
 /// <summary>
-/// HV-4 only (Debug build, dev plugin): Customize+ IPC API 6.4 by label, as
+/// HV-4: Customize+ IPC API 6.4 by label, as
 /// checked against the Customize+ 2.2.1.3 tag (commit ff733616). Bound:
 /// <c>General.GetApiVersion</c>, <c>General.IsValid</c>,
 /// <c>GameState.Get/SetCutsceneParentIndex</c>,
@@ -121,4 +120,3 @@ internal sealed class HumanActorCustomizePlusIpc : IHumanActorCustomizePlus, IHu
 
     private static string Hash(string text) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)))[..16].ToLowerInvariant();
 }
-#endif

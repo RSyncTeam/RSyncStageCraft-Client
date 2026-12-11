@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 namespace RSyncStageCraft.Core.Actors.Humans;
 
 /// <summary>
@@ -105,4 +104,3 @@ public static class HumanActorW3
         return null;
     }
 }
-#endif

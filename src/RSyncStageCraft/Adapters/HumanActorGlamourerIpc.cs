@@ -1,4 +1,3 @@
-#if RSC_DEVELOPMENT
 using Dalamud.Plugin;
 using Glamourer.Api.Enums;
 using Newtonsoft.Json.Linq;
@@ -13,7 +12,7 @@ using GlamourerUnlockState = Glamourer.Api.IpcSubscribers.UnlockState;
 namespace RSyncStageCraft.Adapters;
 
 /// <summary>
-/// HV-3 only (Debug build, dev plugin): Glamourer through the pinned
+/// HV-3: Glamourer through the pinned
 /// Glamourer.Api 2.8.2 subscribers, by object index only. Bound:
 /// <c>ApiVersion.V2</c>, <c>UnlockState</c>, <c>ApplyState</c>,
 /// <c>GetState</c> (also as JSON text, for HV-5's readback), <c>RevertState</c> and <c>CanUnlock</c>. Nothing here
@@ -129,4 +128,3 @@ internal sealed class HumanActorGlamourerIpc : IHumanActorGlamourer
         }
     }
 }
-#endif
